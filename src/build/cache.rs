@@ -1,0 +1,409 @@
+//! Content-addressed build cache: `cas/<sha256>` holds file blobs, `ac/<key>` holds a step's output
+//! manifest (one `<kind> <sha256> <path>` line per file; kind f = file, x = executable, l = symlink).
+
+use super::Step;
+use super::remote::Remote;
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+pub struct Cache {
+    dir: PathBuf,
+    root: PathBuf,
+    stats_file: PathBuf,
+    /// rel path -> (size, mtime ns, sha256): lets unchanged files skip rehashing.
+    stats: Mutex<HashMap<String, (u64, u128, String)>>,
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A relative path that stays inside the project (no `..`, no root, no drive prefix).
+pub fn safe_rel(p: &str) -> Result<PathBuf> {
+    let path: PathBuf = Path::new(p).components().filter(|c| *c != Component::CurDir).collect();
+    if path.as_os_str().is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        bail!("{p:?}: want a relative path inside the project");
+    }
+    Ok(path)
+}
+
+/// Write via temp file + rename so readers never see a half-written file.
+fn write_atomic(path: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().context("no file name")?.to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.tmp{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let res = fill(&tmp).and_then(|_| Ok(fs::rename(&tmp, path)?));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.with_context(|| format!("write {}", path.display()))
+}
+
+pub fn key(step: &Step, inputs: &[(String, String)], dep_keys: &[String]) -> String {
+    let mut h = Sha256::new();
+    // Length-prefixed fields so ("ab","c") and ("a","bc") hash differently.
+    let mut field = |s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    field("fastcon-build-v1");
+    field(&step.cmd);
+    for (k, v) in &step.env {
+        field(k);
+        field(v);
+    }
+    field("inputs");
+    for (path, sha) in inputs {
+        field(path);
+        field(sha);
+    }
+    field("outputs");
+    step.outputs.iter().for_each(|o| field(o));
+    field("deps");
+    dep_keys.iter().for_each(|k| field(k));
+    hex(&h.finalize())
+}
+
+fn has_wild(s: &str) -> bool {
+    s.contains(['*', '?'])
+}
+
+fn glob_match(p: &[&str], s: &[&str]) -> bool {
+    match p.split_first() {
+        None => s.is_empty(),
+        Some((&"**", rest)) => (0..=s.len()).any(|i| glob_match(rest, &s[i..])),
+        Some((seg, rest)) => !s.is_empty() && seg_match(seg.as_bytes(), s[0].as_bytes()) && glob_match(rest, &s[1..]),
+    }
+}
+
+fn seg_match(p: &[u8], s: &[u8]) -> bool {
+    match (p.first(), s.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => seg_match(&p[1..], s) || (!s.is_empty() && seg_match(p, &s[1..])),
+        (Some(b'?'), Some(_)) => seg_match(&p[1..], &s[1..]),
+        (Some(a), Some(b)) => a == b && seg_match(&p[1..], &s[1..]),
+        _ => false,
+    }
+}
+
+/// Files under `root/rel` as '/'-separated paths, skipping hidden dirs and `skip` (other steps' outputs).
+fn walk(root: &Path, rel: &str, skip: &[PathBuf], out: &mut Vec<String>) -> Result<()> {
+    let dir = root.join(rel);
+    for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        if entry.file_type()?.is_dir() {
+            if !name.starts_with('.') && !skip.iter().any(|s| s == Path::new(&child)) {
+                walk(root, &child, skip, out)?;
+            }
+        } else {
+            out.push(child);
+        }
+    }
+    Ok(())
+}
+
+/// Every output entry under `rel` (a file, a symlink, or a directory walked recursively).
+fn collect_outputs(root: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
+    let meta = fs::symlink_metadata(root.join(rel)).with_context(|| format!("output {rel} missing"))?;
+    if !meta.is_dir() {
+        out.push(rel.to_string());
+        return Ok(());
+    }
+    for entry in fs::read_dir(root.join(rel))? {
+        collect_outputs(root, &format!("{rel}/{}", entry?.file_name().to_string_lossy()), out)?;
+    }
+    Ok(())
+}
+
+fn is_exec(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    return { let _ = meta; false };
+}
+
+impl Cache {
+    pub fn open(dir: &Path, root: &Path) -> Result<Cache> {
+        for sub in ["cas", "ac", "stats"] {
+            fs::create_dir_all(dir.join(sub)).with_context(|| format!("create {}", dir.join(sub).display()))?;
+        }
+        let stats_file = dir.join("stats").join(hex(&Sha256::digest(root.as_os_str().as_encoded_bytes())));
+        let mut stats = HashMap::new();
+        for line in fs::read_to_string(&stats_file).unwrap_or_default().lines() {
+            let mut f = line.splitn(4, ' ');
+            if let (Some(sha), Some(size), Some(mtime), Some(path)) = (f.next(), f.next(), f.next(), f.next())
+                && let (Ok(size), Ok(mtime)) = (size.parse(), mtime.parse())
+            {
+                stats.insert(path.to_string(), (size, mtime, sha.to_string()));
+            }
+        }
+        Ok(Cache { dir: dir.to_path_buf(), root: root.to_path_buf(), stats_file, stats: Mutex::new(stats) })
+    }
+
+    pub fn save_stats(&self) -> Result<()> {
+        let text: String = self.stats.lock().unwrap().iter().map(|(p, (size, mtime, sha))| format!("{sha} {size} {mtime} {p}\n")).collect();
+        write_atomic(&self.stats_file, |tmp| Ok(fs::write(tmp, text)?))
+    }
+
+    /// sha256 of a project file; reuses the last hash while size and mtime are unchanged.
+    // shortcut: a same-size edit within the filesystem's mtime granularity right after a build is missed, upgrade to ctime/inode checks if that bites.
+    pub fn hash(&self, rel: &str) -> Result<String> {
+        let path = self.root.join(rel);
+        let meta = fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+        let mtime = meta.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        if let Some((size, m, sha)) = self.stats.lock().unwrap().get(rel)
+            && (*size, *m) == (meta.len(), mtime)
+        {
+            return Ok(sha.clone());
+        }
+        let sha = hex(&Sha256::digest(fs::read(&path)?));
+        self.stats.lock().unwrap().insert(rel.to_string(), (meta.len(), mtime, sha.clone()));
+        Ok(sha)
+    }
+
+    /// Expand input patterns (files, dirs, `*`/`?`/`**` globs) to sorted (path, sha256) pairs.
+    pub fn inputs(&self, patterns: &[String], skip: &[PathBuf]) -> Result<Vec<(String, String)>> {
+        let mut files = Vec::new();
+        for pat in patterns {
+            let pat = pat.trim_start_matches("./");
+            if !has_wild(pat) {
+                let path = self.root.join(pat);
+                if path.is_dir() {
+                    walk(&self.root, pat, skip, &mut files)?;
+                } else if path.exists() {
+                    files.push(pat.to_string());
+                } else {
+                    bail!("input {pat} does not exist");
+                }
+                continue;
+            }
+            let segs: Vec<&str> = pat.split('/').collect();
+            let prefix = segs.iter().take_while(|s| !has_wild(s)).copied().collect::<Vec<_>>().join("/");
+            if !self.root.join(&prefix).is_dir() {
+                continue; // a glob may match nothing
+            }
+            let mut found = Vec::new();
+            walk(&self.root, &prefix, skip, &mut found)?;
+            files.extend(found.into_iter().filter(|f| glob_match(&segs, &f.split('/').collect::<Vec<_>>())));
+        }
+        files.sort();
+        files.dedup();
+        files.into_iter().map(|f| {
+            let sha = self.hash(&f)?;
+            Ok((f, sha))
+        }).collect()
+    }
+
+    fn blob(&self, sha: &str) -> PathBuf {
+        self.dir.join("cas").join(sha)
+    }
+
+    fn manifest_path(&self, key: &str) -> PathBuf {
+        self.dir.join("ac").join(key)
+    }
+
+    pub fn lookup(&self, key: &str) -> Option<String> {
+        fs::read_to_string(self.manifest_path(key)).ok()
+    }
+
+    /// Copy a finished step's outputs into the CAS and record its manifest under `key`.
+    pub fn store(&self, key: &str, outputs: &[String]) -> Result<String> {
+        let mut entries = Vec::new();
+        for o in outputs {
+            collect_outputs(&self.root, o.trim_start_matches("./").trim_end_matches('/'), &mut entries)?;
+        }
+        let mut manifest = String::new();
+        for rel in entries {
+            let path = self.root.join(&rel);
+            let meta = fs::symlink_metadata(&path)?;
+            let (kind, sha) = if meta.is_symlink() {
+                let target = fs::read_link(&path)?.to_string_lossy().into_owned();
+                let sha = hex(&Sha256::digest(target.as_bytes()));
+                self.put_blob(&sha, target.as_bytes())?;
+                ('l', sha)
+            } else {
+                let sha = self.hash(&rel)?;
+                if !self.blob(&sha).exists() {
+                    write_atomic(&self.blob(&sha), |tmp| Ok(fs::copy(&path, tmp).map(|_| ())?))?;
+                }
+                (if is_exec(&meta) { 'x' } else { 'f' }, sha)
+            };
+            manifest.push_str(&format!("{kind} {sha} {rel}\n"));
+        }
+        write_atomic(&self.manifest_path(key), |tmp| Ok(fs::write(tmp, &manifest)?))?;
+        Ok(manifest)
+    }
+
+    fn put_blob(&self, sha: &str, data: &[u8]) -> Result<()> {
+        if self.blob(sha).exists() {
+            return Ok(());
+        }
+        write_atomic(&self.blob(sha), |tmp| Ok(fs::write(tmp, data)?))
+    }
+
+    /// Write a manifest's files back into the project, skipping ones that already match.
+    // shortcut: stale extra files inside an output dir are left in place, upgrade to pruning output dirs once nothing else writes there.
+    pub fn restore(&self, manifest: &str, outputs: &[String]) -> Result<()> {
+        let allowed: Vec<PathBuf> = outputs.iter().map(|o| safe_rel(o)).collect::<Result<_>>()?;
+        for line in manifest.lines() {
+            let mut f = line.splitn(3, ' ');
+            let (Some(kind), Some(sha), Some(rel)) = (f.next(), f.next(), f.next()) else { bail!("bad manifest line {line:?}") };
+            let relp = safe_rel(rel)?;
+            // Guards against a poisoned (remote) manifest writing outside the step's outputs.
+            if !allowed.iter().any(|a| relp.starts_with(a)) {
+                bail!("manifest path {rel} is not under the step's outputs");
+            }
+            self.no_symlink_parents(&relp)?;
+            let path = self.root.join(&relp);
+            fs::create_dir_all(path.parent().unwrap_or(&self.root))?;
+            match kind {
+                "l" => {
+                    let target = String::from_utf8(fs::read(self.blob(sha))?)?;
+                    if fs::read_link(&path).is_ok_and(|t| t == Path::new(&target)) {
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    write_atomic(&path, |tmp| Ok(std::os::unix::fs::symlink(&target, tmp)?))?;
+                    // shortcut: symlink outputs are not restored on Windows (needs a privilege), upgrade when a Windows adapter needs them.
+                    #[cfg(not(unix))]
+                    bail!("cannot restore symlink {rel} on this OS");
+                }
+                "f" | "x" => {
+                    let current = fs::symlink_metadata(&path).ok().filter(|m| m.is_file());
+                    if current.is_some_and(|m| is_exec(&m) == (kind == "x")) && self.hash(rel).is_ok_and(|h| h == sha) {
+                        continue;
+                    }
+                    write_atomic(&path, |tmp| {
+                        fs::copy(self.blob(sha), tmp)?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            fs::set_permissions(tmp, fs::Permissions::from_mode(if kind == "x" { 0o755 } else { 0o644 }))?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                _ => bail!("bad manifest kind {kind:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn no_symlink_parents(&self, rel: &Path) -> Result<()> {
+        let mut p = self.root.clone();
+        for c in rel.parent().into_iter().flat_map(|p| p.components()) {
+            p.push(c);
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.is_symlink()) {
+                bail!("refusing to restore through symlink {}", p.display());
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch `ac/<key>` and its blobs from the remote into the local cache. None = remote miss.
+    pub fn pull(&self, remote: &Remote, key: &str) -> Option<String> {
+        let manifest = String::from_utf8(remote.get(&format!("ac/{key}"))?).ok()?;
+        for line in manifest.lines() {
+            let sha = line.split(' ').nth(1)?;
+            if self.blob(sha).exists() {
+                continue;
+            }
+            let data = remote.get(&format!("cas/{sha}"))?;
+            if hex(&Sha256::digest(&data)) != sha {
+                eprintln!("warning: remote cache blob {sha} is corrupt, building locally");
+                return None;
+            }
+            self.put_blob(sha, &data).ok()?;
+        }
+        write_atomic(&self.manifest_path(key), |tmp| Ok(fs::write(tmp, &manifest)?)).ok()?;
+        Some(manifest)
+    }
+
+    pub fn push(&self, remote: &Remote, key: &str, manifest: &str) {
+        for sha in manifest.lines().filter_map(|l| l.split(' ').nth(1)) {
+            match fs::read(self.blob(sha)) {
+                Ok(data) if remote.put(&format!("cas/{sha}"), &data) => {}
+                _ => return, // remote is down or a blob vanished: don't publish a manifest with holes
+            }
+        }
+        remote.put(&format!("ac/{key}"), manifest.as_bytes());
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fastcon-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn globs() {
+        let m = |p: &str, s: &str| glob_match(&p.split('/').collect::<Vec<_>>(), &s.split('/').collect::<Vec<_>>());
+        assert!(m("src/**/*.rs", "src/main.rs"));
+        assert!(m("src/**/*.rs", "src/a/b/c.rs"));
+        assert!(!m("src/**/*.rs", "src/a/b/c.rsx"));
+        assert!(m("**", "a/b"));
+        assert!(m("a?c/*", "abc/x"));
+        assert!(!m("*.go", "sub/x.go"));
+    }
+
+    #[test]
+    fn key_is_stable_and_sensitive() {
+        let step = Step { cmd: "make".into(), outputs: vec!["out".into()], ..Default::default() };
+        let inputs = vec![("a.c".to_string(), "11".to_string())];
+        let k = key(&step, &inputs, &["dep".into()]);
+        assert_eq!(k, key(&step.clone(), &inputs.clone(), &["dep".into()]), "same inputs, same key");
+        assert_eq!(k.len(), 64);
+        assert_ne!(k, key(&Step { cmd: "make all".into(), ..step.clone() }, &inputs, &["dep".into()]));
+        assert_ne!(k, key(&step, &[("a.c".into(), "12".into())], &["dep".into()]));
+        assert_ne!(k, key(&step, &inputs, &["dep2".into()]));
+        let mut env = step.clone();
+        env.env.insert("CC".into(), "clang".into());
+        assert_ne!(k, key(&env, &inputs, &["dep".into()]));
+    }
+
+    #[test]
+    fn hashing_skips_unchanged_files_and_sees_edits() {
+        let d = tmpdir("hash");
+        let root = d.join("proj");
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::write(root.join("src/a.rs"), "a").unwrap();
+        fs::write(root.join("src/sub/b.rs"), "b").unwrap();
+        fs::write(root.join("src/c.txt"), "c").unwrap();
+        let cache = Cache::open(&d.join("cache"), &root).unwrap();
+        let ins = cache.inputs(&["src/**/*.rs".into()], &[]).unwrap();
+        assert_eq!(ins.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["src/a.rs", "src/sub/b.rs"]);
+        // Poison the stat entry: an unchanged size+mtime must return it without rehashing.
+        cache.stats.lock().unwrap().get_mut("src/a.rs").unwrap().2 = "poisoned".into();
+        assert_eq!(cache.hash("src/a.rs").unwrap(), "poisoned");
+        fs::write(root.join("src/a.rs"), "changed").unwrap(); // size changes, so it is rehashed
+        assert_ne!(cache.hash("src/a.rs").unwrap(), "poisoned");
+        assert!(cache.inputs(&["missing.txt".into()], &[]).is_err());
+    }
+
+    #[test]
+    fn restore_refuses_paths_outside_outputs() {
+        let d = tmpdir("restore");
+        let root = d.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let cache = Cache::open(&d.join("cache"), &root).unwrap();
+        cache.put_blob("ab", b"x").unwrap();
+        assert!(cache.restore("f ab ../evil\n", &["out".into()]).is_err());
+        assert!(cache.restore("f ab other/file\n", &["out".into()]).is_err());
+        cache.restore("f ab out/file\n", &["out".into()]).unwrap();
+        assert_eq!(fs::read(root.join("out/file")).unwrap(), b"x");
+    }
+}

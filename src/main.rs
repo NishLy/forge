@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 mod image;
 #[cfg(target_os = "linux")]
 mod linux;
+mod build;
 mod config;
 mod win_native;
 
@@ -43,6 +44,17 @@ enum Cmd {
     Unshare {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
+    },
+    /// Incrementally build a project (steps from fastcon.build.toml or detected Cargo/npm/Python/Go files).
+    Build {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Steps to run at once (default: CPU count).
+        #[arg(short, long)]
+        jobs: Option<usize>,
+        /// Shared HTTP cache in the bazel-remote layout, e.g. http://cache:8080. Linux only for now.
+        #[arg(long)]
+        remote_cache: Option<String>,
     },
 }
 
@@ -105,6 +117,7 @@ fn main() -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!("unshare is Linux only ({cmd:?})");
         }
+        Cmd::Build { dir, jobs, remote_cache } => return build::run(&dir, jobs, remote_cache),
         Cmd::Pull { image } => {
             #[cfg(target_os = "linux")]
             return image::get(&image, true).map(|_| ());

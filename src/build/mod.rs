@@ -1,0 +1,413 @@
+//! `fastcon build`: an incremental, content-addressed build of a step DAG.
+//!
+//! Steps come from language adapters (Cargo.toml, package.json, pyproject.toml/requirements.txt, go.mod)
+//! and are overridden or extended per step by `fastcon.build.toml`:
+//!
+//! ```toml
+//! [build.gen]
+//! cmd = "./gen.sh > gen/out.txt"
+//! inputs = ["gen.sh", "templates/**/*.tmpl"]
+//! outputs = ["gen/out.txt"]
+//! [build.app]
+//! cmd = "make app"
+//! inputs = ["src/**/*.c", "Makefile"]
+//! outputs = ["app"]
+//! deps = ["gen"]
+//! env = { CC = "cc" }
+//! ```
+
+mod adapters;
+mod cache;
+mod dag;
+mod remote;
+
+use anyhow::{Context, Result, bail};
+use cache::Cache;
+use remote::Remote;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    /// Run with `sh -c` (`cmd /C` on Windows) in the project dir.
+    pub cmd: String,
+    /// Files, directories, or globs (`*`, `?`, `**`) relative to the project dir.
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    /// Files or directories the step produces; these are cached and restored.
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
+    pub deps: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildFile {
+    #[serde(default)]
+    build: BTreeMap<String, Step>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Outcome {
+    Cached,
+    Remote,
+    Built,
+}
+
+pub struct Opts {
+    pub jobs: usize,
+    pub remote: Option<String>,
+    pub cache_dir: PathBuf,
+}
+
+/// Adapter steps, with same-named steps from `fastcon.build.toml` replacing them.
+pub fn load(root: &Path) -> Result<BTreeMap<String, Step>> {
+    let mut steps = adapters::detect(root)?;
+    let file = root.join("fastcon.build.toml");
+    if file.is_file() {
+        let text = std::fs::read_to_string(&file)?;
+        let parsed: BuildFile = toml::from_str(&text).with_context(|| format!("in {}", file.display()))?;
+        steps.extend(parsed.build);
+    }
+    if steps.is_empty() {
+        bail!("{}: no build steps (add fastcon.build.toml, or a Cargo.toml/package.json/pyproject.toml/requirements.txt/go.mod)", root.display());
+    }
+    Ok(steps)
+}
+
+fn cache_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    return crate::image::data_dir().join("cache");
+    #[cfg(not(target_os = "linux"))]
+    return std::env::var_os("XDG_DATA_HOME")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("fastcon")
+        .join("cache");
+}
+
+/// The `fastcon build` command.
+pub fn run(dir: &Path, jobs: Option<usize>, remote: Option<String>) -> Result<()> {
+    let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
+    let steps = load(&root)?;
+    let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()));
+    let done = build(&root, &steps, &Opts { jobs, remote, cache_dir: cache_dir() })?;
+    let built = done.values().filter(|o| **o == Outcome::Built).count();
+    println!("{} steps: {built} built, {} cached", done.len(), done.len() - built);
+    Ok(())
+}
+
+/// Run every step whose key is not cached, up to `jobs` at once; stop launching on the first failure.
+pub fn build(root: &Path, steps: &BTreeMap<String, Step>, opts: &Opts) -> Result<BTreeMap<String, Outcome>> {
+    dag::check(steps)?;
+    let cache = Cache::open(&opts.cache_dir, root)?;
+    let remote = opts.remote.as_deref().map(Remote::new);
+    // Input globs never descend into outputs, so a step's results can't feed back into its own key.
+    let skip: Vec<PathBuf> = steps.values().flat_map(|s| &s.outputs).filter_map(|o| cache::safe_rel(o).ok()).collect();
+    let mut waiting: HashMap<&str, usize> = steps.iter().map(|(n, s)| (n.as_str(), s.deps.len())).collect();
+    let mut ready: Vec<&str> = steps.iter().rev().filter(|(_, s)| s.deps.is_empty()).map(|(n, _)| n.as_str()).collect();
+    let mut keys: HashMap<&str, String> = HashMap::new();
+    let mut done = BTreeMap::new();
+    let mut failed: Option<anyhow::Error> = None;
+    let (tx, rx) = mpsc::channel();
+    thread::scope(|sc| {
+        let mut running = 0;
+        loop {
+            while failed.is_none() && running < opts.jobs.max(1) {
+                let Some(name) = ready.pop() else { break };
+                let step = &steps[name];
+                let dep_keys: Vec<String> = step.deps.iter().map(|d| keys[d.as_str()].clone()).collect();
+                let (tx, cache, remote, skip) = (tx.clone(), &cache, remote.as_ref(), &skip);
+                running += 1;
+                sc.spawn(move || {
+                    let t = Instant::now();
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_step(root, step, &dep_keys, cache, remote, skip)))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("panicked")));
+                    let _ = tx.send((name, r, t.elapsed()));
+                });
+            }
+            if running == 0 {
+                break;
+            }
+            let (name, res, took) = rx.recv().expect("each worker sends once");
+            running -= 1;
+            match res {
+                Ok((key, outcome)) => {
+                    match outcome {
+                        Outcome::Built => println!("  built {name} ({:.1}s)", took.as_secs_f64()),
+                        Outcome::Cached => println!(" cached {name}"),
+                        Outcome::Remote => println!(" remote {name}"),
+                    }
+                    keys.insert(name, key);
+                    done.insert(name.to_string(), outcome);
+                    for (n, s) in steps {
+                        let hits = s.deps.iter().filter(|d| *d == name).count();
+                        let w = waiting.get_mut(n.as_str()).unwrap();
+                        if hits > 0 {
+                            *w -= hits;
+                            if *w == 0 {
+                                ready.push(n);
+                            }
+                        }
+                    }
+                }
+                Err(e) => drop(failed.get_or_insert(e.context(format!("step {name} failed")))),
+            }
+        }
+    });
+    cache.save_stats()?;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(done),
+    }
+}
+
+fn run_step(root: &Path, step: &Step, dep_keys: &[String], cache: &Cache, remote: Option<&Remote>, skip: &[PathBuf]) -> Result<(String, Outcome)> {
+    let inputs = cache.inputs(&step.inputs, skip)?;
+    let key = cache::key(step, &inputs, dep_keys);
+    if let Some(m) = cache.lookup(&key) {
+        cache.restore(&m, &step.outputs)?;
+        return Ok((key, Outcome::Cached));
+    }
+    if let Some(m) = remote.and_then(|r| cache.pull(r, &key)) {
+        match cache.restore(&m, &step.outputs) {
+            Ok(()) => return Ok((key, Outcome::Remote)),
+            Err(e) => eprintln!("warning: remote cache entry {key}: {e:#}; building locally"),
+        }
+    }
+    exec(root, step)?;
+    let manifest = cache.store(&key, &step.outputs)?;
+    if let Some(r) = remote {
+        cache.push(r, &key, &manifest);
+    }
+    Ok((key, Outcome::Built))
+}
+
+// shortcut: steps run on the host with the caller's environment, and only `env` and the command are in the key (not PATH or tool versions); upgrade to running steps in a fastcon container for hermetic builds.
+// shortcut: running steps are not killed when another fails, they finish first; upgrade by keeping Child handles and killing them.
+fn exec(root: &Path, step: &Step) -> Result<()> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        // raw_arg: cmd.exe has its own quoting rules, so pass the line through untouched.
+        std::os::windows::process::CommandExt::raw_arg(c.arg("/C"), &step.cmd);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(&step.cmd);
+        c
+    };
+    let out = cmd.current_dir(root).envs(&step.env).stdin(Stdio::null()).output().with_context(|| format!("start `{}`", step.cmd))?;
+    if !out.status.success() {
+        let (o, e) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        bail!("`{}` exited with {}:\n{o}{e}", step.cmd, out.status);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use cache::tests::tmpdir;
+    use std::fs;
+
+    fn steps(toml_text: &str) -> BTreeMap<String, Step> {
+        toml::from_str::<BuildFile>(toml_text).unwrap().build
+    }
+
+    fn opts(cache: &Path, jobs: usize, remote: Option<&str>) -> Opts {
+        Opts { jobs, remote: remote.map(String::from), cache_dir: cache.to_path_buf() }
+    }
+
+    fn outcomes(r: &BTreeMap<String, Outcome>) -> Vec<(&str, Outcome)> {
+        r.iter().map(|(n, o)| (n.as_str(), *o)).collect()
+    }
+
+    const CHAIN: &str = r#"
+        [build.a]
+        cmd = "cat a.txt > out_a; echo a >> log"
+        inputs = ["a.txt"]
+        outputs = ["out_a"]
+        [build.b]
+        cmd = "mkdir -p out_b && cat out_a b.txt > out_b/f; echo b >> log"
+        inputs = ["b.txt"]
+        outputs = ["out_b"]
+        deps = ["a"]
+        [build.c]
+        cmd = "echo c > out_c; echo c >> log"
+        outputs = ["out_c"]
+    "#;
+
+    #[test]
+    fn rebuilds_changed_steps_and_their_dependents_only() {
+        use Outcome::*;
+        let d = tmpdir("invalidate");
+        let root = d.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "A").unwrap();
+        fs::write(root.join("b.txt"), "B").unwrap();
+        let (s, o) = (steps(CHAIN), opts(&d.join("cache"), 4, None));
+        let build = || outcomes(&build(&root, &s, &o).unwrap()).into_iter().map(|(n, o)| (n.to_string(), o)).collect::<Vec<_>>();
+        let expect = |v: [(&str, Outcome); 3]| v.map(|(n, o)| (n.to_string(), o)).to_vec();
+
+        assert_eq!(build(), expect([("a", Built), ("b", Built), ("c", Built)]));
+        assert_eq!(build(), expect([("a", Cached), ("b", Cached), ("c", Cached)]));
+        fs::write(root.join("b.txt"), "B2").unwrap();
+        assert_eq!(build(), expect([("a", Cached), ("b", Built), ("c", Cached)]));
+        fs::write(root.join("a.txt"), "A2").unwrap();
+        assert_eq!(build(), expect([("a", Built), ("b", Built), ("c", Cached)]), "a change reaches downstream b");
+        assert_eq!(fs::read_to_string(root.join("out_b/f")).unwrap(), "A2B2");
+
+        // A cache hit restores deleted outputs without running the command.
+        fs::remove_dir_all(root.join("out_b")).unwrap();
+        fs::write(root.join("a.txt"), "A").unwrap();
+        fs::write(root.join("b.txt"), "B").unwrap();
+        assert_eq!(build(), expect([("a", Cached), ("b", Cached), ("c", Cached)]));
+        assert_eq!(fs::read_to_string(root.join("out_b/f")).unwrap(), "AB");
+        assert_eq!(fs::read_to_string(root.join("log")).unwrap().lines().count(), 6, "3 + 1 + 2 commands ran");
+    }
+
+    /// Each of 3 steps waits until all 3 have started: passes only if they run concurrently.
+    fn rendezvous(n: usize) -> String {
+        (0..n)
+            .map(|i| format!(
+                "[build.p{i}]\ncmd = \"touch started_{i}; for t in 1 2 3 4 5 6 7 8 9 10; do [ $(ls started_* | wc -l) -ge {n} ] && echo ok > done_{i} && exit 0; sleep 0.1; done; echo waited alone; exit 1\"\noutputs = [\"done_{i}\"]\n"
+            ))
+            .collect::<String>()
+            + &format!("[build.last]\ncmd = \"cat {} > all\"\noutputs = [\"all\"]\ndeps = [{}]\n",
+                (0..n).map(|i| format!("done_{i}")).collect::<Vec<_>>().join(" "),
+                (0..n).map(|i| format!("\"p{i}\"")).collect::<Vec<_>>().join(", "))
+    }
+
+    #[test]
+    fn runs_ready_steps_in_parallel_and_fails_fast() {
+        let d = tmpdir("parallel");
+        let root = d.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let s = steps(&rendezvous(3));
+        let r = build(&root, &s, &opts(&d.join("cache"), 3, None)).unwrap();
+        assert!(r.values().all(|o| *o == Outcome::Built));
+        assert_eq!(fs::read_to_string(root.join("all")).unwrap(), "ok\nok\nok\n", "last ran after all its deps");
+
+        // One job at a time: p0 waits alone, fails, and nothing else starts.
+        let root = d.join("proj1");
+        fs::create_dir_all(&root).unwrap();
+        let err = format!("{:#}", build(&root, &s, &opts(&d.join("cache1"), 1, None)).unwrap_err());
+        assert!(err.contains("step p0 failed") && err.contains("waited alone"), "{err}");
+        assert!(!root.join("started_1").exists() && !root.join("started_2").exists());
+    }
+
+    #[test]
+    fn diamond_dependencies_run_once() {
+        let d = tmpdir("diamond");
+        let root = d.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let s = steps(
+            "[build.a]\ncmd='echo a >> log'\n[build.b]\ncmd='echo b >> log'\ndeps=['a']\n[build.c]\ncmd='echo c >> log'\ndeps=['a']\n[build.d]\ncmd='echo d >> log'\ndeps=['b','c']\n",
+        );
+        build(&root, &s, &opts(&d.join("cache"), 4, None)).unwrap();
+        let log = fs::read_to_string(root.join("log")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!((lines.len(), lines[0], lines[3]), (4, "a", "d"));
+    }
+
+    /// A tiny bazel-remote stand-in: GET/PUT of whole bodies keyed by path.
+    #[cfg(target_os = "linux")]
+    type Store = std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>;
+
+    #[cfg(target_os = "linux")]
+    fn serve() -> (String, Store) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/prefix", l.local_addr().unwrap());
+        let store = Store::default();
+        let s = store.clone();
+        thread::spawn(move || {
+            for conn in l.incoming() {
+                let (conn, s) = (conn.unwrap(), s.clone());
+                thread::spawn(move || {
+                    let mut r = BufReader::new(conn.try_clone().unwrap());
+                    let mut w = conn;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut parts = line.split_whitespace();
+                        let (method, path) = (parts.next().unwrap().to_string(), parts.next().unwrap().to_string());
+                        let mut len = 0;
+                        loop {
+                            let mut h = String::new();
+                            r.read_line(&mut h).unwrap();
+                            if h.trim().is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                len = v.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; len];
+                        r.read_exact(&mut body).unwrap();
+                        let (status, body) = match method.as_str() {
+                            "PUT" => {
+                                s.lock().unwrap().insert(path, body);
+                                (200, vec![])
+                            }
+                            _ => s.lock().unwrap().get(&path).map_or((404, vec![]), |b| (200, b.clone())),
+                        };
+                        write!(w, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                        w.write_all(&body).unwrap();
+                    }
+                });
+            }
+        });
+        (url, store)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_cache_round_trip_and_fallback() {
+        use Outcome::*;
+        let d = tmpdir("remote");
+        let root = d.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "A").unwrap();
+        fs::write(root.join("b.txt"), "B").unwrap();
+        let s = steps(CHAIN);
+        let (url, store) = serve();
+
+        let r = build(&root, &s, &opts(&d.join("cache1"), 4, Some(&url))).unwrap();
+        assert!(r.values().all(|o| *o == Built));
+        let keys: Vec<String> = store.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys.iter().filter(|k| k.starts_with("/prefix/ac/")).count(), 3);
+        assert!(keys.iter().any(|k| k.starts_with("/prefix/cas/")));
+
+        // Fresh machine: empty local cache, no outputs. Everything comes from the remote.
+        for o in ["out_a", "out_c", "log"] {
+            fs::remove_file(root.join(o)).unwrap();
+        }
+        fs::remove_dir_all(root.join("out_b")).unwrap();
+        let r = build(&root, &s, &opts(&d.join("cache2"), 4, Some(&url))).unwrap();
+        assert_eq!(outcomes(&r), [("a", Remote), ("b", Remote), ("c", Remote)]);
+        assert_eq!(fs::read_to_string(root.join("out_b/f")).unwrap(), "AB");
+        assert!(!root.join("log").exists(), "no command ran");
+
+        // A dead remote is a warning, not a failure.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let r = build(&root, &s, &opts(&d.join("cache3"), 4, Some(&format!("http://{dead}")))).unwrap();
+        assert!(r.values().all(|o| *o == Built));
+    }
+}
