@@ -1,0 +1,169 @@
+//! Local orchestration without a daemon: `fastcon up` is the foreground controller; `ps` and `down`
+//! work from other shells through the state file it keeps in `$XDG_DATA_HOME/fastcon/orch/<project>/`.
+
+mod health;
+mod plan;
+mod up;
+
+use crate::image::data_dir;
+use anyhow::{Context, Result, bail};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub use up::up;
+
+/// What `up` writes after every reconcile pass: the desired state and every replica it owns.
+#[derive(Serialize, Deserialize, Default)]
+struct State {
+    controller: u32,
+    file: PathBuf,
+    /// service -> (wanted replicas, spec hash)
+    desired: BTreeMap<String, (u32, String)>,
+    replicas: Vec<ReplicaState>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReplicaState {
+    name: String,
+    service: String,
+    pid: u32,
+    spec: String,
+    health: String,
+    ports: Vec<String>,
+    cgroup: Option<PathBuf>,
+}
+
+/// Project name and directory, like compose: the services file's directory name.
+fn project(file: &Path) -> Result<(PathBuf, String)> {
+    let dir = std::path::absolute(file)?.parent().context("services file has no directory")?.to_path_buf();
+    let dir = dir.canonicalize().unwrap_or(dir);
+    let name = dir.file_name().map(|n| n.to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
+    Ok((dir, name.unwrap_or_else(|| "root".into())))
+}
+
+fn state_dir(project: &str) -> PathBuf {
+    data_dir().join("orch").join(project)
+}
+
+fn volumes_dir(project: &str) -> PathBuf {
+    data_dir().join("volumes").join(project)
+}
+
+fn read_state(project: &str) -> Option<State> {
+    serde_json::from_slice(&fs::read(state_dir(project).join("state.json")).ok()?).ok()
+}
+
+/// Is `pid` still the process we recorded? Its argv must contain `marker`, so a reused pid is never signalled.
+fn alive(pid: u32, marker: &str) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == marker.as_bytes()))
+}
+
+/// `name:/ctr[:ro]` -> the volume name and the rest; a host path (anything with a slash, `.` or `..`) -> None.
+fn named_volume(v: &str) -> Result<Option<(&str, &str)>> {
+    let Some((src, rest)) = v.split_once(':') else { return Ok(None) };
+    if src.contains('/') || src == "." || src == ".." {
+        return Ok(None);
+    }
+    if src.is_empty() || !src.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        bail!("volume {v:?}: bad volume name {src:?}");
+    }
+    Ok(Some((src, rest)))
+}
+
+pub fn ps(file: &Path) -> Result<()> {
+    let (_, project) = project(file)?;
+    let Some(st) = read_state(&project) else {
+        println!("project {project}: not running");
+        return Ok(());
+    };
+    let up = if alive(st.controller, "up") { "running" } else { "gone" };
+    println!("project {project}: controller pid {} {up} ({})", st.controller, st.file.display());
+    println!("{:<12} {:>4} {:<14} {:>8} {:<10} {:<18} PORTS", "SERVICE", "WANT", "REPLICA", "PID", "STATE", "SPEC");
+    for r in &st.replicas {
+        let (want, spec) = st.desired.get(&r.service).cloned().unwrap_or((0, String::new()));
+        let state = if alive(r.pid, &r.name) { r.health.as_str() } else { "dead" };
+        let old = if spec == r.spec { "" } else { " (old)" };
+        println!("{:<12} {want:>4} {:<14} {:>8} {state:<10} {:<18} {}", r.service, r.name, r.pid, format!("{}{old}", r.spec), r.ports.join(","));
+    }
+    Ok(())
+}
+
+pub fn down(file: &Path, volumes: bool) -> Result<()> {
+    let (_, project) = project(file)?;
+    if let Some(st) = read_state(&project) {
+        // The controller stops its replicas in reverse dependency order; then catch anything it left.
+        if alive(st.controller, "up") {
+            let _ = kill(Pid::from_raw(st.controller as i32), Signal::SIGTERM);
+            wait_gone(&[(st.controller, "up")], Duration::from_secs(60));
+        }
+        let left: Vec<(u32, &str)> = st.replicas.iter().map(|r| (r.pid, r.name.as_str())).filter(|(p, n)| alive(*p, n)).collect();
+        for (pid, _) in &left {
+            let _ = kill(Pid::from_raw(*pid as i32), Signal::SIGTERM);
+        }
+        if !wait_gone(&left, Duration::from_secs(10)) {
+            for (pid, n) in &left {
+                if alive(*pid, n) {
+                    let _ = kill(Pid::from_raw(*pid as i32), Signal::SIGKILL);
+                }
+            }
+            wait_gone(&left, Duration::from_secs(5));
+        }
+        for cg in st.replicas.iter().filter_map(|r| r.cgroup.as_ref()) {
+            let _ = fs::remove_dir(cg);
+        }
+    }
+    let dir = state_dir(&project);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+    }
+    let vols = volumes_dir(&project);
+    if volumes && vols.exists() {
+        // Volume files belong to subuids, so only root of the user namespace can delete them.
+        let ok = std::process::Command::new(std::env::current_exe()?).args(["unshare", "--", "rm", "-rf"]).arg(&vols).status()?.success();
+        if !ok {
+            bail!("could not delete {}", vols.display());
+        }
+    }
+    println!("project {project}: down{}", if volumes { ", volumes deleted" } else { "" });
+    Ok(())
+}
+
+/// Poll until none of `procs` is alive; false on timeout.
+fn wait_gone(procs: &[(u32, &str)], timeout: Duration) -> bool {
+    let start = Instant::now();
+    while procs.iter().any(|(p, n)| alive(*p, n)) {
+        if start.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_named_volumes() {
+        let nv = |v| super::named_volume(v).unwrap();
+        assert_eq!(nv("pgdata:/var/lib/postgresql/data"), Some(("pgdata", "/var/lib/postgresql/data")));
+        assert_eq!(nv("cache_1:/c:ro"), Some(("cache_1", "/c:ro")));
+        assert_eq!(nv("./data:/data"), None);
+        assert_eq!(nv("/srv/x:/x"), None);
+        assert_eq!(nv(".:/app"), None);
+        assert_eq!(nv("plain"), None);
+        assert!(super::named_volume(":/x").is_err());
+        assert!(super::named_volume("a b:/x").is_err());
+    }
+
+    #[test]
+    fn alive_checks_the_marker() {
+        let me = std::process::id();
+        assert!(!super::alive(me, "no-such-arg-in-test-argv"));
+        assert!(!super::alive(u32::MAX, "x"));
+    }
+}

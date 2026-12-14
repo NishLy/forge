@@ -1,0 +1,551 @@
+//! `fastcon up`: the foreground controller. Each pass compares the services file with the live
+//! replicas (plan.rs) and applies the difference; replicas are `fastcon run` child processes.
+
+use super::health::{self, Probe};
+use super::plan::{self, Action, Health, Seen, Want};
+use super::{ReplicaState, State, alive, named_volume, project, read_state, state_dir, volumes_dir};
+use crate::config::{Config, Service};
+use anyhow::{Context, Result, bail};
+use nix::sys::signal::{SigHandler, Signal, kill, signal};
+use nix::unistd::Pid;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::CString;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use std::{fs, thread};
+
+/// Removed from the load balancer this long before SIGTERM, so in-flight requests finish.
+const DRAIN: Duration = Duration::from_secs(1);
+/// SIGKILL a replica that ignores SIGTERM this long.
+const GRACE: Duration = Duration::from_secs(10);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+/// Everything that makes a replica: when it changes, replicas are replaced.
+#[derive(Debug, Hash)]
+struct Spec {
+    target: String,
+    cmd: Vec<String>,
+    env: Vec<String>,
+    /// `-v` arguments, named volumes already resolved to their host directory.
+    volumes: Vec<String>,
+    /// Published ports: the host address the controller listens on, and the container port.
+    ports: Vec<(SocketAddr, u16)>,
+    /// CPU quota in µs per 100ms period.
+    cpu_quota: Option<u64>,
+    memory_mb: Option<u64>,
+}
+
+struct Svc {
+    spec: Rc<Spec>,
+    hash: u64,
+    replicas: u32,
+    depends_on: Vec<String>,
+    /// (probe, interval, retries)
+    health: (Option<Vec<String>>, Duration, u32),
+    fails: u32,
+    next_start: Instant,
+    aborted: Option<u64>,
+}
+
+struct Replica {
+    id: u64,
+    service: String,
+    name: String,
+    spec: Rc<Spec>,
+    hash: u64,
+    pid: u32,
+    /// Internal loopback port per published port.
+    ports: Vec<u16>,
+    health: Health,
+    fails: u32,
+    started: Instant,
+    next_probe: Instant,
+    probing: bool,
+    stopping: Option<Instant>,
+    termed: bool,
+    cgroup: Option<PathBuf>,
+}
+
+enum Event {
+    Exited(u64, io::Result<ExitStatus>),
+    Probe(u64, bool),
+}
+
+type Backends = Arc<Mutex<Vec<SocketAddr>>>;
+
+struct Ctl {
+    file: PathBuf,
+    dir: PathBuf,
+    project: String,
+    exe: PathBuf,
+    mtime: Option<SystemTime>,
+    order: Vec<String>,
+    svcs: BTreeMap<String, Svc>,
+    replicas: Vec<Replica>,
+    next_id: u64,
+    proxies: HashMap<SocketAddr, Backends>,
+    /// cgroup v2 directory replica groups are created in, and the controllers it delegates.
+    cgroup: Option<(PathBuf, String)>,
+    cg_warned: HashSet<&'static str>,
+    dead_cgroups: Vec<PathBuf>,
+    tx: Sender<Event>,
+}
+
+pub fn up(file: &Path) -> Result<()> {
+    let (dir, project) = project(file)?;
+    if let Some(st) = read_state(&project) {
+        if alive(st.controller, "up") {
+            bail!("project {project} is already up (controller pid {})", st.controller);
+        }
+        if st.replicas.iter().any(|r| alive(r.pid, &r.name)) {
+            bail!("project {project} has replicas left from a controller that died; run `fastcon down` first");
+        }
+    }
+    fs::create_dir_all(state_dir(&project))?;
+    for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        unsafe { signal(sig, SigHandler::Handler(on_stop)) }?;
+    }
+    let (tx, rx) = channel();
+    let mut c = Ctl {
+        file: std::path::absolute(file)?,
+        dir,
+        project,
+        exe: std::env::current_exe()?,
+        mtime: None,
+        order: vec![],
+        svcs: BTreeMap::new(),
+        replicas: vec![],
+        next_id: 1,
+        proxies: HashMap::new(),
+        cgroup: cgroup_parent(),
+        cg_warned: HashSet::new(),
+        dead_cgroups: vec![],
+        tx,
+    };
+    c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
+    c.load()?;
+    println!("fastcon: project {} up; Ctrl-C (or `fastcon down`) stops it", c.project);
+    while !STOP.load(Ordering::Relaxed) {
+        // Wake once a second, or as soon as a replica exits or a probe answers.
+        if let Ok(ev) = rx.recv_timeout(Duration::from_secs(1)) {
+            c.handle(ev);
+        }
+        while let Ok(ev) = rx.try_recv() {
+            c.handle(ev);
+        }
+        c.reload_if_changed();
+        c.reconcile();
+        c.probe();
+        c.write_state();
+    }
+    c.shutdown(&rx);
+    let _ = fs::remove_file(state_dir(&c.project).join("state.json"));
+    Ok(())
+}
+
+impl Ctl {
+    fn load(&mut self) -> Result<()> {
+        let cfg = Config::load(&self.file)?;
+        let order: Vec<String> = cfg.start_order()?.into_iter().map(String::from).collect();
+        let now = Instant::now();
+        let mut svcs = BTreeMap::new();
+        for (name, s) in &cfg.services {
+            let spec = self.spec(name, s)?;
+            if !self.dir.join(&spec.target).is_dir() {
+                // shortcut: pulls block the loop (and fork from a multithreaded process; only this thread prints), pre-pull with `fastcon pull` for big images.
+                crate::image::get(&spec.target, false).with_context(|| format!("service {name}"))?;
+            }
+            for (addr, _) in &spec.ports {
+                if !self.proxies.contains_key(addr) {
+                    // shortcut: a listener stays bound until `up` exits even if its port leaves the file; rebind on reload if that matters.
+                    let l = TcpListener::bind(addr).with_context(|| format!("service {name}: publish {addr}"))?;
+                    let b = Backends::default();
+                    self.proxies.insert(*addr, b.clone());
+                    thread::spawn(move || proxy(l, b));
+                }
+            }
+            let mut h = DefaultHasher::new();
+            spec.hash(&mut h);
+            let old = self.svcs.get(name);
+            let hc = s.health.as_ref();
+            svcs.insert(
+                name.clone(),
+                Svc {
+                    spec: Rc::new(spec),
+                    hash: h.finish(),
+                    replicas: s.replicas,
+                    depends_on: s.depends_on.clone(),
+                    health: (
+                        hc.map(|h| h.cmd.clone()),
+                        Duration::from_secs(hc.map_or(5, |h| h.interval_secs).max(1)),
+                        hc.map_or(3, |h| h.retries).max(1),
+                    ),
+                    fails: old.map_or(0, |o| o.fails),
+                    next_start: old.map_or(now, |o| o.next_start),
+                    aborted: old.and_then(|o| o.aborted),
+                },
+            );
+        }
+        self.svcs = svcs;
+        self.order = order;
+        Ok(())
+    }
+
+    fn spec(&self, name: &str, s: &Service) -> Result<Spec> {
+        // shortcut: `build` services need the Phase 2 builder; wire it in when src/build lands.
+        let Some(target) = s.image.clone() else { bail!("service {name}: `build` is not supported by `up` yet; use `image`") };
+        let mut volumes = vec![];
+        for v in &s.volumes {
+            volumes.push(match named_volume(v)? {
+                Some((vol, rest)) => {
+                    let host = volumes_dir(&self.project).join(vol);
+                    fs::create_dir_all(&host).with_context(|| format!("volume {}", host.display()))?;
+                    format!("{}:{rest}", host.display())
+                }
+                None => v.clone(),
+            });
+        }
+        Ok(Spec {
+            target,
+            cmd: s.cmd.clone(),
+            env: s.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+            volumes,
+            ports: s.ports.iter().map(|p| crate::parse_port(p)).collect::<Result<_>>().with_context(|| format!("service {name}"))?,
+            cpu_quota: s.cpus.map(|c| (c * 100_000.0) as u64),
+            memory_mb: s.memory_mb,
+        })
+    }
+
+    fn reload_if_changed(&mut self) {
+        let m = fs::metadata(&self.file).and_then(|m| m.modified()).ok();
+        if m == self.mtime {
+            return;
+        }
+        self.mtime = m;
+        match self.load() {
+            Ok(()) => println!("fastcon: reloaded {}", self.file.display()),
+            Err(e) => eprintln!("fastcon: {e:#}; keeping the previous config"),
+        }
+    }
+
+    fn handle(&mut self, ev: Event) {
+        match ev {
+            Event::Exited(id, status) => {
+                let Some(i) = self.replicas.iter().position(|r| r.id == id) else { return };
+                let r = self.replicas.remove(i);
+                self.dead_cgroups.extend(r.cgroup);
+                let status = status.map_or_else(|e| e.to_string(), |s| s.to_string());
+                if r.stopping.is_some() {
+                    println!("fastcon: {} stopped", r.name);
+                } else if let Some(s) = self.svcs.get_mut(&r.service) {
+                    s.fails += 1;
+                    s.next_start = Instant::now() + plan::backoff(s.fails);
+                    println!("fastcon: {} crashed ({status}); restarting in {:?}", r.name, plan::backoff(s.fails));
+                }
+            }
+            Event::Probe(id, ok) => {
+                let Some(r) = self.replicas.iter_mut().find(|r| r.id == id) else { return };
+                r.probing = false;
+                if ok {
+                    r.fails = 0;
+                    if r.health == Health::Starting {
+                        r.health = Health::Healthy;
+                        println!("fastcon: {} healthy", r.name);
+                        if let Some(s) = self.svcs.get_mut(&r.service) {
+                            s.fails = 0;
+                        }
+                    }
+                } else if r.health == Health::Healthy {
+                    r.fails += 1;
+                    let retries = self.svcs.get(&r.service).map_or(3, |s| s.health.2);
+                    if r.fails >= retries {
+                        r.health = Health::Unhealthy;
+                        println!("fastcon: {} unhealthy after {} failed checks; replacing it", r.name, r.fails);
+                    }
+                }
+            }
+        }
+    }
+
+    fn reconcile(&mut self) {
+        let now = Instant::now();
+        for r in self.replicas.iter_mut().filter(|r| r.health == Health::Starting && r.stopping.is_none()) {
+            let (_, interval, retries) = self.svcs.get(&r.service).map_or((None, Duration::ZERO, 0), |s| s.health.clone());
+            // Generous: the first start of an image also sets up its overlay.
+            if now - r.started > Duration::from_secs(30) + interval * retries {
+                r.health = Health::Unhealthy;
+                println!("fastcon: {} never became healthy", r.name);
+            }
+        }
+        let desired: Vec<(String, Want)> = self
+            .order
+            .iter()
+            .map(|n| {
+                let s = &self.svcs[n];
+                let w = Want { replicas: s.replicas, hash: s.hash, depends_on: s.depends_on.clone(), can_start: now >= s.next_start, aborted: s.aborted };
+                (n.clone(), w)
+            })
+            .collect();
+        let seen: Vec<Seen> = self
+            .replicas
+            .iter()
+            .filter(|r| r.stopping.is_none())
+            .map(|r| Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health })
+            .collect();
+        for a in plan::plan(&desired, &seen) {
+            match a {
+                Action::Start { service, hash } => {
+                    if let Err(e) = self.start(&service, hash) {
+                        eprintln!("fastcon: start {service}: {e:#}");
+                        let s = self.svcs.get_mut(&service).unwrap();
+                        s.fails += 1;
+                        s.next_start = now + plan::backoff(s.fails);
+                    }
+                }
+                Action::Stop(id) => {
+                    let r = self.replicas.iter_mut().find(|r| r.id == id).unwrap();
+                    r.stopping = Some(now);
+                    if let (Health::Unhealthy, Some(s)) = (r.health, self.svcs.get_mut(&r.service)) {
+                        s.fails += 1;
+                        s.next_start = now + plan::backoff(s.fails);
+                    }
+                }
+                Action::Abort { service, hash } => {
+                    println!("fastcon: rollout of {service} aborted: the new spec never became healthy; keeping the old replicas");
+                    self.svcs.get_mut(&service).unwrap().aborted = Some(hash);
+                }
+            }
+        }
+        for r in &mut self.replicas {
+            let Some(since) = r.stopping else { continue };
+            if now - since >= DRAIN + GRACE {
+                let _ = kill(Pid::from_raw(r.pid as i32), Signal::SIGKILL);
+            } else if now - since >= DRAIN && !r.termed {
+                let _ = kill(Pid::from_raw(r.pid as i32), Signal::SIGTERM);
+                r.termed = true;
+            }
+        }
+        self.dead_cgroups.retain(|p| fs::remove_dir(p).is_err());
+        // Only healthy replicas that aren't stopping take connections.
+        for (addr, b) in &self.proxies {
+            let live = self.replicas.iter().filter(|r| r.health == Health::Healthy && r.stopping.is_none());
+            let ports = live.flat_map(|r| r.spec.ports.iter().zip(&r.ports).filter(|((h, _), _)| h == addr).map(|(_, p)| SocketAddr::from(([127, 0, 0, 1], *p))));
+            *b.lock().unwrap() = ports.collect();
+        }
+    }
+
+    fn start(&mut self, service: &str, hash: u64) -> Result<()> {
+        let svc = &self.svcs[service];
+        // A start with an old hash keeps an aborted rollout's old spec running.
+        let spec = if hash == svc.hash { svc.spec.clone() } else { self.replicas.iter().find(|r| r.hash == hash).context("old spec gone")?.spec.clone() };
+        let name = (1..).map(|i| format!("{service}-{i}")).find(|n| !self.replicas.iter().any(|r| r.name == *n)).unwrap();
+        // shortcut: the port is free when we look but another process could take it before the replica binds; a failed bind just crashes and retries.
+        let ports = spec.ports.iter().map(|_| Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())).collect::<Result<Vec<u16>>>()?;
+
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(["run", "--name", &name]);
+        for v in &spec.volumes {
+            cmd.args(["-v", v]);
+        }
+        for e in &spec.env {
+            cmd.args(["-e", e]);
+        }
+        for ((_, ctr), p) in spec.ports.iter().zip(&ports) {
+            cmd.args(["-p", &format!("127.0.0.1:{p}:{ctr}")]);
+        }
+        cmd.arg(&spec.target).arg("--").args(&spec.cmd);
+        // Own process group: Ctrl-C reaches only the controller, which stops replicas in order.
+        cmd.current_dir(&self.dir).stdin(Stdio::null()).process_group(0);
+        let cgroup = self.cgroup(&name, &spec);
+        if let Some(cg) = &cgroup {
+            let procs = CString::new(cg.join("cgroup.procs").into_os_string().into_encoded_bytes())?;
+            // Join the cgroup before exec, so the whole container starts inside it. Syscalls only: we just forked.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let fd = libc::open(procs.as_ptr(), libc::O_WRONLY);
+                    if fd < 0 || libc::write(fd, b"0".as_ptr().cast(), 1) != 1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    libc::close(fd);
+                    Ok(())
+                })
+            };
+        }
+        let mut child = cmd.spawn().context("spawn fastcon run")?;
+        let (id, pid, tx) = (self.next_id, child.id(), self.tx.clone());
+        self.next_id += 1;
+        thread::spawn(move || drop(tx.send(Event::Exited(id, child.wait()))));
+        println!("fastcon: {name} starting (pid {pid})");
+        let now = Instant::now();
+        self.replicas.push(Replica {
+            id,
+            service: service.into(),
+            name,
+            spec,
+            hash,
+            pid,
+            ports,
+            health: Health::Starting,
+            fails: 0,
+            started: now,
+            next_probe: now + Duration::from_secs(1),
+            probing: false,
+            stopping: None,
+            termed: false,
+            cgroup,
+        });
+        Ok(())
+    }
+
+    /// A cgroup with the spec's CPU and memory limits, if the user's systemd slice delegates those controllers.
+    // shortcut: creates the group directly under our parent slice instead of asking systemd for a scope over D-Bus; do that if systemd starts reaping them.
+    fn cgroup(&mut self, name: &str, spec: &Spec) -> Option<PathBuf> {
+        let limits = [
+            ("cpu", "cpu.max", spec.cpu_quota.map(|q| format!("{q} 100000"))),
+            ("memory", "memory.max", spec.memory_mb.map(|m| (m << 20).to_string())),
+        ];
+        let mut set = vec![];
+        for (ctl, file, value) in limits {
+            let Some(value) = value else { continue };
+            match &self.cgroup {
+                Some((_, have)) if have.split_whitespace().any(|c| c == ctl) => set.push((file, value)),
+                _ if self.cg_warned.insert(ctl) => {
+                    eprintln!("fastcon: warning: {ctl} limits need cgroup v2 delegation of `{ctl}` to this user's slice; skipping them")
+                }
+                _ => {}
+            }
+        }
+        let (parent, _) = self.cgroup.as_ref().filter(|_| !set.is_empty())?;
+        let dir = parent.join(format!("fastcon-{}-{name}", self.project));
+        let made = fs::create_dir(&dir).or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) });
+        match made.and_then(|_| set.iter().try_for_each(|(f, v)| fs::write(dir.join(f), v))) {
+            Ok(()) => Some(dir),
+            Err(e) => {
+                eprintln!("fastcon: warning: cgroup {}: {e}; running {name} without limits", dir.display());
+                let _ = fs::remove_dir(&dir);
+                None
+            }
+        }
+    }
+
+    fn probe(&mut self) {
+        let now = Instant::now();
+        for r in &mut self.replicas {
+            if r.probing || r.stopping.is_some() || r.health == Health::Unhealthy || now < r.next_probe {
+                continue;
+            }
+            let (cmd, interval, _) = &self.svcs.get(&r.service).map_or((None, Duration::from_secs(5), 3), |s| s.health.clone());
+            let p = match (cmd, r.spec.ports.first()) {
+                (Some(c), _) => Probe::Cmd(c.clone()),
+                (None, Some((_, port))) => Probe::Tcp(*port),
+                (None, None) => Probe::Running,
+            };
+            // Poll starting replicas every second so they join the load balancer quickly.
+            r.next_probe = now + if r.health == Health::Starting { Duration::from_secs(1) } else { *interval };
+            r.probing = true;
+            let (id, pid, tx, timeout) = (r.id, r.pid, self.tx.clone(), *interval);
+            thread::spawn(move || drop(tx.send(Event::Probe(id, health::probe(pid, &p, timeout)))));
+        }
+    }
+
+    fn write_state(&self) {
+        let st = State {
+            controller: std::process::id(),
+            file: self.file.clone(),
+            desired: self.svcs.iter().map(|(n, s)| (n.clone(), (s.replicas, format!("{:016x}", s.hash)))).collect(),
+            replicas: self
+                .replicas
+                .iter()
+                .map(|r| ReplicaState {
+                    name: r.name.clone(),
+                    service: r.service.clone(),
+                    pid: r.pid,
+                    spec: format!("{:016x}", r.hash),
+                    health: if r.stopping.is_some() { "stopping".into() } else { format!("{:?}", r.health).to_lowercase() },
+                    ports: r.spec.ports.iter().zip(&r.ports).map(|((h, c), p)| format!("{h}->127.0.0.1:{p}->{c}")).collect(),
+                    cgroup: r.cgroup.clone(),
+                })
+                .collect(),
+        };
+        let dir = state_dir(&self.project);
+        let tmp = dir.join("state.json.tmp");
+        // Write then rename, so `ps` and `down` never read half a file.
+        let res = serde_json::to_vec_pretty(&st).map_err(io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, dir.join("state.json")));
+        if let Err(e) = res {
+            eprintln!("fastcon: write state: {e}");
+        }
+    }
+
+    /// Stop dependents before their dependencies: services in reverse start order, each fully before the next.
+    fn shutdown(&mut self, rx: &Receiver<Event>) {
+        println!("fastcon: stopping project {}", self.project);
+        let mut order: Vec<String> = self.order.iter().rev().cloned().collect();
+        order.extend(self.replicas.iter().map(|r| r.service.clone()).filter(|s| !self.order.contains(s)));
+        for svc in order {
+            let now = Instant::now();
+            for r in self.replicas.iter_mut().filter(|r| r.service == svc) {
+                let _ = kill(Pid::from_raw(r.pid as i32), Signal::SIGTERM);
+                r.stopping.get_or_insert(now);
+            }
+            let mut killed = false;
+            while self.replicas.iter().any(|r| r.service == svc) {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(ev) => self.handle(ev),
+                    Err(_) if !killed && now.elapsed() > GRACE => {
+                        for r in self.replicas.iter().filter(|r| r.service == svc) {
+                            let _ = kill(Pid::from_raw(r.pid as i32), Signal::SIGKILL);
+                        }
+                        killed = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(200)); // let the last containers' processes leave their cgroups
+        for cg in self.dead_cgroups.drain(..) {
+            let _ = fs::remove_dir(cg);
+        }
+    }
+}
+
+/// cgroup v2: the parent of our own cgroup, if we may create groups in it, and its delegated controllers.
+fn cgroup_parent() -> Option<(PathBuf, String)> {
+    let own = fs::read_to_string("/proc/self/cgroup").ok()?.lines().find_map(|l| l.strip_prefix("0::").map(String::from))?;
+    let parent = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/')).parent()?.to_path_buf();
+    let ctl = fs::read_to_string(parent.join("cgroup.subtree_control")).ok()?;
+    nix::unistd::access(&parent, nix::unistd::AccessFlags::W_OK).ok()?;
+    Some((parent, ctl))
+}
+
+/// Round-robin each connection to a healthy replica, skipping any that refuse (one that just died).
+fn proxy(listener: TcpListener, backends: Backends) {
+    for (n, conn) in listener.incoming().flatten().enumerate() {
+        let list = backends.lock().unwrap().clone();
+        thread::spawn(move || {
+            let Some(up) = (0..list.len()).find_map(|i| TcpStream::connect(list[(n + i) % list.len()]).ok()) else { return };
+            let (Ok(mut a), Ok(mut b)) = (conn.try_clone(), up.try_clone()) else { return };
+            let t = thread::spawn(move || {
+                let _ = io::copy(&mut a, &mut b);
+                let _ = b.shutdown(Shutdown::Write);
+            });
+            let (mut conn, mut up) = (conn, up);
+            let _ = io::copy(&mut up, &mut conn);
+            let _ = conn.shutdown(Shutdown::Write);
+            let _ = t.join();
+        });
+    }
+}
