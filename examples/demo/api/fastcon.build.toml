@@ -1,0 +1,6 @@
+# Replaces the detected Go step: a static binary is the whole container root, no base image needed.
+[build.go]
+cmd = "mkdir -p rootfs && go build -o rootfs/api ."
+inputs = ["go.mod", "*.go"]
+outputs = ["rootfs"]
+env = { CGO_ENABLED = "0" }

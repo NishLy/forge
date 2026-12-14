@@ -3,7 +3,7 @@
 
 use super::health::{self, Probe};
 use super::plan::{self, Action, Health, Seen, Want};
-use super::{ReplicaState, State, alive, named_volume, project, read_state, state_dir, volumes_dir};
+use super::{ReplicaState, State, alive, project, read_state, state_dir, volume_arg};
 use crate::config::{Config, Service};
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -217,17 +217,7 @@ impl Ctl {
             }
             (None, None) => unreachable!("Config::parse requires image or build"),
         };
-        let mut volumes = vec![];
-        for v in &s.volumes {
-            volumes.push(match named_volume(v)? {
-                Some((vol, rest)) => {
-                    let host = volumes_dir(&self.project).join(vol);
-                    fs::create_dir_all(&host).with_context(|| format!("volume {}", host.display()))?;
-                    format!("{}:{rest}", host.display())
-                }
-                None => v.clone(),
-            });
-        }
+        let volumes = s.volumes.iter().map(|v| volume_arg(&self.project, v)).collect::<Result<Vec<_>>>()?;
         Ok(Spec {
             target,
             build,

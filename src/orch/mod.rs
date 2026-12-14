@@ -39,7 +39,7 @@ struct ReplicaState {
 }
 
 /// Project name and directory, like compose: the services file's directory name.
-fn project(file: &Path) -> Result<(PathBuf, String)> {
+pub fn project(file: &Path) -> Result<(PathBuf, String)> {
     let dir = std::path::absolute(file)?.parent().context("services file has no directory")?.to_path_buf();
     let dir = dir.canonicalize().unwrap_or(dir);
     let name = dir.file_name().map(|n| n.to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
@@ -64,6 +64,19 @@ fn alive(pid: u32, marker: &str) -> bool {
 }
 
 /// `name:/ctr[:ro]` -> the volume name and the rest; a host path (anything with a slash, `.` or `..`) -> None.
+/// The `-v` argument for a services-file volume: a named volume becomes the project's volume dir
+/// (created on first use, kept across runs); anything else passes through.
+pub fn volume_arg(project: &str, v: &str) -> Result<String> {
+    Ok(match named_volume(v)? {
+        Some((vol, rest)) => {
+            let host = volumes_dir(project).join(vol);
+            fs::create_dir_all(&host).with_context(|| format!("volume {}", host.display()))?;
+            format!("{}:{rest}", host.display())
+        }
+        None => v.to_string(),
+    })
+}
+
 fn named_volume(v: &str) -> Result<Option<(&str, &str)>> {
     let Some((src, rest)) = v.split_once(':') else { return Ok(None) };
     if src.contains('/') || src == "." || src == ".." {

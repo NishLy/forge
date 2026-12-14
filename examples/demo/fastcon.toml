@@ -1,0 +1,22 @@
+# fastcon demo: `fastcon dev` (hot reload) or `fastcon up` (replicas, rolling updates).
+# Run ./test.sh to check every feature end to end.
+
+# Started first: `api` waits until `redis-cli ping` succeeds inside this container.
+# shortcut: containers have no network to each other yet, so `api` doesn't talk to redis;
+# this service only shows start ordering, health checks and a persistent named volume.
+[services.cache]
+image = "redis:alpine"
+cmd = ["redis-server", "--appendonly", "yes"]
+volumes = ["cache:/data"]
+health = { cmd = ["redis-cli", "ping"], interval_secs = 1, retries = 5 }
+
+# Built from ./api with `fastcon build`: a static Go binary in an otherwise empty rootfs.
+[services.api]
+build = "./api"
+cmd = ["/api"]
+ports = ["127.0.0.1:18090:8080"]
+volumes = ["visits:/data"]          # named volume, shared by the replicas and kept across runs
+env = { GREETING = "hello" }
+depends_on = ["cache"]
+replicas = 2
+watch = ["api"]

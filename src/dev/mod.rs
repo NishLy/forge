@@ -34,6 +34,8 @@ struct Dev<'a> {
     cfg: &'a Config,
     /// fastcon.toml's directory: relative volumes, build and watch paths resolve against it.
     base: PathBuf,
+    /// Project name, as `fastcon up` derives it: named volumes are shared with `up`.
+    project: String,
     order: Vec<&'a str>,
     running: BTreeMap<&'a str, Child>,
     width: usize,
@@ -53,6 +55,7 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
         order: cfg.start_order()?,
         cfg: &cfg,
         base,
+        project: crate::orch::project(file)?.1,
         running: BTreeMap::new(),
         width: cfg.services.keys().map(|k| k.len()).max().unwrap_or(0),
         only,
@@ -67,7 +70,8 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
     }
     let res = dev.order.clone().into_iter().try_for_each(|n| dev.start(n));
     if res.is_ok() {
-        drain(&events); // startup isn't an edit
+        // No drain here: builds ran before the watcher existed and containers only write under the
+        // ignored `rootfs`, so anything seen now is a real edit (e.g. one saved while services started).
         let mut pending = watch::Debounce::default();
         while !STOP.load(Ordering::Relaxed) {
             if let Ok(p) = events.recv_timeout(TICK) {
@@ -155,7 +159,7 @@ impl<'a> Dev<'a> {
             cmd.args(["-p", p]);
         }
         for v in &svc.volumes {
-            cmd.args(["-v", v]);
+            cmd.arg("-v").arg(crate::orch::volume_arg(&self.project, v)?);
         }
         for (k, v) in &svc.env {
             cmd.arg("-e").arg(format!("{k}={v}"));
