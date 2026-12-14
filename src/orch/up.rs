@@ -434,7 +434,10 @@ impl Ctl {
             match &self.cgroup {
                 Some((_, have)) if have.split_whitespace().any(|c| c == ctl) => set.push((file, value)),
                 _ if self.cg_warned.insert(ctl) => {
-                    eprintln!("fastcon: warning: {ctl} limits need cgroup v2 delegation of `{ctl}` to this user's slice; skipping them")
+                    eprintln!(
+                        "fastcon: warning: {ctl} limits need cgroup v2 delegation of `{ctl}`; skipping them. \
+                         Start fastcon under a delegated scope to get it: systemd-run --user --scope -p Delegate=yes fastcon up"
+                    )
                 }
                 _ => {}
             }
