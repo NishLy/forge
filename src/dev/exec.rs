@@ -1,0 +1,100 @@
+//! `fastcon exec <svc> -- cmd`: join a running service's namespaces and run a command there.
+
+use anyhow::{Context, Result, bail};
+use nix::sched::{CloneFlags, setns};
+use nix::sys::signal::{SigHandler, Signal, signal};
+use nix::sys::wait::{WaitStatus, waitpid};
+use nix::unistd::{ForkResult, chdir, chroot, execvp, fchdir, fork};
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::path::PathBuf;
+
+/// Holds the pid of the service's `fastcon run` process, written by `fastcon dev`.
+// shortcut: one pidfile per service name, so two `fastcon dev` sessions with the same service names clash; key by project dir when that happens.
+pub fn pidfile(svc: &str) -> PathBuf {
+    crate::image::data_dir().join("dev").join(format!("{svc}.pid"))
+}
+
+/// Host pid of the container's PID 1: the child of `fastcon run` that is pid 1 in its own namespace.
+pub fn init_pid(run_pid: u32) -> Option<u32> {
+    children(run_pid).into_iter().find(|c| status_field(*c, "NSpid:").is_some_and(|v| v.split_whitespace().last() == Some("1")))
+}
+
+fn children(pid: u32) -> Vec<u32> {
+    let want = pid.to_string();
+    let procs = fs::read_dir("/proc").into_iter().flatten().flatten();
+    procs
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|p| status_field(*p, "PPid:").is_some_and(|v| v == want))
+        .collect()
+}
+
+fn status_field(pid: u32, key: &str) -> Option<String> {
+    let s = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    s.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim().to_string())
+}
+
+pub fn exec(svc: &str, cmd: &[String]) -> Result<i32> {
+    let run_pid: u32 = fs::read_to_string(pidfile(svc))
+        .with_context(|| format!("{svc} is not running under `fastcon dev`"))?
+        .trim()
+        .parse()?;
+    let init = init_pid(run_pid).with_context(|| format!("{svc}: container is not up (fastcon run pid {run_pid})"))?;
+    // The app (init's child) has the image's environment; init itself still shows fastcon's.
+    let env = children(init)
+        .first()
+        .and_then(|app| fs::read(format!("/proc/{app}/environ")).ok())
+        .map(|b| b.split(|c| *c == 0).filter(|v| !v.is_empty()).map(|v| String::from_utf8_lossy(v).into_owned()).collect())
+        .unwrap_or_else(|| vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()]);
+
+    // Open everything first: after joining the mount namespace, /proc is the container's.
+    let ns = [
+        ("user", CloneFlags::CLONE_NEWUSER), // first, so we hold capabilities over the rest
+        ("mnt", CloneFlags::CLONE_NEWNS),
+        ("pid", CloneFlags::CLONE_NEWPID),
+        ("uts", CloneFlags::CLONE_NEWUTS),
+        ("ipc", CloneFlags::CLONE_NEWIPC),
+        ("net", CloneFlags::CLONE_NEWNET),
+    ]
+    .map(|(n, f)| File::open(format!("/proc/{init}/ns/{n}")).map(|fd| (n, fd, f)));
+    let root = File::open(format!("/proc/{init}/root")).context("open container root")?;
+    for r in ns {
+        let (n, fd, f) = r.context("open namespace")?;
+        setns(fd, f).with_context(|| format!("setns {n}"))?;
+    }
+    // The mount namespace's root is not the pivoted rootfs; take init's root explicitly.
+    fchdir(&root).context("fchdir root")?;
+    chroot(".").context("chroot")?;
+    chdir("/")?;
+
+    let argv: Vec<CString> = cmd.iter().map(|a| CString::new(a.as_str())).collect::<Result<_, _>>()?;
+    // setns(pid) only applies to children, so the command runs in a fork.
+    match unsafe { fork() }.context("fork")? {
+        ForkResult::Child => {
+            // Single-threaded child: safe to replace the environment wholesale before exec.
+            for (k, _) in std::env::vars_os() {
+                unsafe { std::env::remove_var(k) };
+            }
+            for (k, v) in env.iter().filter_map(|kv| kv.split_once('=')) {
+                unsafe { std::env::set_var(k, v) };
+            }
+            let err = execvp(&argv[0], &argv).unwrap_err();
+            eprintln!("fastcon: exec {}: {err}", cmd[0]);
+            std::process::exit(127);
+        }
+        ForkResult::Parent { child } => {
+            // Like system(): Ctrl-C is for the command, not for us.
+            for sig in [Signal::SIGINT, Signal::SIGQUIT] {
+                unsafe { signal(sig, SigHandler::SigIgn) }?;
+            }
+            loop {
+                match waitpid(child, None) {
+                    Ok(WaitStatus::Exited(_, code)) => return Ok(code),
+                    Ok(WaitStatus::Signaled(_, sig, _)) => return Ok(128 + sig as i32),
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+                    Err(e) => bail!("waitpid: {e}"),
+                }
+            }
+        }
+    }
+}

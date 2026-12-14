@@ -14,6 +14,7 @@ toml = "1.2.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 flate2 = "1.1.11"
 libc = "0.2.191"
+notify = { version = "8.2", default-features = false }
 nix = { version = "0.32.0", features = ["sched", "mount", "process", "signal", "hostname", "fs", "user"] }
 tar = "0.4.47"
 ureq = "3.6.0"

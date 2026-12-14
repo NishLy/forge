@@ -9,6 +9,8 @@ mod image;
 mod linux;
 mod build;
 mod config;
+#[cfg(target_os = "linux")]
+mod dev;
 mod win_native;
 
 /// Daemonless, rootless container runtime.
@@ -55,6 +57,23 @@ enum Cmd {
         /// Shared HTTP cache in the bazel-remote layout, e.g. http://cache:8080. Linux only for now.
         #[arg(long)]
         remote_cache: Option<String>,
+    },
+    /// Run fastcon.toml's services in the foreground: dependency order, merged logs, hot reload. Linux only for now.
+    Dev {
+        #[arg(short, long, default_value = "fastcon.toml")]
+        file: PathBuf,
+        /// Show only this service's logs.
+        #[arg(long)]
+        only: Option<String>,
+        /// Keep this service attached to the terminal, stdin included, e.g. for a debugger prompt.
+        #[arg(long)]
+        debug: Option<String>,
+    },
+    /// Run a command inside a service started by `fastcon dev`. Linux only.
+    Exec {
+        service: String,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
     },
 }
 
@@ -123,6 +142,18 @@ fn main() -> Result<()> {
             return image::get(&image, true).map(|_| ());
             #[cfg(not(target_os = "linux"))]
             bail!("pull: images need the Linux VM backend, not built yet ({image})");
+        }
+        Cmd::Dev { file, only, debug } => {
+            #[cfg(target_os = "linux")]
+            return dev::run(&file, only.as_deref(), debug.as_deref());
+            #[cfg(not(target_os = "linux"))]
+            bail!("dev is not supported on this OS yet ({}, {only:?}, {debug:?})", file.display());
+        }
+        Cmd::Exec { service, cmd } => {
+            #[cfg(target_os = "linux")]
+            std::process::exit(dev::exec(&service, &cmd)?);
+            #[cfg(not(target_os = "linux"))]
+            bail!("exec is Linux only ({service} {cmd:?})");
         }
     };
     let volumes = volumes.iter().map(|v| parse_volume(v)).collect::<Result<Vec<_>>>()?;
