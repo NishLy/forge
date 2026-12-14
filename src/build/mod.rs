@@ -108,6 +108,7 @@ pub fn run(dir: &Path, jobs: Option<usize>, remote: Option<String>) -> Result<()
 
 /// Build a `fastcon.toml` service's `build` dir. It must produce a `rootfs` dir, the container's root.
 /// The digest changes whenever any step's cache key does, so callers can tell a new build from the last one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // callers (dev, up) are Linux-only
 pub fn service(dir: &Path) -> Result<(PathBuf, String)> {
     use sha2::{Digest, Sha256};
     let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
