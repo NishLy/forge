@@ -50,9 +50,12 @@ fn node(root: &Path, steps: &mut BTreeMap<String, Step>) -> Result<()> {
     let pkg: serde_json::Value = serde_json::from_str(&fs::read_to_string(root.join("package.json"))?).context("package.json")?;
     let locked = root.join("package-lock.json").is_file();
     let ins = inputs(root, &["package.json", "package-lock.json"], &[]);
-    steps.insert("npm-install".into(), step(if locked { "npm ci" } else { "npm install" }, ins, &["node_modules"], &[]));
+    // npm skips node_modules when there are no dependencies, but it is the step's declared output.
+    let cmd = format!("{} && node -e \"require('fs').mkdirSync('node_modules',{{recursive:true}})\"", if locked { "npm ci" } else { "npm install" });
+    steps.insert("npm-install".into(), step(&cmd, ins, &["node_modules"], &[]));
     if pkg["scripts"]["build"].is_string() {
-        let ins = inputs(root, &["package.json", "tsconfig.json"], &["src/**"]);
+        // Whole project: build configs live at the root (vite.config.ts, build.js); node_modules/dist are outputs, so skipped.
+        let ins = inputs(root, &[], &["**"]);
         steps.insert("npm-build".into(), step("npm run build", ins, &["dist"], &["npm-install"]));
     }
     Ok(())
@@ -65,7 +68,10 @@ fn python(root: &Path, steps: &mut BTreeMap<String, Step>) {
         steps.insert("pip-deps".into(), step(&cmd, inputs(root, &["requirements.txt"], &[]), &[".fastcon/pydeps"], &[]));
     }
     if root.join("pyproject.toml").is_file() {
-        let cmd = format!("{py} -m pip wheel --no-deps -w dist .");
+        // setuptools leaves build/ and *.egg-info in the tree; their .py copies would change the next build's inputs.
+        // shortcut: a non-hidden virtualenv dir (e.g. `venv/`) is hashed as input; name it `.venv` or override the step's inputs.
+        let clean = "import glob,os,shutil; [shutil.rmtree(p) for p in ['build', *glob.glob('*.egg-info')] if os.path.isdir(p)]";
+        let cmd = format!("{py} -m pip wheel --no-deps -w dist . && {py} -c \"{clean}\"");
         steps.insert("py-wheel".into(), step(&cmd, inputs(root, &["pyproject.toml"], &["**/*.py"]), &["dist"], &[]));
     }
 }
