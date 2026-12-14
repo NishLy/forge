@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 mod image;
 #[cfg(target_os = "linux")]
 mod linux;
+mod config;
 mod win_native;
 
 /// Daemonless, rootless container runtime.
