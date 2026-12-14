@@ -40,7 +40,10 @@ fn rust(root: &Path) -> Result<Step> {
     let bin = name.filter(|_| root.join("src/main.rs").is_file()).map(|n| format!("target/release/{n}{}", std::env::consts::EXE_SUFFIX));
     let ins = inputs(root, &["Cargo.toml", "Cargo.lock", "build.rs"], &["src/**/*.rs"]);
     let outs: Vec<&str> = bin.iter().map(|b| b.as_str()).collect();
-    Ok(step("cargo build --release", ins, &outs, &[]))
+    let mut s = step("cargo build --release", ins, &outs, &[]);
+    // The declared output is under ./target; a CARGO_TARGET_DIR from the user's shell would move it.
+    s.env.insert("CARGO_TARGET_DIR".into(), "target".into());
+    Ok(s)
 }
 
 fn node(root: &Path, steps: &mut BTreeMap<String, Step>) -> Result<()> {
