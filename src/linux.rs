@@ -1,0 +1,306 @@
+//! Rootless Linux backend: user + mount + pid + uts + ipc + net namespaces, pivot_root, exec.
+//! No daemon: this process is the container's parent and lives exactly as long as it.
+
+use crate::RunSpec;
+use anyhow::{Context, Result, bail};
+use nix::mount::{MntFlags, MsFlags, mount, umount2};
+use nix::sched::{CloneFlags, unshare};
+use nix::sys::signal::{SigHandler, Signal, signal};
+use nix::sys::statvfs::{FsFlags, statvfs};
+use nix::sys::wait::{WaitStatus, waitpid};
+use nix::unistd::{ForkResult, Pid, chdir, execvp, fork, getgid, getuid, pivot_root, sethostname};
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+static CHILD: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward(sig: libc::c_int) {
+    let pid = CHILD.load(Ordering::Relaxed);
+    if pid > 0 {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
+pub fn run(spec: &RunSpec) -> Result<i32> {
+    // Bind published ports while still in the host network namespace; the sockets stay there.
+    let listeners = spec
+        .ports
+        .iter()
+        .map(|(addr, ctr)| Ok((TcpListener::bind(addr).with_context(|| format!("publish {addr}"))?, *ctr)))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(s) = &spec.scratch {
+        for d in ["upper", "work", "merged"] {
+            fs::create_dir_all(s.join(d))?;
+        }
+    }
+
+    let (uid, gid) = (getuid(), getgid());
+    unshare(
+        CloneFlags::CLONE_NEWUSER
+            | CloneFlags::CLONE_NEWNS
+            | CloneFlags::CLONE_NEWPID
+            | CloneFlags::CLONE_NEWUTS
+            | CloneFlags::CLONE_NEWIPC
+            | CloneFlags::CLONE_NEWNET,
+    )
+    .map_err(|e| anyhow::anyhow!("unshare: {e}{}", userns_hint()))?;
+
+    // shortcut: maps only our own uid/gid to root, so images that switch to other users (nginx workers, postgres) fail; add newuidmap + /etc/subuid next.
+    fs::write("/proc/self/uid_map", format!("0 {uid} 1"))
+        .map_err(|e| anyhow::anyhow!("uid_map: {e}{}", userns_hint()))?;
+    fs::write("/proc/self/setgroups", "deny").context("setgroups")?;
+    fs::write("/proc/self/gid_map", format!("0 {gid} 1")).context("gid_map")?;
+
+    // The first child of a process that unshared CLONE_NEWPID becomes PID 1 of the new namespace.
+    let code = match unsafe { fork() }.context("fork")? {
+        ForkResult::Child => {
+            // Errors here can't propagate to the parent; print and exit like a failed exec.
+            let err = child(spec).unwrap_err();
+            eprintln!("fastcon: {err:#}");
+            std::process::exit(127);
+        }
+        ForkResult::Parent { child } => {
+            CHILD.store(child.as_raw(), Ordering::Relaxed);
+            for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
+                unsafe { signal(sig, SigHandler::Handler(forward)) }?;
+            }
+            // After unshare(CLONE_NEWPID) this process can't create threads, so ports are forwarded
+            // by a second child: it lands in the container's pid namespace and dies with it.
+            if !listeners.is_empty()
+                && let ForkResult::Child = unsafe { fork() }.context("fork port forwarder")? {
+                    for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
+                        unsafe { signal(sig, SigHandler::SigDfl) }?; // CHILD's pid means nothing in here
+                    }
+                    let threads: Vec<_> =
+                        listeners.into_iter().map(|(l, port)| std::thread::spawn(move || serve(l, port))).collect();
+                    threads.into_iter().for_each(|t| drop(t.join()));
+                    std::process::exit(0);
+                }
+            drop(listeners);
+            wait_for(child)
+        }
+    };
+    // shortcut: a SIGKILLed fastcon leaves its scratch dir behind; add a `fastcon prune` when that bites.
+    if let Some(s) = &spec.scratch {
+        rm_rf(s);
+    }
+    code
+}
+
+/// Accept on the host socket and connect from inside the container's netns: we live in it now.
+fn serve(listener: TcpListener, port: u16) {
+    for conn in listener.incoming().flatten() {
+        std::thread::spawn(move || {
+            let Ok(inner) = TcpStream::connect(("127.0.0.1", port)) else { return };
+            let (Ok(mut a), Ok(mut b)) = (conn.try_clone(), inner.try_clone()) else { return };
+            let up = std::thread::spawn(move || {
+                let _ = io::copy(&mut a, &mut b);
+                let _ = b.shutdown(Shutdown::Write);
+            });
+            let (mut conn, mut inner) = (conn, inner);
+            let _ = io::copy(&mut inner, &mut conn);
+            let _ = conn.shutdown(Shutdown::Write);
+            let _ = up.join();
+        });
+    }
+}
+
+/// Reap every child, not just PID 1: the kernel won't finish tearing down the pid namespace while
+/// the port forwarder (our child, living in it) is an unreaped zombie.
+fn wait_for(child: Pid) -> Result<i32> {
+    loop {
+        match waitpid(None, None) {
+            Ok(WaitStatus::Exited(pid, code)) if pid == child => return Ok(code),
+            Ok(WaitStatus::Signaled(pid, sig, _)) if pid == child => return Ok(128 + sig as i32),
+            Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => bail!("waitpid: {e}"),
+        }
+    }
+}
+
+fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
+    // Container dies with fastcon: killing PID 1 tears down the whole pid namespace.
+    nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).context("pdeathsig")?;
+    for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
+        unsafe { signal(sig, SigHandler::SigDfl) }?;
+    }
+
+    // Own mount namespace, so pivot_root doesn't also move the parent's root (it cleans up via host paths).
+    unshare(CloneFlags::CLONE_NEWNS).context("unshare mount ns")?;
+    mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None::<&str>)
+        .map_err(|e| anyhow::anyhow!("make / private: {e}{}", userns_hint()))?;
+    let root = match &spec.scratch {
+        Some(s) => {
+            let merged = s.join("merged");
+            // shortcut: lowerdir paths containing ',' or ':' break the option string; data dirs don't have them.
+            let opts = format!(
+                "lowerdir={},upperdir={},workdir={},userxattr",
+                spec.root.display(),
+                s.join("upper").display(),
+                s.join("work").display()
+            );
+            mount(Some("overlay"), &merged, Some("overlay"), MsFlags::empty(), Some(opts.as_str()))
+                .context("mount overlay (needs Linux 5.11+)")?;
+            merged
+        }
+        None => {
+            mount(Some(&spec.root), &spec.root, None::<&str>, MsFlags::MS_BIND | MsFlags::MS_REC, None::<&str>)
+                .context("bind rootfs")?;
+            spec.root.clone()
+        }
+    };
+
+    let proc_dir = ctr_path(&root, "/proc", true)?;
+    mount(Some("proc"), &proc_dir, Some("proc"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, None::<&str>)
+        .context("mount /proc")?;
+
+    // Rootless can't mknod; bind the host's device nodes instead.
+    for dev in ["null", "zero", "full", "random", "urandom", "tty"] {
+        let target = ctr_path(&root, &format!("/dev/{dev}"), false)?;
+        mount(Some(Path::new("/dev").join(dev).as_path()), &target, None::<&str>, MsFlags::MS_BIND, None::<&str>)
+            .with_context(|| format!("bind /dev/{dev}"))?;
+    }
+
+    for v in &spec.volumes {
+        let target = ctr_path(&root, &v.ctr, v.host.is_dir())?;
+        mount(Some(&v.host), &target, None::<&str>, MsFlags::MS_BIND | MsFlags::MS_REC, None::<&str>)
+            .with_context(|| format!("volume {} -> {}", v.host.display(), v.ctr))?;
+        if v.ro {
+            remount_ro(&target).with_context(|| format!("read-only volume {}", v.ctr))?;
+        }
+    }
+
+    // pivot_root(".", ".") stacks the old root under the new one; detaching "." then drops it.
+    chdir(root.as_path()).context("chdir rootfs")?;
+    pivot_root(".", ".").context("pivot_root")?;
+    umount2(".", MntFlags::MNT_DETACH).context("detach old root")?;
+    chdir(spec.workdir.as_str()).with_context(|| format!("workdir {}", spec.workdir))?;
+
+    sethostname(&spec.name).context("sethostname")?;
+    loopback_up();
+
+    // Single-threaded child: safe to replace the environment wholesale before exec.
+    for (k, _) in std::env::vars_os() {
+        unsafe { std::env::remove_var(k) };
+    }
+    for kv in &spec.env {
+        if let Some((k, v)) = kv.split_once('=') {
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+
+    let argv: Vec<CString> = spec.cmd.iter().map(|a| CString::new(a.as_str())).collect::<Result<_, _>>()?;
+    // We stay PID 1 as a tiny init: the kernel drops signals to a PID 1 without handlers (so
+    // SIGTERM wouldn't stop `python`), and someone has to reap orphaned zombies.
+    match unsafe { fork() }.context("fork command")? {
+        ForkResult::Child => {
+            let err = execvp(&argv[0], &argv).unwrap_err();
+            bail!("exec {}: {err}", spec.cmd[0])
+        }
+        ForkResult::Parent { child } => {
+            CHILD.store(child.as_raw(), Ordering::Relaxed);
+            for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
+                unsafe { signal(sig, SigHandler::Handler(forward)) }?;
+            }
+            loop {
+                match waitpid(None, None) {
+                    Ok(WaitStatus::Exited(pid, code)) if pid == child => std::process::exit(code),
+                    Ok(WaitStatus::Signaled(pid, sig, _)) if pid == child => std::process::exit(128 + sig as i32),
+                    Err(nix::errno::Errno::ECHILD) => std::process::exit(127),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Resolve an absolute container path under root, creating what's missing, refusing `..` and symlinks
+/// so an image can't steer our mounts or file creation onto the host.
+fn ctr_path(root: &Path, ctr: &str, dir: bool) -> Result<PathBuf> {
+    let parts: Vec<_> = Path::new(ctr).components().filter(|c| !matches!(c, Component::RootDir | Component::CurDir)).collect();
+    let mut p = root.to_path_buf();
+    for (i, c) in parts.iter().enumerate() {
+        let Component::Normal(name) = c else { bail!("{ctr}: `..` not allowed") };
+        p.push(name);
+        let last = i + 1 == parts.len();
+        match p.symlink_metadata() {
+            Ok(m) if m.file_type().is_symlink() => bail!("{ctr}: {} is a symlink in the image", p.display()),
+            Ok(_) => {}
+            Err(_) if last && !dir => drop(fs::File::create(&p).with_context(|| format!("create {}", p.display()))?),
+            Err(_) => fs::create_dir(&p).with_context(|| format!("create {}", p.display()))?,
+        }
+    }
+    Ok(p)
+}
+
+/// In a user namespace a bind remount must keep the flags the kernel locked on the source mount.
+fn remount_ro(target: &Path) -> Result<()> {
+    let have = statvfs(target)?.flags();
+    let mut flags = MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY;
+    for (fs, ms) in [
+        (FsFlags::ST_NOSUID, MsFlags::MS_NOSUID),
+        (FsFlags::ST_NODEV, MsFlags::MS_NODEV),
+        (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
+        (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
+        (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
+        (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
+    ] {
+        if have.contains(fs) {
+            flags |= ms;
+        }
+    }
+    mount(None::<&str>, target, None::<&str>, flags, None::<&str>)?;
+    Ok(())
+}
+
+/// remove_dir_all, but first make dirs writable: overlayfs leaves a 0000 `work/work`.
+fn rm_rf(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn open_up(p: &Path) {
+        if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+            for e in fs::read_dir(p).into_iter().flatten().flatten() {
+                open_up(&e.path());
+            }
+        }
+    }
+    if fs::remove_dir_all(p).is_err() {
+        open_up(p);
+        if let Err(e) = fs::remove_dir_all(p) {
+            eprintln!("fastcon: could not clean {}: {e}", p.display());
+        }
+    }
+}
+
+/// Bring `lo` up so localhost works inside the empty network namespace. Best effort.
+fn loopback_up() {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if fd < 0 {
+            return;
+        }
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        for (d, s) in ifr.ifr_name.iter_mut().zip(b"lo\0") {
+            *d = *s as libc::c_char;
+        }
+        ifr.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        libc::ioctl(fd, libc::SIOCSIFFLAGS, &ifr);
+        libc::close(fd);
+    }
+}
+
+/// Ubuntu 23.10+ lets unprivileged processes create a user namespace but strips its capabilities.
+fn userns_hint() -> &'static str {
+    match fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") {
+        Ok(v) if v.trim() == "1" => {
+            "\nhint: AppArmor blocks unprivileged user namespaces. Allow fastcon once (needs root):\n  \
+             printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile fastcon /path/to/fastcon flags=(unconfined) {\\n  userns,\\n}\\n' \
+             | sudo tee /etc/apparmor.d/fastcon && sudo apparmor_parser -r /etc/apparmor.d/fastcon"
+        }
+        _ => "",
+    }
+}
