@@ -8,6 +8,8 @@ mod image;
 #[cfg(target_os = "linux")]
 mod linux;
 mod config;
+#[cfg(target_os = "linux")]
+mod orch;
 mod win_native;
 
 /// Daemonless, rootless container runtime.
@@ -31,6 +33,9 @@ enum Cmd {
         /// Forward a host TCP port into the container: [IP:]HOST_PORT:CONTAINER_PORT. Linux only.
         #[arg(short, long = "publish")]
         publish: Vec<String>,
+        /// Set an environment variable: KEY=VALUE.
+        #[arg(short, long = "env")]
+        env: Vec<String>,
         /// A local rootfs directory, or (Linux) an OCI image reference such as `alpine` or `ghcr.io/org/app:tag`.
         target: String,
         /// Command and arguments; for images this replaces the image's CMD (ENTRYPOINT is kept).
@@ -43,6 +48,24 @@ enum Cmd {
     Unshare {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
+    },
+    /// Start the services in a fastcon.toml and keep them running, in the foreground, until Ctrl-C. Linux only.
+    Up {
+        #[arg(short, long, default_value = "fastcon.toml")]
+        file: PathBuf,
+    },
+    /// Show the replicas of a project started with `fastcon up`. Linux only.
+    Ps {
+        #[arg(short, long, default_value = "fastcon.toml")]
+        file: PathBuf,
+    },
+    /// Stop a project's replicas; named volumes are kept unless --volumes. Linux only.
+    Down {
+        #[arg(short, long, default_value = "fastcon.toml")]
+        file: PathBuf,
+        /// Also delete the project's named volumes.
+        #[arg(long)]
+        volumes: bool,
     },
 }
 
@@ -97,8 +120,16 @@ fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
 }
 
 fn main() -> Result<()> {
-    let (name, volumes, publish, target, cmd) = match Cli::parse().cmd {
-        Cmd::Run { name, volumes, publish, target, cmd } => (name, volumes, publish, target, cmd),
+    let (name, volumes, publish, env, target, cmd) = match Cli::parse().cmd {
+        Cmd::Run { name, volumes, publish, env, target, cmd } => (name, volumes, publish, env, target, cmd),
+        #[cfg(target_os = "linux")]
+        Cmd::Up { file } => return orch::up(&file),
+        #[cfg(target_os = "linux")]
+        Cmd::Ps { file } => return orch::ps(&file),
+        #[cfg(target_os = "linux")]
+        Cmd::Down { file, volumes } => return orch::down(&file, volumes),
+        #[cfg(not(target_os = "linux"))]
+        Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Down { .. } => bail!("up/ps/down are Linux only for now"),
         Cmd::Unshare { cmd } => {
             #[cfg(target_os = "linux")]
             return linux::unshare_exec(&cmd).map(|_| ());
@@ -146,6 +177,7 @@ fn main() -> Result<()> {
     if spec.cmd.is_empty() {
         bail!("no command given and the image has none");
     }
+    spec.env.extend(env);
     if let Ok(term) = std::env::var("TERM") {
         spec.env.push(format!("TERM={term}"));
     }

@@ -55,6 +55,10 @@ pub struct Service {
     #[serde(default)]
     pub watch: Vec<String>,
     pub health: Option<Health>,
+    /// CPU limit per replica in cores (`fastcon up`, needs cgroup v2 delegation).
+    pub cpus: Option<f64>,
+    /// Memory limit per replica in MiB (`fastcon up`, needs cgroup v2 delegation).
+    pub memory_mb: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +93,9 @@ impl Config {
         for (name, s) in &cfg.services {
             if s.image.is_some() == s.build.is_some() {
                 bail!("service {name}: set exactly one of `image` or `build`");
+            }
+            if s.cpus.is_some_and(|c| c.is_nan() || c <= 0.0) {
+                bail!("service {name}: cpus must be > 0");
             }
             for d in &s.depends_on {
                 if !cfg.services.contains_key(d) {

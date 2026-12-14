@@ -1,0 +1,191 @@
+//! Desired vs observed state: the pure, testable core of the reconciler.
+
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    Starting,
+    Healthy,
+    Unhealthy,
+}
+
+/// One service as the file wants it.
+pub struct Want {
+    pub replicas: u32,
+    /// Hash of everything that needs a new container when it changes (image, cmd, env, ports, volumes, limits).
+    pub hash: u64,
+    pub depends_on: Vec<String>,
+    /// False while a crashed service is backing off.
+    pub can_start: bool,
+    /// A spec hash whose rollout failed; don't try it again until the file changes.
+    pub aborted: Option<u64>,
+}
+
+/// A live replica that is not already being stopped.
+pub struct Seen {
+    pub id: u64,
+    pub service: String,
+    pub hash: u64,
+    pub health: Health,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Start { service: String, hash: u64 },
+    Stop(u64),
+    /// The new spec never became healthy while old replicas still serve: keep them.
+    Abort { service: String, hash: u64 },
+}
+
+/// `desired` is in start order (dependencies first).
+pub fn plan(desired: &[(String, Want)], seen: &[Seen]) -> Vec<Action> {
+    let mut out: Vec<Action> = seen.iter().filter(|s| !desired.iter().any(|(n, _)| *n == s.service)).map(|s| Action::Stop(s.id)).collect();
+    for (name, w) in desired {
+        let mine: Vec<&Seen> = seen.iter().filter(|s| s.service == *name).collect();
+        let live: Vec<&Seen> = mine.iter().copied().filter(|s| s.health != Health::Unhealthy).collect();
+        // A failed replica is replaced: stop it here, and the count below starts a new one.
+        out.extend(mine.iter().filter(|s| s.health == Health::Unhealthy).map(|s| Action::Stop(s.id)));
+
+        let old_hash = live.iter().find(|s| s.hash != w.hash).map(|s| s.hash);
+        let new_failed = mine.iter().any(|s| s.hash == w.hash && s.health == Health::Unhealthy);
+        let mut hash = w.hash;
+        if let Some(old) = old_hash
+            && (new_failed || w.aborted == Some(w.hash))
+        {
+            if w.aborted != Some(w.hash) {
+                out.push(Action::Abort { service: name.clone(), hash: w.hash });
+            }
+            hash = old;
+        }
+        let (cur, mut old): (Vec<&Seen>, Vec<&Seen>) = live.into_iter().partition(|s| s.hash == hash);
+        let (n, total) = (w.replicas as usize, cur.len() + old.len());
+        let ready = w.depends_on.iter().all(|d| seen.iter().any(|s| s.service == *d && s.health == Health::Healthy));
+        let can_start = ready && w.can_start;
+        let start = |k: usize, out: &mut Vec<Action>| out.extend((0..k).map(|_| Action::Start { service: name.clone(), hash }));
+
+        if total > n {
+            // Never retire an old replica while its replacement is still starting.
+            if !old.is_empty() && cur.iter().any(|s| s.health == Health::Starting) {
+                continue;
+            }
+            // Old spec first, then the newest of the current spec.
+            old.sort_by_key(|s| s.id);
+            let mut newest = cur;
+            newest.sort_by_key(|s| std::cmp::Reverse(s.id));
+            out.extend(old.iter().chain(&newest).take(total - n).map(|s| Action::Stop(s.id)));
+        } else if total < n {
+            if can_start {
+                start(n - total, &mut out);
+            }
+        } else if !old.is_empty() && can_start && !cur.iter().any(|s| s.health == Health::Starting) {
+            // Rolling update: one new replica at a time; the surplus branch retires an old one once it's healthy.
+            start(1, &mut out);
+        }
+    }
+    out
+}
+
+/// Delay before restarting a service after its `fails`-th consecutive failure: 1s, 2s, 4s, ... capped at 30s.
+pub fn backoff(fails: u32) -> Duration {
+    Duration::from_secs(1u64 << fails.saturating_sub(1).min(5)).min(Duration::from_secs(30))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Action::*;
+    use Health::*;
+
+    fn want(replicas: u32, hash: u64) -> Want {
+        Want { replicas, hash, depends_on: vec![], can_start: true, aborted: None }
+    }
+    fn seen(id: u64, service: &str, hash: u64, health: Health) -> Seen {
+        Seen { id, service: service.into(), hash, health }
+    }
+    fn start(service: &str, hash: u64) -> Action {
+        Start { service: service.into(), hash }
+    }
+
+    #[test]
+    fn scales_and_replaces() {
+        let d = [("web".to_string(), want(2, 7))];
+        assert_eq!(plan(&d, &[]), [start("web", 7), start("web", 7)]);
+        // Scale down stops the newest.
+        let s = [seen(1, "web", 7, Healthy), seen(2, "web", 7, Healthy), seen(3, "web", 7, Starting)];
+        assert_eq!(plan(&d, &s), [Stop(3)]);
+        // An unhealthy replica is stopped and replaced in the same pass.
+        let s = [seen(1, "web", 7, Healthy), seen(2, "web", 7, Unhealthy)];
+        assert_eq!(plan(&d, &s), [Stop(2), start("web", 7)]);
+        // Services removed from the file are stopped.
+        assert_eq!(plan(&[], &s), [Stop(1), Stop(2)]);
+        // Steady state does nothing.
+        assert_eq!(plan(&d, &[seen(1, "web", 7, Healthy), seen(2, "web", 7, Starting)]), []);
+    }
+
+    #[test]
+    fn honors_depends_on_and_backoff() {
+        let mut web = want(1, 7);
+        web.depends_on = vec!["db".into()];
+        let d = [("db".to_string(), want(1, 1)), ("web".to_string(), web)];
+        assert_eq!(plan(&d, &[]), [start("db", 1)]);
+        assert_eq!(plan(&d, &[seen(1, "db", 1, Starting)]), []);
+        assert_eq!(plan(&d, &[seen(1, "db", 1, Healthy)]), [start("web", 7)]);
+        let mut db = want(1, 1);
+        db.can_start = false;
+        assert_eq!(plan(&[("db".to_string(), db)], &[]), []);
+    }
+
+    #[test]
+    fn rolls_one_at_a_time() {
+        let d = [("web".to_string(), want(2, 9))];
+        // Simulate the controller: apply actions, then let new replicas become healthy.
+        let mut s = vec![seen(1, "web", 1, Healthy), seen(2, "web", 1, Healthy)];
+        let mut log = vec![];
+        for _ in 0..10 {
+            let acts = plan(&d, &s);
+            if acts.is_empty() {
+                break;
+            }
+            for a in acts {
+                match a {
+                    Start { hash, .. } => {
+                        let id = s.iter().map(|r| r.id).max().unwrap() + 1;
+                        log.push(format!("start {id}"));
+                        s.push(seen(id, "web", hash, Starting));
+                    }
+                    Stop(id) => {
+                        log.push(format!("stop {id}"));
+                        s.retain(|r| r.id != id);
+                    }
+                    Abort { .. } => unreachable!(),
+                }
+            }
+            // Never fewer than 2 healthy replicas serving at any point.
+            assert!(s.iter().filter(|r| r.health == Healthy).count() >= 2, "{log:?}");
+            for r in &mut s {
+                r.health = Healthy;
+            }
+        }
+        assert_eq!(log, ["start 3", "stop 1", "start 4", "stop 2"]);
+        assert!(s.iter().all(|r| r.hash == 9));
+    }
+
+    #[test]
+    fn aborts_a_failed_rollout() {
+        let d = [("web".to_string(), want(2, 9))];
+        let s = [seen(1, "web", 1, Healthy), seen(2, "web", 1, Healthy), seen(3, "web", 9, Unhealthy)];
+        assert_eq!(plan(&d, &s), [Stop(3), Abort { service: "web".into(), hash: 9 }]);
+        let mut w = want(2, 9);
+        w.aborted = Some(9);
+        let d = [("web".to_string(), w)];
+        assert_eq!(plan(&d, &s[..2]), []);
+        // A crashed old replica is replaced with the old spec.
+        assert_eq!(plan(&d, &s[..1]), [start("web", 1)]);
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let secs: Vec<u64> = (1..=8).map(|f| backoff(f).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+}
