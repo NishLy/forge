@@ -9,7 +9,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 const DELAY: Duration = Duration::from_millis(200);
-const IGNORED: [&str; 3] = ["target", ".git", "node_modules"];
+// `rootfs` is what a `build` service's build produces; watching it would restart the service twice per edit.
+const IGNORED: [&str; 4] = ["target", ".git", "node_modules", "rootfs"];
 
 /// Recursively watch `roots`; the receiver yields every changed path (reads are dropped).
 pub fn watcher(roots: &[PathBuf]) -> Result<(RecommendedWatcher, Receiver<PathBuf>)> {
@@ -82,6 +83,7 @@ mod tests {
         assert!(!matches(root, Path::new("/p/web/target/debug/x")));
         assert!(!matches(root, Path::new("/p/web/a/node_modules/b.js")));
         assert!(!matches(root, Path::new("/p/web/.git/index")));
+        assert!(!matches(root, Path::new("/p/web/rootfs/bin/app")));
         assert!(!matches(root, Path::new("/p/other/app.py")));
     }
 }

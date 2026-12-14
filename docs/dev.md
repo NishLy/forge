@@ -14,8 +14,9 @@ them all in reverse start order.
   `node_modules/`) are debounced for 200 ms, then that service is rebuilt (if it has `build`) and it and
   everything that depends on it are restarted. Other services keep running. If the build fails, the old
   version keeps running.
-- **Builds.** For now a `build` service runs `sh build.sh` in its build dir, which must leave a root
-  filesystem in `<build>/rootfs`. This will become `fastcon build` (Phase 2).
+- **Builds.** A `build` service's dir is built with `fastcon build` (steps from its
+  `fastcon.build.toml`, or a detected Cargo/npm/Python/Go project). The build must produce a
+  `rootfs` directory there, which becomes the container's root. Unchanged sources are cache hits.
 - `replicas` is ignored: dev runs one container per service.
 
 ## Getting a shell or a debugger

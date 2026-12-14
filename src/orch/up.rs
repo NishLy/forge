@@ -38,6 +38,8 @@ extern "C" fn on_stop(_: libc::c_int) {
 #[derive(Debug, Hash)]
 struct Spec {
     target: String,
+    /// Build digest for `build` services: a new build changes the spec, which rolls it out.
+    build: Option<String>,
     cmd: Vec<String>,
     env: Vec<String>,
     /// `-v` arguments, named volumes already resolved to their host directory.
@@ -206,8 +208,15 @@ impl Ctl {
     }
 
     fn spec(&self, name: &str, s: &Service) -> Result<Spec> {
-        // shortcut: `build` services need the Phase 2 builder; wire it in when src/build lands.
-        let Some(target) = s.image.clone() else { bail!("service {name}: `build` is not supported by `up` yet; use `image`") };
+        // shortcut: `build` services are rebuilt only at start and when fastcon.toml changes, not on source edits; that's `fastcon dev`'s job.
+        let (target, build) = match (&s.image, &s.build) {
+            (Some(img), _) => (img.clone(), None),
+            (None, Some(dir)) => {
+                let (rootfs, digest) = crate::build::service(&self.dir.join(dir)).with_context(|| format!("build {name}"))?;
+                (rootfs.display().to_string(), Some(digest))
+            }
+            (None, None) => unreachable!("Config::parse requires image or build"),
+        };
         let mut volumes = vec![];
         for v in &s.volumes {
             volumes.push(match named_volume(v)? {
@@ -221,6 +230,7 @@ impl Ctl {
         }
         Ok(Spec {
             target,
+            build,
             cmd: s.cmd.clone(),
             env: s.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             volumes,

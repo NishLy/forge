@@ -106,8 +106,32 @@ pub fn run(dir: &Path, jobs: Option<usize>, remote: Option<String>) -> Result<()
     Ok(())
 }
 
+/// Build a `fastcon.toml` service's `build` dir. It must produce a `rootfs` dir, the container's root.
+/// The digest changes whenever any step's cache key does, so callers can tell a new build from the last one.
+pub fn service(dir: &Path) -> Result<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+    let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
+    let steps = load(&root)?;
+    let jobs = thread::available_parallelism().map_or(1, |n| n.get());
+    let (_, keys) = build_keyed(&root, &steps, &Opts { jobs, remote: None, cache_dir: cache_dir() })?;
+    let rootfs = root.join("rootfs");
+    if !rootfs.is_dir() {
+        bail!("{}: the build must produce a `rootfs` directory", root.display());
+    }
+    let mut h = Sha256::new();
+    for (name, key) in &keys {
+        h.update(format!("{name}={key}\n"));
+    }
+    Ok((rootfs, h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
+}
+
 /// Run every step whose key is not cached, up to `jobs` at once; stop launching on the first failure.
 pub fn build(root: &Path, steps: &BTreeMap<String, Step>, opts: &Opts) -> Result<BTreeMap<String, Outcome>> {
+    build_keyed(root, steps, opts).map(|(done, _)| done)
+}
+
+/// `build`, also returning each step's cache key.
+fn build_keyed(root: &Path, steps: &BTreeMap<String, Step>, opts: &Opts) -> Result<(BTreeMap<String, Outcome>, BTreeMap<String, String>)> {
     dag::check(steps)?;
     let cache = Cache::open(&opts.cache_dir, root)?;
     let remote = opts.remote.as_deref().map(Remote::new);
@@ -167,7 +191,7 @@ pub fn build(root: &Path, steps: &BTreeMap<String, Step>, opts: &Opts) -> Result
     cache.save_stats()?;
     match failed {
         Some(e) => Err(e),
-        None => Ok(done),
+        None => Ok((done, keys.into_iter().map(|(n, k)| (n.to_string(), k)).collect())),
     }
 }
 

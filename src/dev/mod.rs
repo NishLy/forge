@@ -118,17 +118,11 @@ impl<'a> Dev<'a> {
         Ok(())
     }
 
-    // shortcut: runs `sh build.sh` in the build dir and expects it to leave a rootfs in `<build>/rootfs`; switch to Phase 2's `fastcon build` (and its image) when it lands.
+    /// Incremental `fastcon build` of the service's dir; unchanged sources are cache hits.
     fn build(&self, name: &str) -> Result<()> {
         let Some(dir) = &self.cfg.services[name].build else { return Ok(()) };
-        let dir = self.base.join(dir);
-        if dir.join("build.sh").is_file() {
-            eprintln!("fastcon dev: building {name}");
-            let st = Command::new("sh").arg("build.sh").current_dir(&dir).status().context("run build.sh")?;
-            if !st.success() {
-                bail!("{name}: build.sh failed ({st})");
-            }
-        }
+        eprintln!("fastcon dev: building {name}");
+        crate::build::service(&self.base.join(dir)).with_context(|| format!("build {name}"))?;
         Ok(())
     }
 
