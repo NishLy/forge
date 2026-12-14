@@ -28,7 +28,7 @@ pub fn data_dir() -> PathBuf {
 pub fn get(reference: &str, force_pull: bool) -> Result<Image> {
     let dir = data_dir().join("images").join(reference.replace(['/', ':', '@'], "_"));
     if force_pull || !dir.join("config.json").exists() {
-        pull(reference, &dir)?;
+        pull_in_userns(reference, &dir)?;
     }
     let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
     let c = &config["config"];
@@ -128,7 +128,30 @@ const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.oci.image.manifest.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json";
 
-fn pull(reference: &str, dest: &Path) -> Result<()> {
+/// Pull as root of our user namespace, so layer files keep their owners (mapped into the subuid
+/// range) and later re-pulls can delete them again.
+fn pull_in_userns(reference: &str, dest: &Path) -> Result<()> {
+    use nix::sys::wait::{WaitStatus, waitpid};
+    use nix::unistd::{ForkResult, fork};
+    match unsafe { fork() }.context("fork")? {
+        ForkResult::Child => {
+            // Stop pulling if fastcon is killed; the next pull starts over from a clean tmp dir.
+            let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
+            let r = crate::linux::enter_userns(nix::sched::CloneFlags::empty()).and_then(|owners| pull(reference, dest, owners));
+            if let Err(e) = &r {
+                eprintln!("fastcon: {e:#}");
+            }
+            std::process::exit(r.is_err() as i32);
+        }
+        ForkResult::Parent { child } => match waitpid(child, None) {
+            Ok(WaitStatus::Exited(_, 0)) => Ok(()),
+            _ => bail!("pull {reference} failed"),
+        },
+    }
+}
+
+/// `owners`: keep each file's uid/gid; needs the full subuid mapping (`enter_userns` returned true).
+fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
     let (registry, repo, tag) = parse_ref(reference);
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
     let mut reg = Registry { agent, base: format!("https://{registry}"), repo, token: None };
@@ -177,7 +200,7 @@ fn pull(reference: &str, dest: &Path) -> Result<()> {
             } else {
                 bail!("unsupported layer type {media}");
             };
-            apply_layer(&rootfs, &mut blob, gzip).with_context(|| format!("unpack {digest}"))?;
+            apply_layer(&rootfs, &mut blob, gzip, owners).with_context(|| format!("unpack {digest}"))?;
         }
         Ok(())
     })();
@@ -216,7 +239,7 @@ fn archive(blob: &mut File, gzip: bool) -> Result<tar::Archive<Box<dyn Read + '_
 }
 
 /// Apply one layer: whiteouts first (they only hide lower layers), then the layer's own entries.
-fn apply_layer(rootfs: &Path, blob: &mut File, gzip: bool) -> Result<()> {
+fn apply_layer(rootfs: &Path, blob: &mut File, gzip: bool, owners: bool) -> Result<()> {
     let root = rootfs.canonicalize()?;
     for entry in archive(blob, gzip)?.entries()? {
         let entry = entry?;
@@ -233,7 +256,9 @@ fn apply_layer(rootfs: &Path, blob: &mut File, gzip: bool) -> Result<()> {
         }
     }
 
-    for entry in archive(blob, gzip)?.entries()? {
+    let mut layer = archive(blob, gzip)?;
+    layer.set_preserve_ownerships(owners);
+    for entry in layer.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         let kind = entry.header().entry_type();
@@ -251,6 +276,7 @@ fn apply_layer(rootfs: &Path, blob: &mut File, gzip: bool) -> Result<()> {
                 }
             }
         entry.set_preserve_mtime(true);
+        entry.set_preserve_permissions(true); // setuid bits (su, ping) only mean anything inside the userns
         entry.unpack_in(&root)?; // refuses `..` and paths escaping through symlinks
         if kind.is_dir() {
             // Keep dirs writable for us, or later layers can't write into e.g. a 0555 dir.
@@ -327,13 +353,13 @@ mod tests {
             file(b, "gone", b"1");
             file(b, "opq/old", b"1");
         });
-        apply_layer(&root, &mut l1, false).unwrap();
+        apply_layer(&root, &mut l1, false, false).unwrap();
         let mut l2 = layer(&blobs, |b| {
             file(b, ".wh.gone", b"");
             file(b, "opq/new", b"2"); // same layer as the opaque marker: must survive
             file(b, "opq/.wh..wh..opq", b"");
         });
-        apply_layer(&root, &mut l2, false).unwrap();
+        apply_layer(&root, &mut l2, false, false).unwrap();
 
         assert!(root.join("keep").exists());
         assert!(!root.join("gone").exists());
@@ -344,7 +370,7 @@ mod tests {
         // A whiteout must not reach outside the rootfs through a symlinked dir.
         std::os::unix::fs::symlink(&blobs, root.join("link")).unwrap();
         let mut l3 = layer(&blobs, |b| file(b, "link/.wh.layer0.tar", b""));
-        assert!(apply_layer(&root, &mut l3, false).is_err());
+        assert!(apply_layer(&root, &mut l3, false, false).is_err());
         assert!(blobs.join("layer0.tar").exists());
         fs::remove_dir_all(tmp).unwrap();
     }

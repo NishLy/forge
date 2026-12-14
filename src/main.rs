@@ -38,6 +38,11 @@ enum Cmd {
     },
     /// Download (or refresh) an OCI image. Linux only for now.
     Pull { image: String },
+    /// Run a host command as root of fastcon's user namespace (e.g. `rm -rf` image files owned by subuids). Linux only.
+    Unshare {
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
 }
 
 pub struct Volume {
@@ -93,6 +98,12 @@ fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
 fn main() -> Result<()> {
     let (name, volumes, publish, target, cmd) = match Cli::parse().cmd {
         Cmd::Run { name, volumes, publish, target, cmd } => (name, volumes, publish, target, cmd),
+        Cmd::Unshare { cmd } => {
+            #[cfg(target_os = "linux")]
+            return linux::unshare_exec(&cmd).map(|_| ());
+            #[cfg(not(target_os = "linux"))]
+            bail!("unshare is Linux only ({cmd:?})");
+        }
         Cmd::Pull { image } => {
             #[cfg(target_os = "linux")]
             return image::get(&image, true).map(|_| ());

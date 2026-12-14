@@ -38,22 +38,13 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
         }
     }
 
-    let (uid, gid) = (getuid(), getgid());
-    unshare(
-        CloneFlags::CLONE_NEWUSER
-            | CloneFlags::CLONE_NEWNS
+    enter_userns(
+        CloneFlags::CLONE_NEWNS
             | CloneFlags::CLONE_NEWPID
             | CloneFlags::CLONE_NEWUTS
             | CloneFlags::CLONE_NEWIPC
             | CloneFlags::CLONE_NEWNET,
-    )
-    .map_err(|e| anyhow::anyhow!("unshare: {e}{}", userns_hint()))?;
-
-    // shortcut: maps only our own uid/gid to root, so images that switch to other users (nginx workers, postgres) fail; add newuidmap + /etc/subuid next.
-    fs::write("/proc/self/uid_map", format!("0 {uid} 1"))
-        .map_err(|e| anyhow::anyhow!("uid_map: {e}{}", userns_hint()))?;
-    fs::write("/proc/self/setgroups", "deny").context("setgroups")?;
-    fs::write("/proc/self/gid_map", format!("0 {gid} 1")).context("gid_map")?;
+    )?;
 
     // The first child of a process that unshared CLONE_NEWPID becomes PID 1 of the new namespace.
     let code = match unsafe { fork() }.context("fork")? {
@@ -89,6 +80,81 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
         rm_rf(s);
     }
     code
+}
+
+/// unshare(CLONE_NEWUSER | extra) and become root in it. With a /etc/subuid + /etc/subgid range and the
+/// setuid newuidmap/newgidmap helpers, container uids 1..N map to that range (so images can switch
+/// users); otherwise only uid 0 exists. Returns whether the full range is mapped.
+pub fn enter_userns(extra: CloneFlags) -> Result<bool> {
+    let (uid, gid) = (getuid(), getgid());
+    let user = nix::unistd::User::from_uid(uid).ok().flatten().map(|u| u.name).unwrap_or_default();
+    let ranges = subid_range("/etc/subuid", &user, uid.as_raw()).zip(subid_range("/etc/subgid", &user, gid.as_raw()));
+    let flags = CloneFlags::CLONE_NEWUSER | extra;
+
+    let Some(((su, sn), (sg, gn))) = ranges else {
+        unshare(flags).map_err(|e| anyhow::anyhow!("unshare: {e}{}", userns_hint()))?;
+        fs::write("/proc/self/uid_map", format!("0 {uid} 1"))
+            .map_err(|e| anyhow::anyhow!("uid_map: {e}{}", userns_hint()))?;
+        fs::write("/proc/self/setgroups", "deny").context("setgroups")?;
+        fs::write("/proc/self/gid_map", format!("0 {gid} 1")).context("gid_map")?;
+        return Ok(false);
+    };
+
+    // Only a process outside the new namespace may write our maps, so a helper forked first
+    // waits for the unshare, then runs newuidmap/newgidmap on our pid.
+    let me = nix::unistd::getpid().to_string();
+    let (mut go_r, mut go_w) = io::pipe()?;
+    let helper = match unsafe { fork() }.context("fork id-map helper")? {
+        ForkResult::Child => {
+            drop(go_w);
+            let mut b = [0u8];
+            let ok = io::Read::read(&mut go_r, &mut b).is_ok_and(|n| n == 1)
+                && [("newuidmap", uid.as_raw(), su, sn), ("newgidmap", gid.as_raw(), sg, gn)].iter().all(|(bin, id, start, n)| {
+                    std::process::Command::new(bin)
+                        .args([me.as_str(), "0", &id.to_string(), "1", "1", &start.to_string(), &n.to_string()])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                });
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+        ForkResult::Parent { child } => child,
+    };
+    drop(go_r);
+    let unshared = unshare(flags);
+    let _ = io::Write::write_all(&mut go_w, if unshared.is_ok() { b"1" } else { b"" });
+    drop(go_w);
+    let mapped = matches!(waitpid(helper, None), Ok(WaitStatus::Exited(_, 0)));
+    unshared.map_err(|e| anyhow::anyhow!("unshare: {e}{}", userns_hint()))?;
+    if !mapped {
+        bail!("newuidmap/newgidmap failed for {user} (ranges {su}+{sn}, {sg}+{gn}){}", userns_hint());
+    }
+    Ok(true)
+}
+
+/// First `name:start:count` line in /etc/subuid-style files for this user (by name or numeric id).
+fn subid_range(file: &str, user: &str, id: u32) -> Option<(u32, u32)> {
+    let text = fs::read_to_string(file).ok()?;
+    parse_subid(&text, user, id)
+}
+
+fn parse_subid(text: &str, user: &str, id: u32) -> Option<(u32, u32)> {
+    text.lines().find_map(|l| {
+        let mut f = l.trim().split(':');
+        let who = f.next()?;
+        if who != user && who != id.to_string() {
+            return None;
+        }
+        Some((f.next()?.parse().ok()?, f.next()?.parse::<u32>().ok().filter(|n| *n > 0)?))
+    })
+}
+
+/// `fastcon unshare -- cmd`: run a host command as root of the user namespace, e.g. to delete
+/// image or container files owned by subordinate uids.
+pub fn unshare_exec(cmd: &[String]) -> Result<std::convert::Infallible> {
+    enter_userns(CloneFlags::empty())?;
+    let argv: Vec<CString> = cmd.iter().map(|a| CString::new(a.as_str())).collect::<Result<_, _>>()?;
+    let err = execvp(&argv[0], &argv).unwrap_err();
+    bail!("exec {}: {err}", cmd[0])
 }
 
 /// Accept on the host socket and connect from inside the container's netns: we live in it now.
@@ -302,5 +368,17 @@ fn userns_hint() -> &'static str {
              | sudo tee /etc/apparmor.d/fastcon && sudo apparmor_parser -r /etc/apparmor.d/fastcon"
         }
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_subid_lines() {
+        let t = "root:1:2\nbob:100000:65536\n1000:200000:10\nzero:5:0\n";
+        assert_eq!(super::parse_subid(t, "bob", 1), Some((100000, 65536)));
+        assert_eq!(super::parse_subid(t, "nobody", 1000), Some((200000, 10)));
+        assert_eq!(super::parse_subid(t, "zero", 7), None);
+        assert_eq!(super::parse_subid(t, "eve", 7), None);
     }
 }
