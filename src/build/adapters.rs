@@ -94,7 +94,8 @@ mod tests {
         assert_eq!(s.keys().collect::<Vec<_>>(), ["cargo", "go", "npm-build", "npm-install", "pip-deps"]);
         assert_eq!(s["cargo"].outputs, [format!("target/release/app{}", std::env::consts::EXE_SUFFIX)]);
         assert_eq!(s["cargo"].inputs, ["Cargo.toml", "src/**/*.rs"]);
-        assert_eq!(s["npm-install"].cmd, "npm install");
+        assert!(s["npm-install"].cmd.starts_with("npm install && "), "{}", s["npm-install"].cmd);
+        assert_eq!(s["npm-build"].inputs, ["**"]);
         assert_eq!(s["npm-build"].deps, ["npm-install"]);
         crate::build::dag::check(&s).unwrap();
     }
