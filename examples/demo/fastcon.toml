@@ -2,8 +2,8 @@
 # Run ./test.sh to check every feature end to end.
 
 # Started first: `api` waits until `redis-cli ping` succeeds inside this container.
-# shortcut: containers have no network to each other yet, so `api` doesn't talk to redis;
-# this service only shows start ordering, health checks and a persistent named volume.
+# Every service is on the project network (10.88.0.0/16) and reachable by its name: api dials `cache:6379`.
+# The visit count lives here, in a named volume, so it is shared by api's replicas and kept across runs.
 [services.cache]
 image = "redis:alpine"
 cmd = ["redis-server", "--appendonly", "yes"]
@@ -15,7 +15,6 @@ health = { cmd = ["redis-cli", "ping"], interval_secs = 1, retries = 5 }
 build = "./api"
 cmd = ["/api"]
 ports = ["127.0.0.1:18090:8080"]
-volumes = ["visits:/data"]          # named volume, shared by the replicas and kept across runs
 env = { GREETING = "hello" }
 depends_on = ["cache"]
 replicas = 2

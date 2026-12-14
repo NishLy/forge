@@ -3,7 +3,7 @@
 
 use super::health::{self, Probe};
 use super::plan::{self, Action, Health, Seen, Want};
-use super::{ReplicaState, State, alive, project, read_state, state_dir, volume_arg};
+use super::{Net, ReplicaState, State, alive, net_addr, project, read_state, state_dir, volume_arg};
 use crate::config::{Config, Service};
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -72,6 +72,8 @@ struct Replica {
     pid: u32,
     /// Internal loopback port per published port.
     ports: Vec<u16>,
+    /// Address on the project network.
+    addr: std::net::Ipv4Addr,
     health: Health,
     fails: u32,
     started: Instant,
@@ -104,6 +106,7 @@ struct Ctl {
     cgroup: Option<(PathBuf, String)>,
     cg_warned: HashSet<&'static str>,
     dead_cgroups: Vec<PathBuf>,
+    net: Net,
     tx: Sender<Event>,
 }
 
@@ -125,7 +128,7 @@ pub fn up(file: &Path) -> Result<()> {
     let mut c = Ctl {
         file: std::path::absolute(file)?,
         dir,
-        project,
+        project: project.clone(),
         exe: std::env::current_exe()?,
         mtime: None,
         order: vec![],
@@ -136,6 +139,7 @@ pub fn up(file: &Path) -> Result<()> {
         cgroup: cgroup_parent(),
         cg_warned: HashSet::new(),
         dead_cgroups: vec![],
+        net: Net::start(&project, "up")?,
         tx,
     };
     c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
@@ -346,6 +350,12 @@ impl Ctl {
             let ports = live.flat_map(|r| r.spec.ports.iter().zip(&r.ports).filter(|((h, _), _)| h == addr).map(|(_, p)| SocketAddr::from(([127, 0, 0, 1], *p))));
             *b.lock().unwrap() = ports.collect();
         }
+        // Names on the network: every replica by its own name; a service name only to replicas taking traffic.
+        let mut hosts: Vec<(String, std::net::Ipv4Addr)> = self.replicas.iter().map(|r| (r.name.clone(), r.addr)).collect();
+        hosts.extend(self.replicas.iter().filter(|r| r.health == Health::Healthy && r.stopping.is_none()).map(|r| (r.service.clone(), r.addr)));
+        if let Err(e) = self.net.set_hosts(&hosts) {
+            eprintln!("fastcon: {e:#}");
+        }
     }
 
     fn start(&mut self, service: &str, hash: u64) -> Result<()> {
@@ -356,8 +366,11 @@ impl Ctl {
         // shortcut: the port is free when we look but another process could take it before the replica binds; a failed bind just crashes and retries.
         let ports = spec.ports.iter().map(|_| Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())).collect::<Result<Vec<u16>>>()?;
 
+        // Replicas keep their address until they exit, so the lowest free one never collides.
+        let n = (2..).find(|n| !self.replicas.iter().any(|r| u32::from(r.addr) & 0xffff == *n)).unwrap();
+        let addr = net_addr(n)?;
         let mut cmd = Command::new(&self.exe);
-        cmd.args(["run", "--name", &name]);
+        cmd.args(["run", "--name", &name]).args(self.net.args(addr));
         for v in &spec.volumes {
             cmd.args(["-v", v]);
         }
@@ -399,6 +412,7 @@ impl Ctl {
             hash,
             pid,
             ports,
+            addr,
             health: Health::Starting,
             fails: 0,
             started: now,

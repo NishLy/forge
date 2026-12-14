@@ -12,6 +12,7 @@ use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,75 @@ pub fn volume_arg(project: &str, v: &str) -> Result<String> {
         }
         None => v.to_string(),
     })
+}
+
+/// A project network: a `fastcon net` holder child (killed on drop) and the hosts file every container
+/// mounts as /etc/hosts, so services reach each other by name.
+pub struct Net {
+    holder: std::process::Child,
+    hosts: PathBuf,
+    written: String,
+}
+
+impl Net {
+    /// `kind` keeps `dev`'s and `up`'s hosts files apart in the project's state dir.
+    pub fn start(project: &str, kind: &str) -> Result<Net> {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        let mut holder = std::process::Command::new(std::env::current_exe()?)
+            .arg("net")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0) // Ctrl-C is ours to handle; the network goes last
+            .spawn()
+            .context("start network holder")?;
+        let mut line = String::new();
+        std::io::BufReader::new(holder.stdout.take().context("holder stdout")?).read_line(&mut line)?;
+        let dir = state_dir(project);
+        fs::create_dir_all(&dir)?;
+        let mut net = Net { holder, hosts: dir.join(format!("{kind}.hosts")), written: "-".into() };
+        if line.trim() != "ready" {
+            bail!("network holder failed (see its error above)");
+        }
+        net.set_hosts(&[])?;
+        Ok(net)
+    }
+
+    /// `run` arguments that put a container on the network at `addr`, with the shared hosts file.
+    pub fn args(&self, addr: Ipv4Addr) -> Vec<String> {
+        let id = self.holder.id().to_string();
+        vec!["--net".into(), id, "--ip".into(), addr.to_string(), "-v".into(), format!("{}:/etc/hosts:ro", self.hosts.display())]
+    }
+
+    /// Rewrite the hosts file when its entries change. In place: containers bind-mount this inode.
+    // shortcut: a lookup that lands mid-write can see a short file; write to a mounted dir + rename if that bites.
+    pub fn set_hosts(&mut self, entries: &[(String, Ipv4Addr)]) -> Result<()> {
+        let mut text = String::from("127.0.0.1\tlocalhost\n::1\tlocalhost\n");
+        for (name, addr) in entries {
+            text.push_str(&format!("{addr}\t{name}\n"));
+        }
+        if text != self.written {
+            fs::write(&self.hosts, &text).with_context(|| format!("write {}", self.hosts.display()))?;
+            self.written = text;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        let _ = self.holder.kill();
+        let _ = self.holder.wait();
+        let _ = fs::remove_file(&self.hosts);
+    }
+}
+
+/// Host number `n` (2..=65534) of the project network 10.88.0.0/16; .0.1 is the bridge.
+pub fn net_addr(n: u32) -> Result<Ipv4Addr> {
+    if !(2..=65534).contains(&n) {
+        bail!("project network is full (host number {n})");
+    }
+    Ok(Ipv4Addr::from(0x0a58_0000 | n))
 }
 
 fn named_volume(v: &str) -> Result<Option<(&str, &str)>> {
@@ -171,6 +241,13 @@ mod tests {
         assert_eq!(nv("plain"), None);
         assert!(super::named_volume(":/x").is_err());
         assert!(super::named_volume("a b:/x").is_err());
+    }
+
+    #[test]
+    fn numbers_network_addresses() {
+        assert_eq!(super::net_addr(2).unwrap().to_string(), "10.88.0.2");
+        assert_eq!(super::net_addr(258).unwrap().to_string(), "10.88.1.2");
+        assert!(super::net_addr(1).is_err() && super::net_addr(65535).is_err());
     }
 
     #[test]

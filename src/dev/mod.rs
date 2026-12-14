@@ -36,6 +36,8 @@ struct Dev<'a> {
     base: PathBuf,
     /// Project name, as `fastcon up` derives it: named volumes are shared with `up`.
     project: String,
+    /// Shared network: service `order[i]` is at host number i + 2, under its own name.
+    net: crate::orch::Net,
     order: Vec<&'a str>,
     running: BTreeMap<&'a str, Child>,
     width: usize,
@@ -51,11 +53,17 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
         }
     }
     let base = std::fs::canonicalize(file)?.parent().context("fastcon.toml has no parent dir")?.to_path_buf();
+    let order = cfg.start_order()?;
+    let project = crate::orch::project(file)?.1;
+    let mut net = crate::orch::Net::start(&project, "dev")?;
+    let hosts = order.iter().enumerate().map(|(i, n)| Ok((n.to_string(), crate::orch::net_addr(i as u32 + 2)?))).collect::<Result<Vec<_>>>()?;
+    net.set_hosts(&hosts)?;
     let mut dev = Dev {
-        order: cfg.start_order()?,
+        order,
         cfg: &cfg,
         base,
-        project: crate::orch::project(file)?.1,
+        project,
+        net,
         running: BTreeMap::new(),
         width: cfg.services.keys().map(|k| k.len()).max().unwrap_or(0),
         only,
@@ -153,8 +161,9 @@ impl<'a> Dev<'a> {
     // shortcut: one container per service, `replicas` is ignored in dev; Phase 4 runs replicas.
     fn start(&mut self, name: &'a str) -> Result<()> {
         let svc = &self.cfg.services[name];
+        let i = self.order.iter().position(|n| *n == name).unwrap_or(0);
         let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.current_dir(&self.base).args(["run", "--name", name]);
+        cmd.current_dir(&self.base).args(["run", "--name", name]).args(self.net.args(crate::orch::net_addr(i as u32 + 2)?));
         for p in &svc.ports {
             cmd.args(["-p", p]);
         }
@@ -173,7 +182,6 @@ impl<'a> Dev<'a> {
         // If we die without cleaning up, our services go too: nothing outlives `fastcon dev`.
         unsafe { cmd.pre_exec(|| (libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == 0).then_some(()).ok_or_else(std::io::Error::last_os_error)) };
         let mut child = cmd.spawn().with_context(|| format!("start {name}"))?;
-        let i = self.order.iter().position(|n| *n == name).unwrap_or(0);
         let prefix = logs::prefix(name, self.width, logs::color_for(i));
         let show = self.only.is_none_or(|o| o == name);
         if let Some(o) = child.stdout.take() {

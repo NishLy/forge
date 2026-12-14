@@ -39,12 +39,21 @@ enum Cmd {
         /// Set an environment variable: KEY=VALUE.
         #[arg(short, long = "env")]
         env: Vec<String>,
+        /// Join the project network held by this `fastcon net` pid (used by `dev`/`up`). Linux only.
+        #[arg(long, requires = "ip")]
+        net: Option<u32>,
+        /// This container's address on that network.
+        #[arg(long, requires = "net")]
+        ip: Option<std::net::Ipv4Addr>,
         /// A local rootfs directory, or (Linux) an OCI image reference such as `alpine` or `ghcr.io/org/app:tag`.
         target: String,
         /// Command and arguments; for images this replaces the image's CMD (ENTRYPOINT is kept).
         #[arg(last = true)]
         cmd: Vec<String>,
     },
+    /// Hold a project network (bridge 10.88.0.1/16) until killed; started by `dev`/`up`.
+    #[command(hide = true)]
+    Net,
     /// Download (or refresh) an OCI image. Linux only for now.
     Pull { image: String },
     /// Run a host command as root of fastcon's user namespace (e.g. `rm -rf` image files owned by subuids). Linux only.
@@ -116,6 +125,8 @@ pub struct RunSpec {
     pub user: String,
     pub volumes: Vec<Volume>,
     pub ports: Vec<(SocketAddr, u16)>,
+    /// Project network to join: the holder's pid and our address on it.
+    pub net: Option<(u32, std::net::Ipv4Addr)>,
     /// Images run on a throwaway overlay here (upper/work/merged), so the cached image stays clean.
     pub scratch: Option<PathBuf>,
 }
@@ -153,8 +164,8 @@ fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
 }
 
 fn main() -> Result<()> {
-    let (name, volumes, publish, env, target, cmd) = match Cli::parse().cmd {
-        Cmd::Run { name, volumes, publish, env, target, cmd } => (name, volumes, publish, env, target, cmd),
+    let (name, volumes, publish, env, net, target, cmd) = match Cli::parse().cmd {
+        Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.zip(ip), target, cmd),
         #[cfg(target_os = "linux")]
         Cmd::Up { file } => return orch::up(&file),
         #[cfg(target_os = "linux")]
@@ -170,6 +181,12 @@ fn main() -> Result<()> {
             bail!("unshare is Linux only ({cmd:?})");
         }
         Cmd::Build { dir, jobs, remote_cache } => return build::run(&dir, jobs, remote_cache),
+        Cmd::Net => {
+            #[cfg(target_os = "linux")]
+            return linux::net_holder();
+            #[cfg(not(target_os = "linux"))]
+            bail!("net is Linux only");
+        }
         Cmd::Pull { image } => {
             #[cfg(target_os = "linux")]
             return image::get(&image, true).map(|_| ());
@@ -201,6 +218,7 @@ fn main() -> Result<()> {
         user: String::new(),
         volumes,
         ports,
+        net,
         scratch: None,
     };
     if Path::new(&target).is_dir() {

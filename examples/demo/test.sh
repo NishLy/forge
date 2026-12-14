@@ -50,6 +50,7 @@ check "dev serves v1" wait_for "hello v1 from api" 240
 check "cache started before api" bash -c "grep -n 'started' dev.log | head -1 | grep -q cache"
 sed -i 's/version = "v1"/version = "v2"/' api/main.go
 check "edit rebuilds and restarts api" wait_for "hello v2 from api" 60
+check "api reaches redis by name (count shared)" bash -c "curl -fs $URL | grep -q 'visits=[0-9]'"
 check "cache was not restarted" bash -c "[ \$(grep -c 'started cache' dev.log) = 1 ]"
 check "merged, prefixed logs" grep -q "api *| api v2 listening" dev.log
 stop_bg

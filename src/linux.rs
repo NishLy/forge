@@ -38,13 +38,14 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
         }
     }
 
-    enter_userns(
-        CloneFlags::CLONE_NEWNS
-            | CloneFlags::CLONE_NEWPID
-            | CloneFlags::CLONE_NEWUTS
-            | CloneFlags::CLONE_NEWIPC
-            | CloneFlags::CLONE_NEWNET,
-    )?;
+    let rest = CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWPID | CloneFlags::CLONE_NEWUTS | CloneFlags::CLONE_NEWIPC;
+    match spec.net {
+        Some((holder, addr)) => {
+            join_net(holder, addr)?;
+            unshare(rest).context("unshare")?;
+        }
+        None => drop(enter_userns(rest | CloneFlags::CLONE_NEWNET)?),
+    }
 
     // The first child of a process that unshared CLONE_NEWPID becomes PID 1 of the new namespace.
     let code = match unsafe { fork() }.context("fork")? {
@@ -155,6 +156,58 @@ pub fn unshare_exec(cmd: &[String]) -> Result<std::convert::Infallible> {
     let argv: Vec<CString> = cmd.iter().map(|a| CString::new(a.as_str())).collect::<Result<_, _>>()?;
     let err = execvp(&argv[0], &argv).unwrap_err();
     bail!("exec {}: {err}", cmd[0])
+}
+
+/// The project network's bridge in the holder's netns, and its address (containers get 10.88.x.y/16).
+const BRIDGE: &str = "fc0";
+const BRIDGE_ADDR: &str = "10.88.0.1/16";
+
+/// `fastcon net`: own a user + network namespace with bridge fc0 that `run --net` containers plug into,
+/// and wait to be killed (our parent's death kills us too). Prints `ready` once the bridge is up.
+pub fn net_holder() -> Result<()> {
+    nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).context("pdeathsig")?;
+    enter_userns(CloneFlags::CLONE_NEWNET)?;
+    loopback_up();
+    ip(&["link", "add", BRIDGE, "type", "bridge"], None)?;
+    ip(&["addr", "add", BRIDGE_ADDR, "dev", BRIDGE], None)?;
+    ip(&["link", "set", BRIDGE, "up"], None)?;
+    println!("ready");
+    loop {
+        nix::unistd::pause();
+    }
+}
+
+/// Join the holder's user namespace (root there, like every container of the project), get our own
+/// netns and plug it into the bridge with a veth pair. Must run before CLONE_NEWPID: `ip` is our child.
+fn join_net(holder: u32, addr: std::net::Ipv4Addr) -> Result<()> {
+    use nix::sched::setns;
+    let ns = |kind: &str| fs::File::open(format!("/proc/{holder}/ns/{kind}")).with_context(|| format!("network holder {holder} is gone"));
+    let (user, net) = (ns("user")?, ns("net")?);
+    setns(&user, CloneFlags::CLONE_NEWUSER).context("join the network's user namespace")?;
+    unshare(CloneFlags::CLONE_NEWNET).context("unshare net")?;
+    let peer = format!("fc{}", nix::unistd::getpid());
+    ip(&["link", "add", "eth0", "type", "veth", "peer", "name", &peer, "netns", &holder.to_string()], None)?;
+    ip(&["addr", "add", &format!("{addr}/16"), "dev", "eth0"], None)?;
+    ip(&["link", "set", "eth0", "up"], None)?;
+    ip(&["link", "set", &peer, "master", BRIDGE, "up"], Some(&net))?;
+    Ok(())
+}
+
+/// Run iproute2's `ip`, optionally inside another network namespace.
+// shortcut: shells out to `ip` instead of speaking rtnetlink; replace it if iproute2 can't be assumed.
+fn ip(args: &[&str], netns: Option<&fs::File>) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("ip");
+    cmd.args(args);
+    if let Some(fd) = netns.map(|f| f.as_raw_fd()) {
+        unsafe { cmd.pre_exec(move || if libc::setns(fd, libc::CLONE_NEWNET) == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }) };
+    }
+    let st = cmd.status().context("run `ip` (install iproute2)")?;
+    if !st.success() {
+        bail!("ip {}: {st}", args.join(" "));
+    }
+    Ok(())
 }
 
 /// Accept on the host socket and connect from inside the container's netns: we live in it now.

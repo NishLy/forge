@@ -1,30 +1,44 @@
-// A tiny HTTP service: answers with its version, the replica serving it, and a visit count kept in /data.
+// A tiny HTTP service: answers with its version, the replica serving it, and a visit count kept in redis,
+// which it reaches by service name (`cache`) on the project network.
 package main
 
 import (
+	"bufio"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
+	"time"
 )
 
 const version = "v1"
 
-var mu sync.Mutex
+// incr runs INCR on redis with the plain-text protocol: one line out, ":<n>" back.
+func incr(key string) (string, error) {
+	c, err := net.DialTimeout("tcp", "cache:6379", time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(time.Second))
+	fmt.Fprintf(c, "INCR %s\r\n", key)
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, ":") {
+		return "", fmt.Errorf("redis said %q: %v", line, err)
+	}
+	return strings.TrimSpace(line[1:]), nil
+}
 
 func main() {
 	host, _ := os.Hostname()
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		// O_APPEND writes are atomic, so replicas sharing the volume don't lose visits.
-		if f, err := os.OpenFile("/data/visits.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-			fmt.Fprintln(f, host)
-			f.Close()
+		n, err := incr("visits")
+		if err != nil {
+			http.Error(w, "cache: "+err.Error(), http.StatusServiceUnavailable)
+			return
 		}
-		log, _ := os.ReadFile("/data/visits.log")
-		fmt.Fprintf(w, "%s %s from %s, visits=%d\n", os.Getenv("GREETING"), version, host, strings.Count(string(log), "\n"))
+		fmt.Fprintf(w, "%s %s from %s, visits=%s\n", os.Getenv("GREETING"), version, host, n)
 	})
 	fmt.Println("api", version, "listening on :8080 as", host)
 	if err := http.ListenAndServe(":8080", nil); err != nil {

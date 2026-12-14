@@ -101,6 +101,9 @@ mod imp {
                 // Windows blocks inbound loopback to AppContainers unless an admin adds an exemption.
                 bail!("-p is not supported for Windows-native containers");
             }
+            if spec.net.is_some() {
+                bail!("--net is not supported for Windows-native containers");
+            }
             grant_folder(&spec.root, sid, GENERIC_ALL)?;
             for v in &spec.volumes {
                 grant_folder(&v.host, sid, if v.ro { GENERIC_READ | GENERIC_EXECUTE } else { GENERIC_ALL })?;
