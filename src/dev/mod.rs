@@ -36,8 +36,6 @@ struct Dev<'a> {
     base: PathBuf,
     order: Vec<&'a str>,
     running: BTreeMap<&'a str, Child>,
-    /// Image CMDs, needed only to wrap them with `env` (see `argv`).
-    image_cmd: BTreeMap<&'a str, Vec<String>>,
     width: usize,
     only: Option<&'a str>,
     debug: Option<&'a str>,
@@ -56,7 +54,6 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
         cfg: &cfg,
         base,
         running: BTreeMap::new(),
-        image_cmd: BTreeMap::new(),
         width: cfg.services.keys().map(|k| k.len()).max().unwrap_or(0),
         only,
         debug,
@@ -114,10 +111,7 @@ impl<'a> Dev<'a> {
         for &n in &self.order {
             let svc = &self.cfg.services[n];
             match &svc.image {
-                Some(img) if !self.base.join(img).is_dir() => {
-                    let cmd = crate::image::get(img, false)?.cmd;
-                    self.image_cmd.insert(n, cmd);
-                }
+                Some(img) if !self.base.join(img).is_dir() => drop(crate::image::get(img, false)?),
                 _ => self.build(n)?,
             }
         }
@@ -158,19 +152,6 @@ impl<'a> Dev<'a> {
         }
     }
 
-    // shortcut: `fastcon run` has no `-e`, so env is passed by running the command under `env`; needs `env` in the image and an ENTRYPOINT that execs its args. Add `run -e` when main.rs may change.
-    fn argv(&self, name: &str) -> Result<Vec<String>> {
-        let svc = &self.cfg.services[name];
-        if svc.env.is_empty() {
-            return Ok(svc.cmd.clone());
-        }
-        let cmd = if svc.cmd.is_empty() { self.image_cmd.get(name).cloned().unwrap_or_default() } else { svc.cmd.clone() };
-        if cmd.is_empty() {
-            bail!("{name}: `env` needs a `cmd`");
-        }
-        Ok(["env".to_string()].into_iter().chain(svc.env.iter().map(|(k, v)| format!("{k}={v}"))).chain(cmd).collect())
-    }
-
     // shortcut: one container per service, `replicas` is ignored in dev; Phase 4 runs replicas.
     fn start(&mut self, name: &'a str) -> Result<()> {
         let svc = &self.cfg.services[name];
@@ -182,7 +163,10 @@ impl<'a> Dev<'a> {
         for v in &svc.volumes {
             cmd.args(["-v", v]);
         }
-        cmd.arg(self.target(svc)).arg("--").args(self.argv(name)?);
+        for (k, v) in &svc.env {
+            cmd.arg("-e").arg(format!("{k}={v}"));
+        }
+        cmd.arg(self.target(svc)).arg("--").args(&svc.cmd);
         let attached = self.debug == Some(name);
         if !attached {
             // Own process group: Ctrl-C reaches only us, and we stop services in reverse order.

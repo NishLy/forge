@@ -16,8 +16,6 @@ them all in reverse start order.
   version keeps running.
 - **Builds.** For now a `build` service runs `sh build.sh` in its build dir, which must leave a root
   filesystem in `<build>/rootfs`. This will become `fastcon build` (Phase 2).
-- **env.** `env` is applied by running the command under `env K=V ...`, so the image needs an `env`
-  binary.
 - `replicas` is ignored: dev runs one container per service.
 
 ## Getting a shell or a debugger
