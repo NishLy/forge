@@ -14,6 +14,8 @@ pub struct Image {
     pub entrypoint: Vec<String>,
     pub cmd: Vec<String>,
     pub workdir: String,
+    /// Image `User`: a name or uid, optionally `:group`; empty = root.
+    pub user: String,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -41,6 +43,7 @@ pub fn get(reference: &str, force_pull: bool) -> Result<Image> {
         entrypoint: strings(&c["Entrypoint"]),
         cmd: strings(&c["Cmd"]),
         workdir: c["WorkingDir"].as_str().filter(|s| !s.is_empty()).unwrap_or("/").to_string(),
+        user: c["User"].as_str().unwrap_or("").to_string(),
     })
 }
 

@@ -112,6 +112,8 @@ pub struct RunSpec {
     pub cmd: Vec<String>,
     pub env: Vec<String>,
     pub workdir: String,
+    /// Run the command as this user (image `User` syntax: name or uid, optional `:group`); empty = root.
+    pub user: String,
     pub volumes: Vec<Volume>,
     pub ports: Vec<(SocketAddr, u16)>,
     /// Images run on a throwaway overlay here (upper/work/merged), so the cached image stays clean.
@@ -196,6 +198,7 @@ fn main() -> Result<()> {
         cmd,
         env: vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(), "HOME=/root".into()],
         workdir: "/".into(),
+        user: String::new(),
         volumes,
         ports,
         scratch: None,
@@ -211,6 +214,7 @@ fn main() -> Result<()> {
                 spec.env = img.env;
             }
             spec.workdir = img.workdir;
+            spec.user = img.user;
             let args = if spec.cmd.is_empty() { img.cmd } else { std::mem::take(&mut spec.cmd) };
             spec.cmd = img.entrypoint.into_iter().chain(args).collect();
             spec.scratch = Some(image::data_dir().join("containers").join(format!("{}-{}", spec.name, std::process::id())));

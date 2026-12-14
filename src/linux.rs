@@ -264,6 +264,13 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
     // SIGTERM wouldn't stop `python`), and someone has to reap orphaned zombies.
     match unsafe { fork() }.context("fork command")? {
         ForkResult::Child => {
+            if !spec.user.is_empty() {
+                let (uid, gid) = resolve_user(&spec.user)?;
+                // Drop groups first; setgroups is denied (EPERM) when only uid 0 is mapped, and then there are none to drop.
+                let _ = nix::unistd::setgroups(&[gid]);
+                nix::unistd::setgid(gid).with_context(|| format!("user {}: setgid {gid}", spec.user))?;
+                nix::unistd::setuid(uid).with_context(|| format!("user {}: setuid {uid} (needs a /etc/subuid range)", spec.user))?;
+            }
             let err = execvp(&argv[0], &argv).unwrap_err();
             bail!("exec {}: {err}", spec.cmd[0])
         }
@@ -282,6 +289,33 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
             }
         }
     }
+}
+
+/// Image `User` → ids, read from the container's own /etc/passwd and /etc/group (we've pivoted already).
+fn resolve_user(spec: &str) -> Result<(nix::unistd::Uid, nix::unistd::Gid)> {
+    let (user, group) = spec.split_once(':').map_or((spec, None), |(u, g)| (u, Some(g)));
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let groups = fs::read_to_string("/etc/group").unwrap_or_default();
+    let (uid, primary) = lookup_user(&passwd, user).with_context(|| format!("user {user} not in the image's /etc/passwd"))?;
+    let gid = match group {
+        Some(g) => lookup_id(&groups, g, 2).with_context(|| format!("group {g} not in the image's /etc/group"))?,
+        None => primary,
+    };
+    Ok((nix::unistd::Uid::from_raw(uid), nix::unistd::Gid::from_raw(gid)))
+}
+
+/// (uid, primary gid) for a name or number; an unknown number is allowed, with gid = uid like docker.
+fn lookup_user(passwd: &str, user: &str) -> Option<(u32, u32)> {
+    let by_entry = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 3 && (f[0] == user || f[2] == user));
+    match by_entry {
+        Some(f) => Some((f[2].parse().ok()?, f[3].parse().ok()?)),
+        None => user.parse().ok().map(|id| (id, id)),
+    }
+}
+
+/// Numeric id of a name or number in a passwd/group-style file (`field` = column of the id).
+fn lookup_id(file: &str, name: &str, field: usize) -> Option<u32> {
+    name.parse().ok().or_else(|| file.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == name)?.get(field)?.parse().ok())
 }
 
 /// Resolve an absolute container path under root, creating what's missing, refusing `..` and symlinks
@@ -373,6 +407,17 @@ fn userns_hint() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolves_image_users() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nnginx:x:101:101::/var/cache/nginx:/sbin/nologin\n";
+        assert_eq!(super::lookup_user(passwd, "nginx"), Some((101, 101)));
+        assert_eq!(super::lookup_user(passwd, "101"), Some((101, 101)));
+        assert_eq!(super::lookup_user(passwd, "65532"), Some((65532, 65532)));
+        assert_eq!(super::lookup_user(passwd, "nobody"), None);
+        assert_eq!(super::lookup_id("wheel:x:10:\n", "wheel", 2), Some(10));
+        assert_eq!(super::lookup_id("", "42", 2), Some(42));
+    }
+
     #[test]
     fn parses_subid_lines() {
         let t = "root:1:2\nbob:100000:65536\n1000:200000:10\nzero:5:0\n";
