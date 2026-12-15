@@ -1,6 +1,8 @@
 //! Local orchestration without a daemon: `fastcon up` is the foreground controller; `ps` and `down`
 //! work from other shells through the state file it keeps in `$XDG_DATA_HOME/fastcon/orch/<project>/`.
 
+mod agent;
+pub mod cluster;
 mod health;
 mod net;
 mod plan;
@@ -17,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub use net::{Member, Net, Policy, net_addr};
+pub use agent::agent;
 pub use up::up;
 
 /// What `up` writes after every reconcile pass: the desired state and every replica it owns.
