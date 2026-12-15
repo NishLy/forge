@@ -419,15 +419,18 @@ fn main() -> Result<()> {
         Cmd::Rm { name } => return orch::manage::remove(&name),
         #[cfg(target_os = "linux")]
         Cmd::Files { file, replica, volume, cat, write, rm, path } => {
-            match (&replica, &volume) {
+            let mounts = match (&replica, &volume) {
                 (Some(r), _) => orch::inspect::enter_replica(&file, r)?,
-                (_, Some(v)) => orch::inspect::enter_volume(v)?,
+                (_, Some(v)) => {
+                    orch::inspect::enter_volume(v)?;
+                    String::new()
+                }
                 _ => unreachable!("clap requires one"),
-            }
+            };
             return match (cat, write, rm) {
                 (true, ..) => orch::inspect::cat(&path),
                 (_, true, _) => orch::inspect::write(&path),
-                (.., true) => orch::inspect::delete(&path),
+                (.., true) => orch::inspect::delete(&path, &mounts),
                 _ => {
                     println!("{}", orch::inspect::list(&path)?);
                     Ok(())

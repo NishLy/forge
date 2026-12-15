@@ -130,10 +130,12 @@ fn mounted(dir: &Path) -> bool {
     procs.filter_map(crate::run_args).any(|(_, vols)| vols.iter().any(|v| v.starts_with(&prefix)))
 }
 
-/// See `path` the way a replica does.
-pub fn enter_replica(file: &Path, name: &str) -> Result<()> {
+/// See paths the way a replica does. Returns its `/proc/PID/mountinfo`, which can't be read once inside.
+pub fn enter_replica(file: &Path, name: &str) -> Result<String> {
     let init = container_init(replica_pid(file, name)?).with_context(|| format!("{name}: container is not up"))?;
-    crate::dev::enter(init as u32, &["user", "mnt"])
+    let mounts = fs::read_to_string(format!("/proc/{init}/mountinfo")).context("read the container's mounts")?;
+    crate::dev::enter(init as u32, &["user", "mnt"])?;
+    Ok(mounts)
 }
 
 /// Make a volume the root directory, so a symlink in it can't lead to the host's files.
@@ -196,17 +198,41 @@ pub fn write(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn delete(path: &Path) -> Result<()> {
-    if path.file_name().is_none() {
+/// `mountinfo`: the mounts of the place `path` is in.
+pub fn delete(path: &Path, mountinfo: &str) -> Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         bail!("{} cannot be deleted", path.display()); // `/`, `..`
+    };
+    // A mount can't be removed, but trying would first empty the volume or host directory behind it.
+    let real = parent.canonicalize().with_context(|| format!("open {}", parent.display()))?.join(name);
+    if holds_mount(&real, mountinfo) {
+        bail!("{} is, or contains, a volume or another mount; delete the files inside it instead", path.display());
     }
     let dir = path.symlink_metadata().with_context(|| format!("open {}", path.display()))?.is_dir();
     if dir { fs::remove_dir_all(path) } else { fs::remove_file(path) }.with_context(|| format!("delete {}", path.display()))
 }
 
+/// Is a mount point at or below `path`?
+fn holds_mount(path: &Path, mountinfo: &str) -> bool {
+    // mountinfo escapes these four characters.
+    let path = path.to_string_lossy().replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+    mountinfo.lines().filter_map(|l| l.split(' ').nth(4)).any(|m| Path::new(m).starts_with(&path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_mounts_at_and_below_a_path() {
+        let info = "1 0 0:1 / / rw - overlay o rw\n2 1 8:1 /x /srv/my\\040data rw - ext4 /dev/a rw\n";
+        for p in ["/srv", "/srv/my data"] {
+            assert!(holds_mount(Path::new(p), info), "{p}");
+        }
+        for p in ["/srv/my", "/srv/my data/file", "/etc"] {
+            assert!(!holds_mount(Path::new(p), info), "{p}");
+        }
+    }
 
     #[test]
     fn parses_proc_files() {
