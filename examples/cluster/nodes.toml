@@ -1,0 +1,5 @@
+# The agents `fastcon cluster` drives, each started with
+#   fastcon agent --listen ADDR --token-file token
+# The token file is read relative to this file; test.sh writes a fresh one.
+token_file = "token"
+nodes = ["127.0.0.1:17801", "127.0.0.1:17802", "127.0.0.1:17803"]

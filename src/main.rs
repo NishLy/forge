@@ -133,6 +133,48 @@ enum Cmd {
         #[arg(long)]
         volumes: bool,
     },
+    /// Run a node agent for `fastcon cluster`: an HTTP+JSON API that runs replicas on this machine. Linux only.
+    Agent {
+        /// Address to serve on, e.g. 10.0.0.5:7700; published replica ports bind to its IP.
+        #[arg(long)]
+        listen: SocketAddr,
+        /// File holding the bearer token every request must carry.
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Node name (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// CPUs to offer (default: all).
+        #[arg(long)]
+        cpus: Option<f64>,
+        /// Memory to offer in MiB (default: all).
+        #[arg(long)]
+        memory_mb: Option<u64>,
+    },
+    /// Run a fastcon.toml's services across node agents. Linux only.
+    Cluster {
+        #[command(subcommand)]
+        cmd: ClusterCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// Start the services on the nodes and keep them running, in the foreground, until Ctrl-C.
+    Up(ClusterArgs),
+    /// Show the project's replicas on every node.
+    Ps(ClusterArgs),
+    /// Stop the project's replicas on every node; named volumes are kept.
+    Down(ClusterArgs),
+}
+
+#[derive(clap::Args)]
+struct ClusterArgs {
+    #[arg(short, long, default_value = "fastcon.toml")]
+    file: PathBuf,
+    /// Agent addresses and token file.
+    #[arg(long, default_value = "nodes.toml")]
+    nodes: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -220,6 +262,16 @@ fn main() -> Result<()> {
         Cmd::Ps { file } => return orch::ps(&file),
         #[cfg(target_os = "linux")]
         Cmd::Down { file, volumes } => return orch::down(&file, volumes),
+        #[cfg(target_os = "linux")]
+        Cmd::Agent { listen, token_file, name, cpus, memory_mb } => return orch::agent(listen, &token_file, name, cpus, memory_mb),
+        #[cfg(target_os = "linux")]
+        Cmd::Cluster { cmd: ClusterCmd::Up(a) } => return orch::cluster::up(&a.file, &a.nodes),
+        #[cfg(target_os = "linux")]
+        Cmd::Cluster { cmd: ClusterCmd::Ps(a) } => return orch::cluster::ps(&a.file, &a.nodes),
+        #[cfg(target_os = "linux")]
+        Cmd::Cluster { cmd: ClusterCmd::Down(a) } => return orch::cluster::down(&a.file, &a.nodes),
+        #[cfg(not(target_os = "linux"))]
+        Cmd::Agent { .. } | Cmd::Cluster { .. } => bail!("agent/cluster are Linux only for now"),
         #[cfg(not(target_os = "linux"))]
         Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Down { .. } => bail!("up/ps/down are Linux only for now"),
         Cmd::Unshare { cmd } => {

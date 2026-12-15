@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -24,31 +24,31 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{fs, thread};
 
 /// Removed from the load balancer this long before SIGTERM, so in-flight requests finish.
-const DRAIN: Duration = Duration::from_secs(1);
+pub(super) const DRAIN: Duration = Duration::from_secs(1);
 /// SIGKILL a replica that ignores SIGTERM this long.
-const GRACE: Duration = Duration::from_secs(10);
+pub(super) const GRACE: Duration = Duration::from_secs(10);
 
-static STOP: AtomicBool = AtomicBool::new(false);
+pub(super) static STOP: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_stop(_: libc::c_int) {
+pub(super) extern "C" fn on_stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
 /// Everything that makes a replica: when it changes, replicas are replaced.
 #[derive(Debug, Hash)]
-struct Spec {
-    target: String,
+pub(super) struct Spec {
+    pub(super) target: String,
     /// Build digest for `build` services: a new build changes the spec, which rolls it out.
-    build: Option<String>,
-    cmd: Vec<String>,
-    env: Vec<String>,
+    pub(super) build: Option<String>,
+    pub(super) cmd: Vec<String>,
+    pub(super) env: Vec<String>,
     /// `-v` arguments, named volumes already resolved to their host directory.
-    volumes: Vec<String>,
+    pub(super) volumes: Vec<String>,
     /// Published ports: the host address the controller listens on, and the container port.
-    ports: Vec<(SocketAddr, u16)>,
+    pub(super) ports: Vec<(SocketAddr, u16)>,
     /// CPU quota in µs per 100ms period.
-    cpu_quota: Option<u64>,
-    memory_mb: Option<u64>,
+    pub(super) cpu_quota: Option<u64>,
+    pub(super) memory_mb: Option<u64>,
 }
 
 struct Svc {
@@ -89,7 +89,7 @@ enum Event {
     Probe(u64, bool),
 }
 
-type Backends = Arc<Mutex<Vec<SocketAddr>>>;
+pub(super) type Backends = Arc<Mutex<Vec<SocketAddr>>>;
 
 struct Ctl {
     file: PathBuf,
@@ -376,35 +376,9 @@ impl Ctl {
         // Replicas keep their address until they exit, so the lowest free one never collides.
         let n = (2..).find(|n| !self.replicas.iter().any(|r| u32::from(r.addr) & 0xffff == *n)).unwrap();
         let addr = net_addr(n)?;
-        let mut cmd = Command::new(&self.exe);
-        cmd.args(["run", "--name", &name]).args(self.net.args(addr));
-        for v in &spec.volumes {
-            cmd.args(["-v", v]);
-        }
-        for e in &spec.env {
-            cmd.args(["-e", e]);
-        }
-        for ((_, ctr), p) in spec.ports.iter().zip(&ports) {
-            cmd.args(["-p", &format!("127.0.0.1:{p}:{ctr}")]);
-        }
-        cmd.arg(&spec.target).arg("--").args(&spec.cmd);
-        // Own process group: Ctrl-C reaches only the controller, which stops replicas in order.
-        cmd.current_dir(&self.dir).stdin(Stdio::null()).process_group(0);
-        let cgroup = self.cgroup(&name, &spec);
-        if let Some(cg) = &cgroup {
-            let procs = CString::new(cg.join("cgroup.procs").into_os_string().into_encoded_bytes())?;
-            // Join the cgroup before exec, so the whole container starts inside it. Syscalls only: we just forked.
-            unsafe {
-                cmd.pre_exec(move || {
-                    let fd = libc::open(procs.as_ptr(), libc::O_WRONLY);
-                    if fd < 0 || libc::write(fd, b"0".as_ptr().cast(), 1) != 1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    libc::close(fd);
-                    Ok(())
-                })
-            };
-        }
+        let cgroup = cgroup(self.cgroup.as_ref(), &mut self.cg_warned, format!("fastcon-{}-{name}", self.project), &spec);
+        let mut cmd = run_command(&self.exe, &spec, &name, self.net.args(addr), ([127, 0, 0, 1].into(), &ports), cgroup.as_deref())?;
+        cmd.current_dir(&self.dir);
         let mut child = cmd.spawn().context("spawn fastcon run")?;
         let (id, pid, tx) = (self.next_id, child.id(), self.tx.clone());
         self.next_id += 1;
@@ -432,40 +406,6 @@ impl Ctl {
         Ok(())
     }
 
-    /// A cgroup with the spec's CPU and memory limits, if the user's systemd slice delegates those controllers.
-    // shortcut: creates the group directly under our parent slice instead of asking systemd for a scope over D-Bus; do that if systemd starts reaping them.
-    fn cgroup(&mut self, name: &str, spec: &Spec) -> Option<PathBuf> {
-        let limits = [
-            ("cpu", "cpu.max", spec.cpu_quota.map(|q| format!("{q} 100000"))),
-            ("memory", "memory.max", spec.memory_mb.map(|m| (m << 20).to_string())),
-        ];
-        let mut set = vec![];
-        for (ctl, file, value) in limits {
-            let Some(value) = value else { continue };
-            match &self.cgroup {
-                Some((_, have)) if have.split_whitespace().any(|c| c == ctl) => set.push((file, value)),
-                _ if self.cg_warned.insert(ctl) => {
-                    eprintln!(
-                        "fastcon: warning: {ctl} limits need cgroup v2 delegation of `{ctl}`; skipping them. \
-                         Start fastcon under a delegated scope to get it: systemd-run --user --scope -p Delegate=yes fastcon up"
-                    )
-                }
-                _ => {}
-            }
-        }
-        let (parent, _) = self.cgroup.as_ref().filter(|_| !set.is_empty())?;
-        let dir = parent.join(format!("fastcon-{}-{name}", self.project));
-        let made = fs::create_dir(&dir).or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) });
-        match made.and_then(|_| set.iter().try_for_each(|(f, v)| fs::write(dir.join(f), v))) {
-            Ok(()) => Some(dir),
-            Err(e) => {
-                eprintln!("fastcon: warning: cgroup {}: {e}; running {name} without limits", dir.display());
-                let _ = fs::remove_dir(&dir);
-                None
-            }
-        }
-    }
-
     fn probe(&mut self) {
         let now = Instant::now();
         for r in &mut self.replicas {
@@ -473,11 +413,7 @@ impl Ctl {
                 continue;
             }
             let (cmd, interval, _) = &self.svcs.get(&r.service).map_or((None, Duration::from_secs(5), 3), |s| s.health.clone());
-            let p = match (cmd, r.spec.ports.first()) {
-                (Some(c), _) => Probe::Cmd(c.clone()),
-                (None, Some((_, port))) => Probe::Tcp(*port),
-                (None, None) => Probe::Running,
-            };
+            let p = probe_for(cmd.as_ref(), r.spec.ports.first().map(|p| p.1));
             // Poll starting replicas every second so they join the load balancer quickly.
             r.next_probe = now + if r.health == Health::Starting { Duration::from_secs(1) } else { *interval };
             r.probing = true;
@@ -546,8 +482,84 @@ impl Ctl {
     }
 }
 
+/// `fastcon run` for one replica: `net` args, ports published on `publish`, in its own process group
+/// (Ctrl-C reaches only its controller, which stops replicas in order) and, if given, its cgroup.
+pub(super) fn run_command(exe: &Path, spec: &Spec, name: &str, net: Vec<String>, publish: (IpAddr, &[u16]), cgroup: Option<&Path>) -> Result<Command> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["run", "--name", name]).args(net);
+    for v in &spec.volumes {
+        cmd.args(["-v", v]);
+    }
+    for e in &spec.env {
+        cmd.args(["-e", e]);
+    }
+    for ((_, ctr), p) in spec.ports.iter().zip(publish.1) {
+        cmd.args(["-p", &format!("{}:{p}:{ctr}", publish.0)]);
+    }
+    cmd.arg(&spec.target).arg("--").args(&spec.cmd);
+    cmd.stdin(Stdio::null()).process_group(0);
+    if let Some(cg) = cgroup {
+        let procs = CString::new(cg.join("cgroup.procs").into_os_string().into_encoded_bytes())?;
+        // Join the cgroup before exec, so the whole container starts inside it. Syscalls only: we just forked.
+        unsafe {
+            cmd.pre_exec(move || {
+                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY);
+                if fd < 0 || libc::write(fd, b"0".as_ptr().cast(), 1) != 1 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::close(fd);
+                Ok(())
+            })
+        };
+    }
+    Ok(cmd)
+}
+
+/// The health cmd if there is one, else a TCP connect to the first published container port, else "running".
+pub(super) fn probe_for(cmd: Option<&Vec<String>>, port: Option<u16>) -> Probe {
+    match (cmd, port) {
+        (Some(c), _) => Probe::Cmd(c.clone()),
+        (None, Some(port)) => Probe::Tcp(port),
+        (None, None) => Probe::Running,
+    }
+}
+
+/// A cgroup with the spec's CPU and memory limits, if the user's systemd slice delegates those controllers.
+// shortcut: creates the group directly under our parent slice instead of asking systemd for a scope over D-Bus; do that if systemd starts reaping them.
+pub(super) fn cgroup(parent: Option<&(PathBuf, String)>, warned: &mut HashSet<&'static str>, dir_name: String, spec: &Spec) -> Option<PathBuf> {
+    let limits = [
+        ("cpu", "cpu.max", spec.cpu_quota.map(|q| format!("{q} 100000"))),
+        ("memory", "memory.max", spec.memory_mb.map(|m| (m << 20).to_string())),
+    ];
+    let mut set = vec![];
+    for (ctl, file, value) in limits {
+        let Some(value) = value else { continue };
+        match parent {
+            Some((_, have)) if have.split_whitespace().any(|c| c == ctl) => set.push((file, value)),
+            _ if warned.insert(ctl) => {
+                eprintln!(
+                    "fastcon: warning: {ctl} limits need cgroup v2 delegation of `{ctl}`; skipping them. \
+                     Start fastcon under a delegated scope to get it: systemd-run --user --scope -p Delegate=yes fastcon up"
+                )
+            }
+            _ => {}
+        }
+    }
+    let (parent, _) = parent.filter(|_| !set.is_empty())?;
+    let dir = parent.join(&dir_name);
+    let made = fs::create_dir(&dir).or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) });
+    match made.and_then(|_| set.iter().try_for_each(|(f, v)| fs::write(dir.join(f), v))) {
+        Ok(()) => Some(dir),
+        Err(e) => {
+            eprintln!("fastcon: warning: cgroup {}: {e}; running {dir_name} without limits", dir.display());
+            let _ = fs::remove_dir(&dir);
+            None
+        }
+    }
+}
+
 /// cgroup v2: the parent of our own cgroup, if we may create groups in it, and its delegated controllers.
-fn cgroup_parent() -> Option<(PathBuf, String)> {
+pub(super) fn cgroup_parent() -> Option<(PathBuf, String)> {
     let own = fs::read_to_string("/proc/self/cgroup").ok()?.lines().find_map(|l| l.strip_prefix("0::").map(String::from))?;
     let parent = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/')).parent()?.to_path_buf();
     let ctl = fs::read_to_string(parent.join("cgroup.subtree_control")).ok()?;
@@ -556,7 +568,7 @@ fn cgroup_parent() -> Option<(PathBuf, String)> {
 }
 
 /// Round-robin each connection to a healthy replica, skipping any that refuse (one that just died).
-fn proxy(listener: TcpListener, backends: Backends) {
+pub(super) fn proxy(listener: TcpListener, backends: Backends) {
     for (n, conn) in listener.incoming().flatten().enumerate() {
         let list = backends.lock().unwrap().clone();
         thread::spawn(move || {
