@@ -57,7 +57,7 @@ pub fn key(step: &Step, inputs: &[(String, String)], dep_keys: &[String]) -> Str
         h.update((s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
     };
-    field("fastcon-build-v1");
+    field("forge-build-v1");
     field(&step.cmd);
     for (k, v) in &step.env {
         field(k);
@@ -372,7 +372,7 @@ pub mod tests {
     use super::*;
 
     pub fn tmpdir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("fastcon-test-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("forge-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d

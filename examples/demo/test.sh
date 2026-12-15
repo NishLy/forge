@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # End-to-end test of the demo: build cache, dev hot reload, up (replicas, self-healing, rolling update),
 # persistent named volumes, and clean shutdown. Works on a copy, so the repo is never edited.
-#   FASTCON=/path/to/fastcon ./test.sh      (default: fastcon on PATH)
+#   FORGE=/path/to/forge ./test.sh      (default: forge on PATH)
 # Needs: Linux, go, curl, a free 127.0.0.1:18090. First run pulls redis:alpine.
 set -uo pipefail
 
-FASTCON=${FASTCON:-fastcon}
+FORGE=${FORGE:-forge}
 URL=http://127.0.0.1:18090/
-work=$(mktemp -d "${TMPDIR:-/tmp}/fastcon-demo.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/forge-demo.XXXXXX")
 cp -r "$(dirname "$0")"/. "$work"
 cd "$work"
 fails=0 bg=""
@@ -31,21 +31,21 @@ failed_requests() {
   for _ in $(seq "$n"); do curl -fs -m 2 "$URL" >/dev/null || bad=$((bad + 1)); sleep 0.05; done
   echo "$bad"
 }
-no_leftovers() { ! pgrep -f "fastcon run --name (api|cache)" >/dev/null; }
+no_leftovers() { ! pgrep -f "forge run --name (api|cache)" >/dev/null; }
 stop_bg() { [ -n "$bg" ] && kill -INT "$bg" 2>/dev/null && timeout 30 tail --pid="$bg" -f /dev/null; bg=""; }
 cleanup() {
   stop_bg
-  "$FASTCON" down --volumes >/dev/null 2>&1
-  "$FASTCON" unshare -- rm -rf "$work"
+  "$FORGE" down --volumes >/dev/null 2>&1
+  "$FORGE" unshare -- rm -rf "$work"
 }
 trap cleanup EXIT
 
 echo "== build: second run is all cache hits"
-check "first build" "$FASTCON" build api
-check "second build cached" bash -c "'$FASTCON' build api | grep -q '0 built'"
+check "first build" "$FORGE" build api
+check "second build cached" bash -c "'$FORGE' build api | grep -q '0 built'"
 
 echo "== dev: hot reload"
-"$FASTCON" dev > dev.log 2>&1 & bg=$!
+"$FORGE" dev > dev.log 2>&1 & bg=$!
 check "dev serves v1" wait_for "hello v1 from api" 240
 check "cache started before api" bash -c "grep -n 'started' dev.log | head -1 | grep -q cache"
 sed -i 's/version = "v1"/version = "v2"/' api/main.go
@@ -57,33 +57,33 @@ stop_bg
 check "dev leaves nothing running" no_leftovers
 
 echo "== up: replicas, self-healing, rolling update"
-"$FASTCON" up > up.log 2>&1 & bg=$!
+"$FORGE" up > up.log 2>&1 & bg=$!
 check "up serves" wait_for "hello v2" 120
 hosts=$(for _ in $(seq 10); do curl -fs "$URL"; done | grep -o 'from api-[0-9]*' | sort -u | wc -l)
 check "two replicas behind one port (saw $hosts)" [ "$hosts" = 2 ]
-check "ps shows healthy replicas" bash -c "'$FASTCON' ps | grep -c healthy | grep -q 3"
+check "ps shows healthy replicas" bash -c "'$FORGE' ps | grep -c healthy | grep -q 3"
 
-victim=$(pgrep -f "fastcon run --name api-1 " | head -1)
+victim=$(pgrep -f "forge run --name api-1 " | head -1)
 kill -9 "$victim"
 check "no failed requests while a replica dies" [ "$(failed_requests 40)" = 0 ]
-check "crashed replica is restarted" bash -c "sleep 4; grep -q 'crashed' up.log && '$FASTCON' ps | grep -c healthy | grep -q 3"
+check "crashed replica is restarted" bash -c "sleep 4; grep -q 'crashed' up.log && '$FORGE' ps | grep -c healthy | grep -q 3"
 
-sed -i 's/GREETING = "hello"/GREETING = "hi"/' fastcon.toml
+sed -i 's/GREETING = "hello"/GREETING = "hi"/' forge.toml
 bad=$(failed_requests 150)
 check "rolling update: 0 failed requests (got $bad)" [ "$bad" = 0 ]
 check "update is live" wait_for "hi v2" 60
 
 echo "== persistent volumes"
 before=$(curl -fs "$URL" | grep -o 'visits=[0-9]*' | cut -d= -f2)
-"$FASTCON" down >/dev/null; bg_pid=$bg; bg=""; timeout 30 tail --pid="$bg_pid" -f /dev/null
+"$FORGE" down >/dev/null; bg_pid=$bg; bg=""; timeout 30 tail --pid="$bg_pid" -f /dev/null
 check "down leaves nothing running" no_leftovers
-"$FASTCON" up > up2.log 2>&1 & bg=$!
+"$FORGE" up > up2.log 2>&1 & bg=$!
 wait_for "hi v2" 120
 after=$(curl -fs "$URL" | grep -o 'visits=[0-9]*' | cut -d= -f2)
 check "visit count survives down/up ($before -> $after)" [ "${after:-0}" -gt "${before:-0}" ]
-"$FASTCON" down --volumes >/dev/null; bg_pid=$bg; bg=""; timeout 30 tail --pid="$bg_pid" -f /dev/null
+"$FORGE" down --volumes >/dev/null; bg_pid=$bg; bg=""; timeout 30 tail --pid="$bg_pid" -f /dev/null
 check "everything stopped" no_leftovers
 
 echo
-if [ "$fails" = 0 ]; then echo "ALL PASSED"; else echo "$fails FAILED (logs kept in $work)"; trap 'stop_bg; "$FASTCON" down --volumes >/dev/null 2>&1' EXIT; fi
+if [ "$fails" = 0 ]; then echo "ALL PASSED"; else echo "$fails FAILED (logs kept in $work)"; trap 'stop_bg; "$FORGE" down --volumes >/dev/null 2>&1' EXIT; fi
 exit "$fails"

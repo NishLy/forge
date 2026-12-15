@@ -1,5 +1,5 @@
-//! Drives `fastcon cri` over its socket like a kubelet would. Pulls alpine:
-//! FASTCON_TEST_CRI=1 cargo test --features cri --test cri. Skipped when unset.
+//! Drives `forge cri` over its socket like a kubelet would. Pulls alpine:
+//! FORGE_TEST_CRI=1 cargo test --features cri --test cri. Skipped when unset.
 #![cfg(all(feature = "cri", target_os = "linux"))]
 
 #[allow(clippy::all, dead_code)]
@@ -41,15 +41,15 @@ async fn wait_exited(rt: &mut RuntimeServiceClient<Channel>, id: &str) -> Contai
 
 #[tokio::test]
 async fn pod_lifecycle() {
-    if std::env::var_os("FASTCON_TEST_CRI").is_none() {
-        return eprintln!("FASTCON_TEST_CRI unset, skipping");
+    if std::env::var_os("FORGE_TEST_CRI").is_none() {
+        return eprintln!("FORGE_TEST_CRI unset, skipping");
     }
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cri-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     let sock = tmp.join("cri.sock");
     // shortcut: uses the user's data dir (image cache, cri/state.json): overlayfs needs a real Linux
-    // filesystem, which target/ may not be. Don't run it next to a `fastcon cri` you care about.
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_fastcon")).args(["cri", "--listen"]).arg(format!("unix://{}", sock.display())).spawn().unwrap();
+    // filesystem, which target/ may not be. Don't run it next to a `forge cri` you care about.
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_forge")).args(["cri", "--listen"]).arg(format!("unix://{}", sock.display())).spawn().unwrap();
     let server = Server(child, tmp.clone());
     let until = Instant::now() + Duration::from_secs(10);
     while !sock.exists() {
@@ -66,7 +66,7 @@ async fn pod_lifecycle() {
     let (mut rt, mut img) = (RuntimeServiceClient::new(channel.clone()), ImageServiceClient::new(channel));
 
     let v = rt.version(VersionRequest::default()).await.unwrap().into_inner();
-    assert_eq!((v.runtime_name.as_str(), v.runtime_api_version.as_str()), ("fastcon", "v1"));
+    assert_eq!((v.runtime_name.as_str(), v.runtime_api_version.as_str()), ("forge", "v1"));
 
     // 1. Pull.
     let alpine = || Some(ImageSpec { image: "alpine".into(), ..Default::default() });
@@ -152,7 +152,7 @@ async fn pod_lifecycle() {
     assert!(rt.list_containers(ListContainersRequest::default()).await.unwrap().into_inner().containers.is_empty());
     let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| Path::new(&std::env::var_os("HOME").unwrap()).join(".local/share"));
     for id in [&hello, &listener, &client] {
-        let scratch = data.join("fastcon/containers").join(format!("cri-{id}"));
+        let scratch = data.join("forge/containers").join(format!("cri-{id}"));
         assert!(!scratch.exists(), "left behind: {}", scratch.display());
     }
     eprintln!("CRI pod lifecycle OK");

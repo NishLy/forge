@@ -64,8 +64,8 @@ fn node(root: &Path, steps: &mut BTreeMap<String, Step>) -> Result<()> {
 fn python(root: &Path, steps: &mut BTreeMap<String, Step>) {
     let py = if cfg!(windows) { "python" } else { "python3" };
     if root.join("requirements.txt").is_file() {
-        let cmd = format!("{py} -m pip install --upgrade -r requirements.txt --target .fastcon/pydeps");
-        steps.insert("pip-deps".into(), step(&cmd, inputs(root, &["requirements.txt"], &[]), &[".fastcon/pydeps"], &[]));
+        let cmd = format!("{py} -m pip install --upgrade -r requirements.txt --target .forge/pydeps");
+        steps.insert("pip-deps".into(), step(&cmd, inputs(root, &["requirements.txt"], &[]), &[".forge/pydeps"], &[]));
     }
     if root.join("pyproject.toml").is_file() {
         // setuptools leaves build/ and *.egg-info in the tree; their .py copies would change the next build's inputs.

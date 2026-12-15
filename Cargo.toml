@@ -1,5 +1,5 @@
 [package]
-name = "fastcon"
+name = "forge"
 version = "0.1.0"
 edition = "2024"
 
@@ -12,7 +12,7 @@ sha2 = "0.11.3"
 tiny_http = "0.12"
 toml = "1.2.3"
 
-# Optional CRI gRPC server (`fastcon cri`); keeps tokio/tonic out of the default build.
+# Optional CRI gRPC server (`forge cri`); keeps tokio/tonic out of the default build.
 tonic = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14", optional = true }
 prost = { version = "0.14", optional = true }

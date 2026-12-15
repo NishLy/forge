@@ -1,4 +1,4 @@
-# fastcon network rules: outbound internet per service, and who may connect to whom.
+# forge network rules: outbound internet per service, and who may connect to whom.
 # Run ./test.sh to check each rule end to end (needs internet access to example.com).
 
 # Default: internet on, reachable by every service in the project.

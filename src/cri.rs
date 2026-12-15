@@ -1,7 +1,7 @@
-//! `fastcon cri`: an opt-in Kubernetes CRI (runtime.v1) gRPC server, the one long-running piece of fastcon.
-//! A pod sandbox is a `fastcon net` holder; its containers share the holder's network namespace (localhost
-//! between them, as Kubernetes expects). Each container is a `fastcon cri --launch` child running
-//! `linux::run`, like `fastcon run`; the server turns its output into the CRI log format.
+//! `forge cri`: an opt-in Kubernetes CRI (runtime.v1) gRPC server, the one long-running piece of forge.
+//! A pod sandbox is a `forge net` holder; its containers share the holder's network namespace (localhost
+//! between them, as Kubernetes expects). Each container is a `forge cri --launch` child running
+//! `linux::run`, like `forge run`; the server turns its output into the CRI log format.
 
 use crate::image;
 use anyhow::{Context, Result, bail};
@@ -51,7 +51,7 @@ struct Ctr {
     started_at: i64,
     finished_at: i64,
     exit_code: i32,
-    /// Pid of its `fastcon cri --launch` process; 0 before start.
+    /// Pid of its `forge cri --launch` process; 0 before start.
     pid: u32,
     state: i32,
 }
@@ -62,7 +62,7 @@ struct State {
     pods: Vec<Pod>,
     ctrs: Vec<Ctr>,
     /// References pulled through CRI, for ListImages.
-    // shortcut: images pulled with `fastcon pull` aren't listed (ImageStatus still finds them); scan images/ if a kubelet's GC needs them.
+    // shortcut: images pulled with `forge pull` aren't listed (ImageStatus still finds them); scan images/ if a kubelet's GC needs them.
     images: Vec<String>,
 }
 
@@ -83,7 +83,7 @@ pub fn main(listen: Option<String>, launch_json: Option<String>) -> Result<()> {
     if let Some(json) = launch_json {
         std::process::exit(launch(&json)?);
     }
-    let listen = listen.unwrap_or_else(|| format!("unix:///run/user/{}/fastcon/cri.sock", nix::unistd::getuid()));
+    let listen = listen.unwrap_or_else(|| format!("unix:///run/user/{}/forge/cri.sock", nix::unistd::getuid()));
     let path = PathBuf::from(listen.strip_prefix("unix://").context("--listen: only unix:// sockets are supported")?);
     if std::os::unix::net::UnixStream::connect(&path).is_ok() {
         bail!("{} is already being served", path.display());
@@ -91,13 +91,13 @@ pub fn main(listen: Option<String>, launch_json: Option<String>) -> Result<()> {
     let _ = fs::remove_file(&path); // a stale socket from a previous run
     fs::create_dir_all(path.parent().context("socket path has no directory")?)?;
     fs::create_dir_all(state_file().parent().unwrap())?;
-    // One thread: `fastcon net` holders die with the thread that spawned them (pdeathsig), so it must never exit.
+    // One thread: `forge net` holders die with the thread that spawned them (pdeathsig), so it must never exit.
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let listener = tokio::net::UnixListener::bind(&path).with_context(|| format!("listen on {}", path.display()))?;
         // Whoever can connect runs containers as us.
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         let cri = Cri(Arc::new(Mutex::new(recover())));
-        eprintln!("fastcon: CRI runtime.v1 on unix://{}", path.display());
+        eprintln!("forge: CRI runtime.v1 on unix://{}", path.display());
         tonic::transport::Server::builder()
             .add_service(RuntimeServiceServer::new(cri.clone()))
             .add_service(ImageServiceServer::new(cri))
@@ -150,7 +150,7 @@ fn save(st: &State) {
     let tmp = state_file().with_extension("tmp");
     let r = serde_json::to_vec(st).map_err(anyhow::Error::from).and_then(|b| Ok(fs::write(&tmp, b)?)).and_then(|_| Ok(fs::rename(&tmp, state_file())?));
     if let Err(e) = r {
-        eprintln!("fastcon: save CRI state: {e:#}");
+        eprintln!("forge: save CRI state: {e:#}");
     }
 }
 
@@ -369,7 +369,7 @@ impl RuntimeService for Cri {
     async fn version(&self, _: Request<VersionRequest>) -> Rpc<VersionResponse> {
         Ok(Response::new(VersionResponse {
             version: "0.1.0".into(),
-            runtime_name: "fastcon".into(),
+            runtime_name: "forge".into(),
             runtime_version: env!("CARGO_PKG_VERSION").into(),
             runtime_api_version: "v1".into(),
         }))
@@ -497,7 +497,7 @@ impl RuntimeService for Cri {
                 return Err(Status::failed_precondition(format!("pod {} is not ready", pod.id)));
             }
             let meta = pod.config.metadata.clone().unwrap_or_default();
-            let hostname = [&pod.config.hostname, &meta.name].into_iter().find(|h| !h.is_empty()).cloned().unwrap_or_else(|| "fastcon".into());
+            let hostname = [&pod.config.hostname, &meta.name].into_iter().find(|h| !h.is_empty()).cloned().unwrap_or_else(|| "forge".into());
             let scratch = image::data_dir().join("containers").join(format!("cri-{id}"));
             (Launch { config, holder: pod.holder, hostname, scratch }, log_path)
         };

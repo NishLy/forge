@@ -1,5 +1,5 @@
 //! Windows native backend: AppContainer (file/registry/network isolation, no admin) + Job Object
-//! (kill-on-close, so the container never outlives fastcon: no daemon).
+//! (kill-on-close, so the container never outlives forge: no daemon).
 #![cfg_attr(not(windows), allow(dead_code))]
 
 /// Quote one argument per the MSVC CommandLineToArgvW rules.
@@ -78,7 +78,7 @@ mod imp {
 
     pub fn run(spec: &RunSpec) -> Result<i32> {
         unsafe {
-            let profile = wide(format!("fastcon.{}", spec.name));
+            let profile = wide(format!("forge.{}", spec.name));
             let mut sid: PSID = null_mut();
             let hr = CreateAppContainerProfile(profile.as_ptr(), profile.as_ptr(), profile.as_ptr(), null(), 0, &mut sid);
             if hr == 0x8007_00B7u32 as i32 { // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)

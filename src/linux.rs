@@ -52,7 +52,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
         ForkResult::Child => {
             // Errors here can't propagate to the parent; print and exit like a failed exec.
             let err = child(spec).unwrap_err();
-            eprintln!("fastcon: {err:#}");
+            eprintln!("forge: {err:#}");
             std::process::exit(127);
         }
         ForkResult::Parent { child } => {
@@ -73,7 +73,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
                         .map(|(l, port)| (l, std::sync::Arc::new(move || vec![std::net::SocketAddr::from(([127u8, 0, 0, 1], port))]) as crate::fwd::Dial))
                         .collect();
                     if let Err(e) = crate::fwd::forward(ports) {
-                        eprintln!("fastcon: port forwarder: {e}");
+                        eprintln!("forge: port forwarder: {e}");
                     }
                     std::process::exit(0);
                 }
@@ -81,7 +81,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
             wait_for(child)
         }
     };
-    // shortcut: a SIGKILLed fastcon leaves its scratch dir behind; add a `fastcon prune` when that bites.
+    // shortcut: a SIGKILLed forge leaves its scratch dir behind; add a `forge prune` when that bites.
     if let Some(s) = &spec.scratch {
         rm_rf(s);
     }
@@ -160,7 +160,7 @@ fn parse_subid(text: &str, user: &str, id: u32) -> Option<(u32, u32)> {
     })
 }
 
-/// `fastcon unshare -- cmd`: run a host command as root of the user namespace, e.g. to delete
+/// `forge unshare -- cmd`: run a host command as root of the user namespace, e.g. to delete
 /// image or container files owned by subordinate uids.
 pub fn unshare_exec(cmd: &[String]) -> Result<std::convert::Infallible> {
     enter_userns(CloneFlags::empty())?;
@@ -174,7 +174,7 @@ pub const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 88, 0, 1);
 /// Port the holder's firewall redirects relayed outbound TCP to.
 pub const RELAY_PORT: u16 = 15001;
 
-/// `fastcon net`: own a user + network namespace that `run --net` containers link into, and wait to be
+/// `forge net`: own a user + network namespace that `run --net` containers link into, and wait to be
 /// killed (our parent's death kills us too). Hands its parent (over stdout, a unix socket) the relay's
 /// TCP listener and the DNS socket, both living in this namespace; the parent serves them from the host.
 pub fn net_holder() -> Result<()> {
@@ -263,7 +263,7 @@ fn wait_for(child: Pid) -> Result<i32> {
 }
 
 fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
-    // Container dies with fastcon: killing PID 1 tears down the whole pid namespace.
+    // Container dies with forge: killing PID 1 tears down the whole pid namespace.
     nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).context("pdeathsig")?;
     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
         unsafe { signal(sig, SigHandler::SigDfl) }?;
@@ -445,7 +445,7 @@ fn rm_rf(p: &Path) {
     if fs::remove_dir_all(p).is_err() {
         open_up(p);
         if let Err(e) = fs::remove_dir_all(p) {
-            eprintln!("fastcon: could not clean {}: {e}", p.display());
+            eprintln!("forge: could not clean {}: {e}", p.display());
         }
     }
 }
@@ -471,9 +471,9 @@ fn loopback_up() {
 fn userns_hint() -> &'static str {
     match fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") {
         Ok(v) if v.trim() == "1" => {
-            "\nhint: AppArmor blocks unprivileged user namespaces. Allow fastcon once (needs root):\n  \
-             printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile fastcon /path/to/fastcon flags=(unconfined) {\\n  userns,\\n}\\n' \
-             | sudo tee /etc/apparmor.d/fastcon && sudo apparmor_parser -r /etc/apparmor.d/fastcon"
+            "\nhint: AppArmor blocks unprivileged user namespaces. Allow forge once (needs root):\n  \
+             printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile forge /path/to/forge flags=(unconfined) {\\n  userns,\\n}\\n' \
+             | sudo tee /etc/apparmor.d/forge && sudo apparmor_parser -r /etc/apparmor.d/forge"
         }
         _ => "",
     }

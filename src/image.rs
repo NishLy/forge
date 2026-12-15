@@ -25,7 +25,7 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("fastcon")
+        .join("forge")
 }
 
 /// Where an image reference is unpacked: `config.json` and `rootfs/`.
@@ -163,7 +163,7 @@ impl Registry {
     }
 }
 
-const NO_CREDENTIALS: &str = "registry wants credentials: `docker login` it, or (push) set FASTCON_REGISTRY_USER and FASTCON_REGISTRY_PASSWORD";
+const NO_CREDENTIALS: &str = "registry wants credentials: `docker login` it, or (push) set FORGE_REGISTRY_USER and FORGE_REGISTRY_PASSWORD";
 
 /// `resp` if it has status `want`, else an error with the registry's message.
 fn expect(mut resp: ureq::http::Response<ureq::Body>, want: u16, what: &str) -> Result<ureq::http::Response<ureq::Body>> {
@@ -176,11 +176,11 @@ fn expect(mut resp: ureq::http::Response<ureq::Body>, want: u16, what: &str) -> 
     bail!("{what}: HTTP {status} {}{hint}", msg.trim())
 }
 
-/// base64 `user:password` for `registry`: from FASTCON_REGISTRY_USER/PASSWORD when pushing, else ~/.docker/config.json.
+/// base64 `user:password` for `registry`: from FORGE_REGISTRY_USER/PASSWORD when pushing, else ~/.docker/config.json.
 fn credentials(registry: &str, actions: &str) -> Option<String> {
     // Push only: one pair of env credentials would otherwise be offered to every registry we pull from, docker.io included.
     if actions.contains("push")
-        && let (Ok(user), Ok(password)) = (std::env::var("FASTCON_REGISTRY_USER"), std::env::var("FASTCON_REGISTRY_PASSWORD"))
+        && let (Ok(user), Ok(password)) = (std::env::var("FORGE_REGISTRY_USER"), std::env::var("FORGE_REGISTRY_PASSWORD"))
     {
         return Some(base64(format!("{user}:{password}").as_bytes()));
     }
@@ -232,11 +232,11 @@ fn pull_in_userns(reference: &str, dest: &Path) -> Result<()> {
     use nix::unistd::{ForkResult, fork};
     match unsafe { fork() }.context("fork")? {
         ForkResult::Child => {
-            // Stop pulling if fastcon is killed; the next pull starts over from a clean tmp dir.
+            // Stop pulling if forge is killed; the next pull starts over from a clean tmp dir.
             let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
             let r = crate::linux::enter_userns(nix::sched::CloneFlags::empty()).and_then(|owners| pull(reference, dest, owners));
             if let Err(e) = &r {
-                eprintln!("fastcon: {e:#}");
+                eprintln!("forge: {e:#}");
             }
             std::process::exit(r.is_err() as i32);
         }
@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn whiteouts_hide_lower_layers_only() {
-        let tmp = std::env::temp_dir().join(format!("fastcon-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("forge-test-{}", std::process::id()));
         let (root, blobs) = (tmp.join("root"), tmp.join("blobs"));
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&blobs).unwrap();

@@ -1,4 +1,4 @@
-//! fastcon.toml -> Kubernetes objects: per service a Deployment, a headless Service (so `name:port`
+//! forge.toml -> Kubernetes objects: per service a Deployment, a headless Service (so `name:port`
 //! resolves as on the project network), a Service for published ports, a NetworkPolicy for its
 //! network rules; and a PVC per named volume.
 
@@ -18,7 +18,7 @@ pub struct Manifests {
 
 /// The label selector for everything `deploy` made for `project`.
 pub fn selector(project: &str) -> String {
-    format!("{MANAGED_BY}=fastcon,{PART_OF}={project}")
+    format!("{MANAGED_BY}=forge,{PART_OF}={project}")
 }
 
 pub fn render(cfg: &Config, project: &str, ns: &str, images: &[String], service_type: &str) -> Result<Manifests> {
@@ -29,7 +29,7 @@ pub fn render(cfg: &Config, project: &str, ns: &str, images: &[String], service_
     if let Some(svc) = images.keys().find(|s| !cfg.services.contains_key(**s)) {
         bail!("--image names unknown service {svc}");
     }
-    let labels = |name: &str| json!({"app.kubernetes.io/name": name, PART_OF: project, MANAGED_BY: "fastcon"});
+    let labels = |name: &str| json!({"app.kubernetes.io/name": name, PART_OF: project, MANAGED_BY: "forge"});
     let meta = |name: &str| json!({"name": name, "namespace": ns, "labels": labels(name)});
     let pods = |name: &str| json!({"app.kubernetes.io/name": name, PART_OF: project});
 
@@ -49,7 +49,7 @@ pub fn render(cfg: &Config, project: &str, ns: &str, images: &[String], service_
 
         let mut container = json!({"name": name, "image": image});
         if !s.cmd.is_empty() {
-            container["args"] = json!(s.cmd); // like `fastcon run`: replaces CMD, keeps ENTRYPOINT
+            container["args"] = json!(s.cmd); // like `forge run`: replaces CMD, keeps ENTRYPOINT
         }
         if !s.env.is_empty() {
             container["env"] = s.env.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
@@ -92,8 +92,8 @@ pub fn render(cfg: &Config, project: &str, ns: &str, images: &[String], service_
             pod["volumes"] = json!(volumes);
         }
         // Kubernetes has no start order. Waiting at pod start until the dependency's headless Service
-        // resolves gives fastcon's semantics: it lists only Ready pods, i.e. ones passing `health`.
-        // Later outages aren't covered, as in fastcon. getent (musl, in alpine's base) honours search domains.
+        // resolves gives forge's semantics: it lists only Ready pods, i.e. ones passing `health`.
+        // Later outages aren't covered, as in forge. getent (musl, in alpine's base) honours search domains.
         // shortcut: pulls alpine:3 from Docker Hub, mirror it or make the image a flag for air-gapped clusters.
         if !s.depends_on.is_empty() {
             pod["initContainers"] = s
@@ -150,7 +150,7 @@ pub fn render(cfg: &Config, project: &str, ns: &str, images: &[String], service_
                 by.join(", ")
             ));
         }
-        // shortcut: fixed 1Gi on the default storage class, add size/class keys to fastcon.toml when someone needs them.
+        // shortcut: fixed 1Gi on the default storage class, add size/class keys to forge.toml when someone needs them.
         pvcs.push(json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": meta(vol),
             "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}}));
     }
@@ -166,7 +166,7 @@ fn policy(name: &str, s: &Service, project: &str, published: &[Value], warnings:
         ingress.push(json!({"from": [{"podSelector": {"matchLabels": {PART_OF: project},
             "matchExpressions": [{"key": "app.kubernetes.io/name", "operator": "In", "values": s.ingress}]}}]}));
         if !published.is_empty() {
-            // As in fastcon, `ingress` limits other services, not traffic from the published ports.
+            // As in forge, `ingress` limits other services, not traffic from the published ports.
             ingress.push(json!({"ports": published}));
         }
     }
@@ -174,7 +174,7 @@ fn policy(name: &str, s: &Service, project: &str, published: &[Value], warnings:
         types.push("Egress");
         egress.push(json!({"to": [{"podSelector": {"matchLabels": {PART_OF: project}}}]}));
         // shortcut: assumes cluster DNS pods labelled k8s-app=kube-dns in kube-system (kubeadm, kind, GKE, EKS),
-        // allow the node-local cache too if the cluster runs one. Unlike fastcon, it resolves outside names.
+        // allow the node-local cache too if the cluster runs one. Unlike forge, it resolves outside names.
         egress.push(json!({"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
             "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
             "ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}]}));
@@ -195,7 +195,7 @@ fn policy(name: &str, s: &Service, project: &str, published: &[Value], warnings:
                 }
             };
             if let Some(p) = rule.port {
-                r["ports"] = json!([{"port": p, "protocol": "TCP"}]); // fastcon relays TCP only
+                r["ports"] = json!([{"port": p, "protocol": "TCP"}]); // forge relays TCP only
             }
             egress.push(r);
         }
@@ -228,7 +228,7 @@ mod tests {
     use super::*;
 
     fn example(name: &str) -> Config {
-        Config::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name).join("fastcon.toml")).unwrap()
+        Config::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name).join("forge.toml")).unwrap()
     }
 
     fn find<'a>(m: &'a Manifests, kind: &str, name: &str) -> &'a Value {
@@ -246,7 +246,7 @@ mod tests {
         assert!(m.warnings.is_empty(), "{:?}", m.warnings);
         for o in &m.objects {
             let l = &o["metadata"]["labels"];
-            assert_eq!((&l[PART_OF], &l[MANAGED_BY], &o["metadata"]["namespace"]), (&json!("demo"), &json!("fastcon"), &json!("ns")));
+            assert_eq!((&l[PART_OF], &l[MANAGED_BY], &o["metadata"]["namespace"]), (&json!("demo"), &json!("forge"), &json!("ns")));
         }
 
         let api = find(&m, "Deployment", "api");

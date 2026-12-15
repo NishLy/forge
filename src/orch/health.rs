@@ -19,7 +19,7 @@ pub enum Probe {
     Running,
 }
 
-/// Host pid of the container's PID 1: the child of `fastcon run` that is pid 1 in its own namespace.
+/// Host pid of the container's PID 1: the child of `forge run` that is pid 1 in its own namespace.
 pub fn container_init(run_pid: u32) -> Option<i32> {
     let kids = std::fs::read_to_string(format!("/proc/{run_pid}/task/{run_pid}/children")).ok()?;
     kids.split_whitespace()

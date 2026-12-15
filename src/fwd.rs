@@ -1,4 +1,4 @@
-//! TCP forwarding for published ports (`fastcon run -p` and `up`'s load balancer): a few threads,
+//! TCP forwarding for published ports (`forge run -p` and `up`'s load balancer): a few threads,
 //! each an epoll loop over its share of the connections, instead of two threads per connection. The
 //! listeners are in every loop's epoll with EPOLLEXCLUSIVE, so a new connection wakes one loop. Sockets are nonblocking; bytes
 //! one side can't take yet wait in a buffer of that connection (allocated only while something
@@ -48,7 +48,7 @@ pub fn forward(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
         let copy = listeners.iter().map(|(l, d)| Ok((l.try_clone()?, d.clone()))).collect::<io::Result<Vec<_>>>()?;
         std::thread::spawn(move || {
             if let Err(e) = event_loop(copy) {
-                eprintln!("fastcon: forwarder: {e}");
+                eprintln!("forge: forwarder: {e}");
             }
         });
     }

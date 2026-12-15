@@ -1,5 +1,5 @@
-//! Local orchestration without a daemon: `fastcon up` is the foreground controller; `ps` and `down`
-//! work from other shells through the state file it keeps in `$XDG_DATA_HOME/fastcon/orch/<project>/`.
+//! Local orchestration without a daemon: `forge up` is the foreground controller; `ps` and `down`
+//! work from other shells through the state file it keeps in `$XDG_DATA_HOME/forge/orch/<project>/`.
 
 mod agent;
 pub mod cluster;

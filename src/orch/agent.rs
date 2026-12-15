@@ -1,15 +1,15 @@
-//! `fastcon agent`: the opt-in node agent that `fastcon cluster up` drives over HTTP+JSON.
+//! `forge agent`: the opt-in node agent that `forge cluster up` drives over HTTP+JSON.
 //!
 //! - `GET /node`: name, capacity and current allocations ([`NodeInfo`]).
 //! - `GET /replicas`: every replica with pid, health and published host ports ([`Rep`]).
 //! - `POST /replicas`: start one ([`StartReq`]); the agent picks the host ports.
 //! - `DELETE /replicas/<project>/<name>`: SIGTERM, then SIGKILL after a grace period.
 //!
-//! Every request needs `Authorization: Bearer <token>`. Replicas are `fastcon run` children, probed
-//! and cgroup-limited the way `fastcon up` does it, and listed in `$XDG_DATA_HOME/fastcon/agent/state.json`.
+//! Every request needs `Authorization: Bearer <token>`. Replicas are `forge run` children, probed
+//! and cgroup-limited the way `forge up` does it, and listed in `$XDG_DATA_HOME/forge/agent/state.json`.
 //!
 //! Restart: replicas run in their own process groups and log to `agent/logs/`, so they outlive the
-//! agent. A restarted agent adopts each listed replica whose pid is still its `fastcon run` (the
+//! agent. A restarted agent adopts each listed replica whose pid is still its `forge run` (the
 //! [`alive`] check) and drops the rest. Adopted replicas keep their last health and are probed as
 //! before, since a probe needs only the run pid; their exit is seen by polling the pid, as they are
 //! no longer our children. A replica that was stopping is stopped again.
@@ -146,7 +146,7 @@ pub fn agent(listen: SocketAddr, token_file: &Path, name: Option<String>, cpus: 
     let reps = a.reps.lock().unwrap();
     a.save(&reps);
     for r in reps.iter() {
-        println!("fastcon agent: adopted {}/{} (pid {})", r.req.project, r.req.name, r.pid);
+        println!("forge agent: adopted {}/{} (pid {})", r.req.project, r.req.name, r.pid);
         if r.health == "stopping" {
             terminate(r.pid, r.req.name.clone());
         }
@@ -154,7 +154,7 @@ pub fn agent(listen: SocketAddr, token_file: &Path, name: Option<String>, cpus: 
         thread::spawn(move || a.monitor(&p, &n));
     }
     drop(reps);
-    println!("fastcon agent {}: listening on {listen} ({} cpus, {} MiB)", a.name, a.cpus, a.memory_mb);
+    println!("forge agent {}: listening on {listen} ({} cpus, {} MiB)", a.name, a.cpus, a.memory_mb);
     for req in server.incoming_requests() {
         let a = a.clone();
         thread::spawn(move || a.handle(req));
@@ -178,7 +178,7 @@ fn authorized(header: Option<&str>, token: &str) -> bool {
     got.len() == token.len() && std::hint::black_box(got.bytes().zip(token.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
-/// A name that is safe as a file name, a cgroup name and a `fastcon run` argument.
+/// A name that is safe as a file name, a cgroup name and a `forge run` argument.
 fn valid_name(s: &str) -> bool {
     (1..=63).contains(&s.len()) && s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
@@ -283,14 +283,14 @@ impl Agent {
             cpu_quota: (r.cpus > 0.0).then_some((r.cpus * 100_000.0) as u64),
             memory_mb: (r.memory_mb > 0).then_some(r.memory_mb),
         };
-        let cg = cgroup(self.cgroup.as_ref(), &mut self.cg_warned.lock().unwrap(), format!("fastcon-agent-{}-{}", r.project, r.name), &spec);
+        let cg = cgroup(self.cgroup.as_ref(), &mut self.cg_warned.lock().unwrap(), format!("forge-agent-{}-{}", r.project, r.name), &spec);
         let log = fs::File::create(self.dir.join("logs").join(format!("{}-{}.log", r.project, r.name))).map_err(|e| fail(e.into()))?;
         let mut cmd = run_command(&self.exe, &spec, &r.name, vec![], (self.ip, &host_ports), cg.as_deref()).map_err(fail)?;
         cmd.current_dir(&self.dir).stdout(log.try_clone().map_err(|e| fail(e.into()))?).stderr(log);
         let mut child = cmd.spawn().map_err(|e| fail(e.into()))?;
         let pid = child.id();
         thread::spawn(move || child.wait());
-        println!("fastcon agent: {}/{} starting (pid {pid})", r.project, r.name);
+        println!("forge agent: {}/{} starting (pid {pid})", r.project, r.name);
         let rep = Rep { published: r.ports.iter().copied().zip(host_ports).collect(), req: r, pid, health: "starting".into(), started: now_secs(), cgroup: cg };
         reps.push(rep.clone());
         self.save(&reps);
@@ -322,8 +322,8 @@ impl Agent {
                 reps.retain(|x| !(x.req.project == project && x.req.name == name));
                 self.save(&reps);
                 drop(reps);
-                println!("fastcon agent: {project}/{name} exited");
-                // The container's processes leave the cgroup a moment after `fastcon run`.
+                println!("forge agent: {project}/{name} exited");
+                // The container's processes leave the cgroup a moment after `forge run`.
                 for _ in 0..20 {
                     if r.cgroup.as_ref().is_none_or(|c| fs::remove_dir(c).is_ok() || !c.exists()) {
                         break;
@@ -358,7 +358,7 @@ impl Agent {
             if let Some(x) = reps.iter_mut().find(|x| x.req.project == project && x.req.name == name && x.health == r.health)
                 && x.health != new
             {
-                println!("fastcon agent: {project}/{name} {new}");
+                println!("forge agent: {project}/{name} {new}");
                 x.health = new.into();
                 self.save(&reps);
             }
@@ -371,7 +371,7 @@ impl Agent {
         let tmp = self.dir.join("state.json.tmp");
         let res = serde_json::to_vec_pretty(&st).map_err(std::io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, self.dir.join("state.json")));
         if let Err(e) = res {
-            eprintln!("fastcon agent: write state: {e}");
+            eprintln!("forge agent: write state: {e}");
         }
     }
 }

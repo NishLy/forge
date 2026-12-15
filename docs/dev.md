@@ -1,7 +1,7 @@
-# fastcon dev
+# forge dev
 
-`fastcon dev [-f fastcon.toml] [--only svc] [--debug svc]` runs every service in `fastcon.toml` in the
-foreground. There is no daemon: each service is a child `fastcon run`, and Ctrl-C (or SIGTERM) stops
+`forge dev [-f forge.toml] [--only svc] [--debug svc]` runs every service in `forge.toml` in the
+foreground. There is no daemon: each service is a child `forge run`, and Ctrl-C (or SIGTERM) stops
 them all in reverse start order.
 
 - **Order and health.** Services start in `depends_on` order. A dependent starts only when its
@@ -14,27 +14,27 @@ them all in reverse start order.
   `node_modules/`) are debounced for 200 ms, then that service is rebuilt (if it has `build`) and it and
   everything that depends on it are restarted. Other services keep running. If the build fails, the old
   version keeps running.
-- **Builds.** A `build` service's dir is built with `fastcon build` (steps from its
-  `fastcon.build.toml`, or a detected Cargo/npm/Python/Go project). The build must produce a
+- **Builds.** A `build` service's dir is built with `forge build` (steps from its
+  `forge.build.toml`, or a detected Cargo/npm/Python/Go project). The build must produce a
   `rootfs` directory there, which becomes the container's root. Unchanged sources are cache hits.
 - `replicas` is ignored: dev runs one container per service.
 
 ## Getting a shell or a debugger
 
-`fastcon exec <svc> -- cmd` runs a command inside a running service: it joins the user, mount, pid,
+`forge exec <svc> -- cmd` runs a command inside a running service: it joins the user, mount, pid,
 uts, ipc and net namespaces of the service's PID 1 (found through
-`$XDG_DATA_HOME/fastcon/dev/<svc>.pid`).
+`$XDG_DATA_HOME/forge/dev/<svc>.pid`).
 
 ```sh
-fastcon exec web -- sh
-fastcon exec db -- redis-cli info
+forge exec web -- sh
+forge exec db -- redis-cli info
 ```
 
 `--debug svc` keeps that service attached to your terminal with stdin, so interactive debuggers that
 read the terminal work (`breakpoint()` in Python, for example). Its output is not prefixed.
 
 To attach an IDE debugger, have the service listen for the debugger on a port and publish it.
-Debug servers must listen on `0.0.0.0` or `127.0.0.1` inside the container; fastcon forwards the host
+Debug servers must listen on `0.0.0.0` or `127.0.0.1` inside the container; forge forwards the host
 port to the container's loopback.
 
 ```toml

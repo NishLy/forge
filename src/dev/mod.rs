@@ -1,5 +1,5 @@
-//! `fastcon dev`: run fastcon.toml's services in the foreground with hot reload and merged logs.
-//! Each service is a child `fastcon run`, so the runtime is reused unchanged and nothing outlives us.
+//! `forge dev`: run forge.toml's services in the foreground with hot reload and merged logs.
+//! Each service is a child `forge run`, so the runtime is reused unchanged and nothing outlives us.
 
 mod exec;
 mod logs;
@@ -32,9 +32,9 @@ const TICK: Duration = Duration::from_millis(100);
 
 struct Dev<'a> {
     cfg: &'a Config,
-    /// fastcon.toml's directory: relative volumes, build and watch paths resolve against it.
+    /// forge.toml's directory: relative volumes, build and watch paths resolve against it.
     base: PathBuf,
-    /// Project name, as `fastcon up` derives it: named volumes are shared with `up`.
+    /// Project name, as `forge up` derives it: named volumes are shared with `up`.
     project: String,
     /// Shared network: service `order[i]` is at host number i + 2, under its own name.
     net: crate::orch::Net,
@@ -53,7 +53,7 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
             bail!("no service {name} in {}", file.display());
         }
     }
-    let base = std::fs::canonicalize(file)?.parent().context("fastcon.toml has no parent dir")?.to_path_buf();
+    let base = std::fs::canonicalize(file)?.parent().context("forge.toml has no parent dir")?.to_path_buf();
     let order = cfg.start_order()?;
     let project = crate::orch::project(file)?.1;
     let policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), crate::orch::Policy::of(s)?))).collect::<Result<_>>()?;
@@ -95,7 +95,7 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
             dev.reap();
         }
     }
-    eprintln!("fastcon dev: stopping");
+    eprintln!("forge dev: stopping");
     for n in dev.order.clone().into_iter().rev() {
         dev.stop(n);
     }
@@ -131,10 +131,10 @@ impl<'a> Dev<'a> {
         Ok(())
     }
 
-    /// Incremental `fastcon build` of the service's dir; unchanged sources are cache hits.
+    /// Incremental `forge build` of the service's dir; unchanged sources are cache hits.
     fn build(&self, name: &str) -> Result<()> {
         let Some(dir) = &self.cfg.services[name].build else { return Ok(()) };
-        eprintln!("fastcon dev: building {name}");
+        eprintln!("forge dev: building {name}");
         crate::build::service(&self.base.join(dir)).with_context(|| format!("build {name}"))?;
         Ok(())
     }
@@ -180,7 +180,7 @@ impl<'a> Dev<'a> {
             // Own process group: Ctrl-C reaches only us, and we stop services in reverse order.
             cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
         }
-        // If we die without cleaning up, our services go too: nothing outlives `fastcon dev`.
+        // If we die without cleaning up, our services go too: nothing outlives `forge dev`.
         unsafe { cmd.pre_exec(|| (libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == 0).then_some(()).ok_or_else(std::io::Error::last_os_error)) };
         let mut child = cmd.spawn().with_context(|| format!("start {name}"))?;
         let prefix = logs::prefix(name, self.width, logs::color_for(i));
@@ -194,7 +194,7 @@ impl<'a> Dev<'a> {
         let pidfile = exec::pidfile(name);
         std::fs::create_dir_all(pidfile.parent().unwrap())?;
         std::fs::write(&pidfile, child.id().to_string())?;
-        eprintln!("fastcon dev: started {name} (pid {})", child.id());
+        eprintln!("forge dev: started {name} (pid {})", child.id());
         self.running.insert(name, child);
         self.sync_net();
         self.wait_healthy(name)
@@ -214,7 +214,7 @@ impl<'a> Dev<'a> {
             for _ in 0..h.retries.max(1) {
                 let ok = Command::new(&exe).args(["exec", name, "--"]).args(&h.cmd).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
                 if ok.success() {
-                    eprintln!("fastcon dev: {name} is healthy");
+                    eprintln!("forge dev: {name} is healthy");
                     return Ok(());
                 }
                 let next = Instant::now() + Duration::from_secs(h.interval_secs);
@@ -233,7 +233,7 @@ impl<'a> Dev<'a> {
                 self.alive(name, deadline)?;
             }
         }
-        eprintln!("fastcon dev: {name} is up");
+        eprintln!("forge dev: {name} is up");
         Ok(())
     }
 
@@ -261,10 +261,10 @@ impl<'a> Dev<'a> {
             sleep(TICK);
         }
         if matches!(child.try_wait(), Ok(None)) {
-            eprintln!("fastcon dev: {name} ignored SIGTERM, killing it");
+            eprintln!("forge dev: {name} ignored SIGTERM, killing it");
             let _ = child.kill();
             let _ = child.wait();
-            // A SIGKILLed `fastcon run` can't remove its overlay; its files belong to subuids, hence `unshare`.
+            // A SIGKILLed `forge run` can't remove its overlay; its files belong to subuids, hence `unshare`.
             let scratch = crate::image::data_dir().join("containers").join(format!("{name}-{pid}"));
             if scratch.exists() {
                 let _ = Command::new(std::env::current_exe().unwrap_or_default()).arg("unshare").arg("--").arg("rm").arg("-rf").arg(&scratch).status();
@@ -272,7 +272,7 @@ impl<'a> Dev<'a> {
         }
         let _ = std::fs::remove_file(exec::pidfile(name));
         self.sync_net();
-        eprintln!("fastcon dev: stopped {name}");
+        eprintln!("forge dev: stopped {name}");
     }
 
     /// Service `order[i]` lives at host number i + 2 of the project network.
@@ -288,7 +288,7 @@ impl<'a> Dev<'a> {
             .filter_map(|(n, c)| Some(crate::orch::Member { name: n.to_string(), service: n.to_string(), run_pid: c.id(), addr: self.addr(n).ok()?, serving: true }))
             .collect();
         if let Err(e) = self.net.update(&members, &self.policies) {
-            eprintln!("fastcon dev: {e:#}");
+            eprintln!("forge dev: {e:#}");
         }
     }
 
@@ -296,7 +296,7 @@ impl<'a> Dev<'a> {
     fn reap(&mut self) {
         let exited: Vec<_> = self.running.iter_mut().filter_map(|(n, c)| Some((*n, c.try_wait().ok()??))).collect();
         for (n, st) in exited {
-            eprintln!("fastcon dev: {n} exited ({st})");
+            eprintln!("forge dev: {n} exited ({st})");
             self.running.remove(n);
             let _ = std::fs::remove_file(exec::pidfile(n));
             self.sync_net();
@@ -307,24 +307,24 @@ impl<'a> Dev<'a> {
     fn restart(&mut self, changed: &BTreeSet<String>) {
         // Build before stopping anything, so a broken build leaves the old version running.
         if let Err(e) = changed.iter().try_for_each(|n| self.build(n)) {
-            eprintln!("fastcon dev: {e:#}");
+            eprintln!("forge dev: {e:#}");
             return;
         }
         let set = restart_set(self.cfg, &self.order, changed);
-        eprintln!("fastcon dev: restarting {}", set.join(", "));
+        eprintln!("forge dev: restarting {}", set.join(", "));
         for n in set.iter().rev() {
             self.stop(n);
         }
         for n in set {
             if let Err(e) = self.start(n) {
-                eprintln!("fastcon dev: {e:#}");
+                eprintln!("forge dev: {e:#}");
                 return;
             }
         }
     }
 }
 
-/// `fastcon run` accepts on the host port before the app listens and hangs up if the app doesn't answer
+/// `forge run` accepts on the host port before the app listens and hangs up if the app doesn't answer
 /// inside, so "connected" isn't enough: the connection must stay open (or greet us).
 fn answers(addr: SocketAddr) -> bool {
     let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return false };

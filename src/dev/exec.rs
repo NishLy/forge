@@ -1,4 +1,4 @@
-//! `fastcon exec <svc> -- cmd`: join a running service's namespaces and run a command there.
+//! `forge exec <svc> -- cmd`: join a running service's namespaces and run a command there.
 
 use anyhow::{Context, Result, bail};
 use nix::sched::{CloneFlags, setns};
@@ -9,13 +9,13 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::path::PathBuf;
 
-/// Holds the pid of the service's `fastcon run` process, written by `fastcon dev`.
-// shortcut: one pidfile per service name, so two `fastcon dev` sessions with the same service names clash; key by project dir when that happens.
+/// Holds the pid of the service's `forge run` process, written by `forge dev`.
+// shortcut: one pidfile per service name, so two `forge dev` sessions with the same service names clash; key by project dir when that happens.
 pub fn pidfile(svc: &str) -> PathBuf {
     crate::image::data_dir().join("dev").join(format!("{svc}.pid"))
 }
 
-/// Host pid of the container's PID 1: the child of `fastcon run` that is pid 1 in its own namespace.
+/// Host pid of the container's PID 1: the child of `forge run` that is pid 1 in its own namespace.
 pub fn init_pid(run_pid: u32) -> Option<u32> {
     children(run_pid).into_iter().find(|c| status_field(*c, "NSpid:").is_some_and(|v| v.split_whitespace().last() == Some("1")))
 }
@@ -36,11 +36,11 @@ fn status_field(pid: u32, key: &str) -> Option<String> {
 
 pub fn exec(svc: &str, cmd: &[String]) -> Result<i32> {
     let run_pid: u32 = fs::read_to_string(pidfile(svc))
-        .with_context(|| format!("{svc} is not running under `fastcon dev`"))?
+        .with_context(|| format!("{svc} is not running under `forge dev`"))?
         .trim()
         .parse()?;
-    let init = init_pid(run_pid).with_context(|| format!("{svc}: container is not up (fastcon run pid {run_pid})"))?;
-    // The app (init's child) has the image's environment; init itself still shows fastcon's.
+    let init = init_pid(run_pid).with_context(|| format!("{svc}: container is not up (forge run pid {run_pid})"))?;
+    // The app (init's child) has the image's environment; init itself still shows forge's.
     let env = children(init)
         .first()
         .and_then(|app| fs::read(format!("/proc/{app}/environ")).ok())
@@ -79,7 +79,7 @@ pub fn exec(svc: &str, cmd: &[String]) -> Result<i32> {
                 unsafe { std::env::set_var(k, v) };
             }
             let err = execvp(&argv[0], &argv).unwrap_err();
-            eprintln!("fastcon: exec {}: {err}", cmd[0]);
+            eprintln!("forge: exec {}: {err}", cmd[0]);
             std::process::exit(127);
         }
         ForkResult::Parent { child } => {

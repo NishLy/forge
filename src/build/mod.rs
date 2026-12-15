@@ -1,7 +1,7 @@
-//! `fastcon build`: an incremental, content-addressed build of a step DAG.
+//! `forge build`: an incremental, content-addressed build of a step DAG.
 //!
 //! Steps come from language adapters (Cargo.toml, package.json, pyproject.toml/requirements.txt, go.mod)
-//! and are overridden or extended per step by `fastcon.build.toml`:
+//! and are overridden or extended per step by `forge.build.toml`:
 //!
 //! ```toml
 //! [build.gen]
@@ -71,22 +71,22 @@ pub enum Outcome {
 pub struct Opts {
     pub jobs: usize,
     pub remote: Option<String>,
-    /// Run uncached steps on the `remote` server's worker (`fastcon cache serve --exec`).
+    /// Run uncached steps on the `remote` server's worker (`forge cache serve --exec`).
     pub exec: bool,
     pub cache_dir: PathBuf,
 }
 
-/// Adapter steps, with same-named steps from `fastcon.build.toml` replacing them.
+/// Adapter steps, with same-named steps from `forge.build.toml` replacing them.
 pub fn load(root: &Path) -> Result<BTreeMap<String, Step>> {
     let mut steps = adapters::detect(root)?;
-    let file = root.join("fastcon.build.toml");
+    let file = root.join("forge.build.toml");
     if file.is_file() {
         let text = std::fs::read_to_string(&file)?;
         let parsed: BuildFile = toml::from_str(&text).with_context(|| format!("in {}", file.display()))?;
         steps.extend(parsed.build);
     }
     if steps.is_empty() {
-        bail!("{}: no build steps (add fastcon.build.toml, or a Cargo.toml/package.json/pyproject.toml/requirements.txt/go.mod)", root.display());
+        bail!("{}: no build steps (add forge.build.toml, or a Cargo.toml/package.json/pyproject.toml/requirements.txt/go.mod)", root.display());
     }
     Ok(steps)
 }
@@ -98,11 +98,11 @@ fn cache_dir() -> PathBuf {
     return std::env::var_os("XDG_DATA_HOME")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("fastcon")
+        .join("forge")
         .join("cache");
 }
 
-/// The `fastcon build` command.
+/// The `forge build` command.
 /// `remote_exec` is also the remote cache, since the worker stores its results there.
 pub fn run(dir: &Path, jobs: Option<usize>, remote_cache: Option<String>, remote_exec: Option<String>) -> Result<()> {
     let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
@@ -118,7 +118,7 @@ pub fn run(dir: &Path, jobs: Option<usize>, remote_cache: Option<String>, remote
     Ok(())
 }
 
-/// Build a `fastcon.toml` service's `build` dir. It must produce a `rootfs` dir, the container's root.
+/// Build a `forge.toml` service's `build` dir. It must produce a `rootfs` dir, the container's root.
 /// The digest changes whenever any step's cache key does, so callers can tell a new build from the last one.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // callers (dev, up) are Linux-only
 pub fn service(dir: &Path) -> Result<(PathBuf, String)> {
@@ -252,7 +252,7 @@ fn run_step(root: &Path, step: &Step, dep_keys: &[String], tree_keys: &[String],
     Ok((key, Outcome::Built))
 }
 
-// shortcut: steps run on the host with the caller's environment, and only `env` and the command are in the key (not PATH or tool versions); upgrade to running steps in a fastcon container for hermetic builds.
+// shortcut: steps run on the host with the caller's environment, and only `env` and the command are in the key (not PATH or tool versions); upgrade to running steps in a forge container for hermetic builds.
 // shortcut: running steps are not killed when another fails, they finish first; upgrade by keeping Child handles and killing them.
 fn exec(root: &Path, step: &Step) -> Result<()> {
     #[cfg(windows)]

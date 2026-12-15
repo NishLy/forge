@@ -1,4 +1,4 @@
-//! `fastcon k8s`: fastcon.toml as Kubernetes manifests (`render`), applied straight to a cluster's API
+//! `forge k8s`: forge.toml as Kubernetes manifests (`render`), applied straight to a cluster's API
 //! server with server-side apply (`deploy`, no kubectl needed), plus rollout tracking (`deploy`, `status`).
 
 #[cfg(target_os = "linux")]
@@ -41,7 +41,7 @@ pub enum Cmd {
 
 #[derive(Args)]
 pub struct ProjectArgs {
-    #[arg(short, long, default_value = "fastcon.toml")]
+    #[arg(short, long, default_value = "forge.toml")]
     file: PathBuf,
     /// Namespace (default: the kubeconfig context's, else `default`).
     #[arg(short, long)]

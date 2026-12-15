@@ -22,7 +22,7 @@ const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
 /// Push `rootfs` as a one-layer image to `reference` (e.g. `localhost:5000/demo/api:v1`, `ghcr.io/org/app:tag`)
 /// and return the pushed image as `name@sha256:...`. The same directory always gives the same digest.
-/// Credentials: ~/.docker/config.json or FASTCON_REGISTRY_USER/PASSWORD; localhost registries use plain http.
+/// Credentials: ~/.docker/config.json or FORGE_REGISTRY_USER/PASSWORD; localhost registries use plain http.
 pub fn push_rootfs(rootfs: &Path, cfg: &ImageConfig, reference: &str) -> Result<String> {
     if reference.contains('@') {
         bail!("{reference}: push to a tag, not a digest");
@@ -46,7 +46,7 @@ pub fn push_rootfs(rootfs: &Path, cfg: &ImageConfig, reference: &str) -> Result<
     Ok(format!("{name}@{}", sha256(&manifest)))
 }
 
-/// `fastcon push`: `args` is `SOURCE REF`, or just `REF` with `service` (a service of the `file` fastcon.toml).
+/// `forge push`: `args` is `SOURCE REF`, or just `REF` with `service` (a service of the `file` forge.toml).
 pub fn run(file: &Path, service: Option<&str>, args: &[String]) -> Result<()> {
     let (rootfs, cfg, reference) = match (service, args) {
         (None, [source, reference]) => (source.into(), ImageConfig::default(), reference),
@@ -54,13 +54,13 @@ pub fn run(file: &Path, service: Option<&str>, args: &[String]) -> Result<()> {
             let (rootfs, cfg) = service_image(file, name)?;
             (rootfs, cfg, reference)
         }
-        _ => bail!("usage: fastcon push SOURCE_DIR REF, or fastcon push [-f FILE] --service NAME REF"),
+        _ => bail!("usage: forge push SOURCE_DIR REF, or forge push [-f FILE] --service NAME REF"),
     };
     println!("{}", push_rootfs(&rootfs, &cfg, reference)?);
     Ok(())
 }
 
-/// The rootfs (built first for `build =` services) and image config of a fastcon.toml service.
+/// The rootfs (built first for `build =` services) and image config of a forge.toml service.
 pub fn service_image(file: &Path, name: &str) -> Result<(std::path::PathBuf, ImageConfig)> {
     let config = crate::config::Config::load(file)?;
     let svc = config.services.get(name).with_context(|| format!("no service {name} in {}", file.display()))?;

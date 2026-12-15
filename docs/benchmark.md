@@ -1,7 +1,7 @@
-# fastcon vs Docker: benchmark
+# forge vs Docker: benchmark
 
-These are measurements of fastcon and Docker on one developer machine, using the same images and the
-same workloads on both sides. fastcon is rootless and daemonless: every container is a child of the
+These are measurements of forge and Docker on one developer machine, using the same images and the
+same workloads on both sides. forge is rootless and daemonless: every container is a child of the
 command that started it. Docker runs a root daemon (dockerd, plus containerd and a shim per container).
 Rootless Docker is not installed on this machine, so it was not measured, and neither was podman.
 
@@ -9,10 +9,10 @@ Rootless Docker is not installed on this machine, so it was not measured, and ne
 
 ```sh
 cargo build --release
-FASTCON=target/release/fastcon bench/run.sh            # all: start pull mem http updown c2c build fs
-FASTCON=target/release/fastcon bench/run.sh start mem  # some
+FORGE=target/release/forge bench/run.sh            # all: start pull mem http updown c2c build fs
+FORGE=target/release/forge bench/run.sh start mem  # some
 bench/summary.sh                                       # markdown table from bench/results/*.jsonl
-bench/run.sh clean                                     # scratch dir, fastcon-bench-api image, images it pulled
+bench/run.sh clean                                     # scratch dir, forge-bench-api image, images it pulled
 ```
 
 Each benchmark appends one JSON line per measurement to `bench/results/<bench>.jsonl`. Results are
@@ -24,10 +24,10 @@ repeats of the slow benchmarks (default 5). `PULL_R` is the number of cold pulls
 The measuring side is `bench/tool`, one static Go binary. It is mounted read-only into alpine
 containers on both runtimes, so the HTTP server, the echo server and the RTT client are identical code.
 
-fastcon's images, containers and build cache go to `BENCH_HOME` (default `~/.cache/fastcon-bench`),
+forge's images, containers and build cache go to `BENCH_HOME` (default `~/.cache/forge-bench`),
 never the user's own store. This directory can't live in this worktree: the worktree is on an ntfs3
-mount, and fastcon's overlay fails there (`create …/merged/dev/null: Operation not permitted`). Docker
-objects are all named or labelled `fastcon-bench`, and cleanup removes only those.
+mount, and forge's overlay fails there (`create …/merged/dev/null: Operation not permitted`). Docker
+objects are all named or labelled `forge-bench`, and cleanup removes only those.
 
 ## Machine and method
 
@@ -36,13 +36,13 @@ objects are all named or labelled `fastcon-bench`, and cleanup removes only thos
 | CPU | AMD Ryzen 5 6600H, 6 cores / 12 threads, `performance` governor |
 | RAM | 14 GiB (15 GiB swap, mostly used by other work) |
 | OS | Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic, cgroup v2 |
-| Disk | NVMe, ext4 for `/var/lib/docker` and for fastcon's data dir |
+| Disk | NVMe, ext4 for `/var/lib/docker` and for forge's data dir |
 | Docker | 29.1.3, containerd snapshotter (overlayfs), runc. Compose 2.40.3. No buildx, so `docker build` uses the legacy builder |
-| fastcon | commit `4081713`, `cargo build --release`. Up/down was re-measured after the fix below (commit after `b81cef4`) |
+| forge | commit `4081713`, `cargo build --release`. Up/down was re-measured after the fix below (commit after `b81cef4`) |
 | Go | 1.26.8 on the host; `golang:1.26-alpine` in the Dockerfile |
 | Date | 2026-12-15 |
 
-Other work was running on the machine: five worktrees compiling Rust, another session's fastcon
+Other work was running on the machine: five worktrees compiling Rust, another session's forge
 cluster test, and 4 unrelated Docker containers. Each benchmark began only when the 1-minute load
 average was below 3:
 
@@ -61,7 +61,7 @@ under load (3.1 s / 1.2 s).
 
 Median of the runs; p95 or p99 where stated.
 
-| # | Benchmark | fastcon | Docker | Ratio |
+| # | Benchmark | forge | Docker | Ratio |
 |---|---|---|---|---|
 | 1 | Start `run alpine -- /bin/true`, p50 / p95 (n=30) | **10.0 / 11.5 ms** | 303.7 / 315.9 ms | 30× faster |
 | 1 | Time to first output of `echo hi`, p50 / p95 (n=30) | **7.6 / 8.1 ms** | 173.1 / 289.8 ms | 23× faster |
@@ -87,16 +87,16 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
 ### What each benchmark does
 
 1. **Start.** `benchtool time` forks the command and stops the clock at exit, or at the first stdout
-   byte. The image is already local. The commands are `fastcon run alpine -- …` and
+   byte. The image is already local. The commands are `forge run alpine -- …` and
    `docker run --rm alpine …`.
-2. **Pull.** fastcon pulls into a fresh `XDG_DATA_HOME` for every run. Docker pulls with `docker rmi`
+2. **Pull.** forge pulls into a fresh `XDG_DATA_HOME` for every run. Docker pulls with `docker rmi`
    before each run. Both use tags that Docker didn't have locally, so its pull was cold too. The
    `alpine:latest` already on the machine, and the other `redis:*-alpine` images, were not touched.
    These are anonymous Docker Hub pulls on a home connection: the number measures the network as much
    as the runtime.
 3. **Memory.** `sleep 3600` runs with `-p 127.0.0.1:PORT:8080` on both runtimes. The numbers are
    `VmRSS` and `RssAnon` from `/proc/*/status`.
-   - fastcon: the whole process tree of `fastcon run`, minus `sleep`. That is the `fastcon run`
+   - forge: the whole process tree of `forge run`, minus `sleep`. That is the `forge run`
      process, its in-namespace child (init) and the port forwarder.
    - Docker: the container's `containerd-shim-runc-v2` and its `docker-proxy`.
    - Daemons: `dockerd` and `containerd` in total, with 4 other containers running. They are there
@@ -104,27 +104,27 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
 4. **HTTP.** `benchtool serve`, a Go `net/http` server answering `ok\n`, runs in an alpine container.
    It is published on `127.0.0.1`. `benchtool http` loads it for 10 s after a 2 s warmup. Loopback
    traffic to a Docker-published `127.0.0.1` port goes through `docker-proxy`, because
-   `route_localnet=0`, so this compares fastcon's forwarder with docker-proxy.
+   `route_localnet=0`, so this compares forge's forwarder with docker-proxy.
 5. **Up/down.** A copy of `examples/demo` (redis with a `redis-cli ping` health check every 1 s, and 2
-   replicas of the Go api that wait for it), started with `fastcon up`. The Docker side is
+   replicas of the Go api that wait for it), started with `forge up`. The Docker side is
    `bench/docker/compose.yml`: the same redis health check, and `depends_on: service_healthy`. Its
    `api1`/`api2` services each get their own host port, because compose can't put 2 replicas behind
    one port, and `replicas: 2` with a port range raced on bind here. The api image was prebuilt with
-   the Dockerfile from item 7, and fastcon's build was also done before timing.
-   - "Up" ends when every service is healthy and the api answers HTTP 200. For fastcon, that is
-     `fastcon ps` showing 3 healthy replicas plus a successful curl. For Docker, it is
+   the Dockerfile from item 7, and forge's build was also done before timing.
+   - "Up" ends when every service is healthy and the api answers HTTP 200. For forge, that is
+     `forge ps` showing 3 healthy replicas plus a successful curl. For Docker, it is
      `compose up -d --wait`, then a successful curl on both ports.
-   - "Down" is `fastcon down` until the `up` process exits, against `docker compose down`. Volumes are
+   - "Down" is `forge down` until the `up` process exits, against `docker compose down`. Volumes are
      kept on both sides.
 6. **Container to container.** An echo server and an RTT client, both `benchtool` in alpine.
-   - fastcon: two services in a `fastcon.toml` under `fastcon dev`, on the project network, with the
+   - forge: two services in a `forge.toml` under `forge dev`, on the project network, with the
      client dialling `srv:9000`.
-   - Docker: a user network `fastcon-bench-net`.
+   - Docker: a user network `forge-bench-net`.
    - Each run is 20,000 measured 1-byte round trips over one `TCP_NODELAY` connection, after 2,000
      warmup round trips.
 7. **Build.** A copy of `examples/demo/api`.
-   - fastcon: `fastcon build .` with its `fastcon.build.toml`, which runs the host `go build` with
-     `CGO_ENABLED=0` into `rootfs/`. A cold run wipes fastcon's build cache, `rootfs/` and a dedicated
+   - forge: `forge build .` with its `forge.build.toml`, which runs the host `go build` with
+     `CGO_ENABLED=0` into `rootfs/`. A cold run wipes forge's build cache, `rootfs/` and a dedicated
      `GOCACHE`.
    - Docker: `bench/docker/Dockerfile.api` builds in `golang:1.26-alpine` (already local) and copies
      to `scratch`. A cold run is `--no-cache`.
@@ -134,45 +134,45 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
 
 ## Analysis
 
-### Where fastcon wins
+### Where forge wins
 
-- **Start latency, by 30×.** `fastcon run` is a fork, namespace setup, an overlay mount and an exec,
+- **Start latency, by 30×.** `forge run` is a fork, namespace setup, an overlay mount and an exec,
   about 10 ms in total. `docker run` makes a round trip from the CLI to dockerd, then containerd, then a
   new shim, then runc. It also creates and deletes container records, a network namespace with a veth
   on the bridge, and iptables rules. That chain costs about 300 ms on this machine, and 170 ms before
   the first output. This is the most solid result here: the spread is tight on both sides.
 - **Memory.** There is no daemon. The per-container cost is 1.4 MiB of anonymous memory, 0.3 MiB more
-  since the forwarder runs 4 event loops. The rest of the 10.1 MiB RSS is fastcon's own binary pages,
+  since the forwarder runs 4 event loops. The rest of the 10.1 MiB RSS is forge's own binary pages,
   shared between its 3 processes and counted 3 times.
   Docker pays 4.2 MiB anon per container (shim and proxy), plus about 117 MiB anon of daemons that
   stay resident.
 - **Port forwarding: 17–35% more throughput, with lower p99, after the forwarder fix below.**
-  fastcon's forwarder is a process in the container's network namespace. It accepts on the host
+  forge's forwarder is a process in the container's network namespace. It accepts on the host
   socket and connects to `127.0.0.1:port` inside, a plain user-space copy. docker-proxy is also a
   user-space copy, but it also dials across the bridge to the container's IP. Neither comes near
   direct loopback (74.9k req/s).
-- **Container-to-container latency, by 14%.** fastcon is within 1.3 µs of plain loopback. Docker's
+- **Container-to-container latency, by 14%.** forge is within 1.3 µs of plain loopback. Docker's
   bridge path is about 5 µs slower; it likely pays for the netfilter hooks Docker installs on the
   bridge. That cause wasn't profiled.
 - **Builds.** The no-change rebuild is a cache lookup: 7 ms against Docker's 251 ms. The one-line edit
-  is where the gap is biggest, 315 ms against 11.9 s. This isn't magic, and it isn't all fastcon's
-  doing: fastcon runs the host's `go build`, which keeps Go's compile cache between builds. The
+  is where the gap is biggest, 315 ms against 11.9 s. This isn't magic, and it isn't all forge's
+  doing: forge runs the host's `go build`, which keeps Go's compile cache between builds. The
   Dockerfile recompiles all of `net/http` in a fresh layer every time. With BuildKit and
   `RUN --mount=type=cache,target=/root/.cache/go-build`, Docker would recover most of that gap. But
   buildx isn't installed here, and the legacy builder doesn't support cache mounts. The cold build
   (6.2 s against 12.6 s) is the fairer comparison: both compile everything from nothing, and Docker
   adds per-step containers, layer commits and the scratch export.
-- **Multi-service up and down, after the fix below.** Before the fix, fastcon was 25% and 80% slower
+- **Multi-service up and down, after the fix below.** Before the fix, forge was 25% and 80% slower
   than compose, because it waited on 1-second timers. Now it is 6.7× faster up and 3.3× faster down.
   To be fair to compose: most of its 2.6 s is its own health-check schedule. With `interval: 1s`, the
   first `redis-cli ping` runs 1 s after start. Compose's `start_interval` would shorten that, but the
   benchmark mirrors the demo's config literally.
 
-### Where fastcon loses
+### Where forge loses
 
-- **Pull: no clear winner.** fastcon was faster on the small image (5.2 s against 8.4 s) and about
+- **Pull: no clear winner.** forge was faster on the small image (5.2 s against 8.4 s) and about
   equal on redis (15.4 s against 14.8 s), where Docker's spread was large (11.0–21.7 s). Both are
-  dominated by Docker Hub and the network. fastcon fetches layers one at a time (`layer 1/7 …`), while
+  dominated by Docker Hub and the network. forge fetches layers one at a time (`layer 1/7 …`), while
   Docker downloads them in parallel. On a faster link with many layers, that should favour Docker.
   This wasn't isolated here.
 
@@ -180,14 +180,14 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
 
 - **Filesystem.** Both runtimes are kernel overlayfs on the same disk, so read throughput is
   identical. The fsync write numbers moved by 2× from run to run under load 5 on both sides: the
-  first fastcon run was 543 MB/s, later runs 1.3–1.5 GB/s. Treat them as equal.
+  first forge run was 543 MB/s, later runs 1.3–1.5 GB/s. Treat them as equal.
 
 ## Fixed: the port forwarder started two threads per connection
 
-Before this fix, the forwarder behind `fastcon run -p` (and `up`'s load balancer in front of it)
+Before this fix, the forwarder behind `forge run -p` (and `up`'s load balancer in front of it)
 spawned one OS thread for every accepted connection. That thread connected to the backend and then
 spawned a second thread for the other direction (`serve` and `splice` in `src/linux.rs`). With
-keep-alive this cost was paid once and didn't show, but with a new connection per request fastcon
+keep-alive this cost was paid once and didn't show, but with a new connection per request forge
 was 7% behind docker-proxy.
 
 `src/fwd.rs` replaces it with 4 epoll loops (fewer on smaller machines) over nonblocking sockets.
@@ -222,22 +222,22 @@ connections at once, skipping a refusing backend, and closing the client when no
 20 checks in `examples/demo/test.sh` pass, including no failed requests while a replica dies and
 during a rolling update.
 
-## Fixed: `fastcon up` and `down` waited on 1-second ticks
+## Fixed: `forge up` and `down` waited on 1-second ticks
 
 The first run found this; it is fixed in the commit after `b81cef4`. A timestamped trace of
-`fastcon up` on the demo before the fix (ms since start):
+`forge up` on the demo before the fix (ms since start):
 
 ```
-  115ms fastcon: project demo up; Ctrl-C (or `fastcon down`) stops it
- 1112ms fastcon: cache-1 starting            <- ~1 s before the first container starts
+  115ms forge: project demo up; Ctrl-C (or `forge down`) stops it
+ 1112ms forge: cache-1 starting            <- ~1 s before the first container starts
  1427ms redis: Ready to accept connections
- 2174ms fastcon: cache-1 healthy             <- ~750 ms after redis was ready
- 2178ms fastcon: api-1 starting / api-2 starting
+ 2174ms forge: cache-1 healthy             <- ~750 ms after redis was ready
+ 2178ms forge: api-1 starting / api-2 starting
  2193ms api v1 listening on :8080
- 3240ms fastcon: api-1 healthy               <- ~1 s after the api was listening
-         (`fastcon down` run here, at ~3250ms)
- 4242ms fastcon: stopping project demo       <- ~1 s after the SIGTERM
- 4348ms fastcon: cache-1 stopped             <- the actual stop took ~100 ms
+ 3240ms forge: api-1 healthy               <- ~1 s after the api was listening
+         (`forge down` run here, at ~3250ms)
+ 4242ms forge: stopping project demo       <- ~1 s after the SIGTERM
+ 4348ms forge: cache-1 stopped             <- the actual stop took ~100 ms
 ```
 
 There are three causes, all in `src/orch/up.rs`:
@@ -263,7 +263,7 @@ About 0.4 s of the 3.2 s `up` was real work; the rest was ticks. The fix, in `sr
   there are cgroups to remove.
 
 After the fix, the demo is healthy in about 345 ms. That is redis's own startup plus one probe
-round per dependency level. `down` takes 115–220 ms, depending on where `fastcon down`'s 100 ms poll
+round per dependency level. `down` takes 115–220 ms, depending on where `forge down`'s 100 ms poll
 lands. The controller still idles: 1 CPU tick in 5 s once everything is healthy. `examples/demo/test.sh`
 (20 checks, including self-healing and the zero-failure rolling update) and `examples/firewall/test.sh`
 pass.
@@ -274,9 +274,9 @@ pass.
   RTT and build times were stable from run to run. Pull, HTTP with new connections, and fs were not.
 - `docker build` uses the legacy builder, because buildx isn't installed. BuildKit has a different
   cold-build profile and supports Go cache mounts.
-- The compose file runs the api replicas as 2 services on 2 ports, while fastcon runs 2 replicas
+- The compose file runs the api replicas as 2 services on 2 ports, while forge runs 2 replicas
   behind one port. The health gating is the same.
 - Docker's daemon RSS includes the state of 4 unrelated containers running at the time.
-- Rootless Docker and podman weren't measured. Both would be closer to fastcon's security model, and
+- Rootless Docker and podman weren't measured. Both would be closer to forge's security model, and
   both would replace docker-proxy with slirp4netns, pasta or rootlesskit, which usually costs
   network throughput.

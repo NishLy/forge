@@ -1,4 +1,4 @@
-# Docker's equivalent of examples/demo/fastcon.toml (with its port moved to 38290 by run.sh).
+# Docker's equivalent of examples/demo/forge.toml (with its port moved to 38290 by run.sh).
 # Compose can't put two replicas behind one host port (and `replicas: 2` with a port range races on
 # bind), so the two api replicas are two services on 38291 and 38292.
 services:
@@ -7,13 +7,13 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes: ["cache:/data"]
     healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 1s, retries: 5 }
-    labels: { fastcon-bench: "1" }
+    labels: { forge-bench: "1" }
   api1: &api
-    image: fastcon-bench-api
+    image: forge-bench-api
     environment: { GREETING: hello }
     ports: ["127.0.0.1:38291:8080"]
     depends_on: { cache: { condition: service_healthy } }
-    labels: { fastcon-bench: "1" }
+    labels: { forge-bench: "1" }
   api2:
     <<: *api
     ports: ["127.0.0.1:38292:8080"]

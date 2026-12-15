@@ -1,4 +1,4 @@
-# fastcon demo: `fastcon dev` (hot reload) or `fastcon up` (replicas, rolling updates).
+# forge demo: `forge dev` (hot reload) or `forge up` (replicas, rolling updates).
 # Run ./test.sh to check every feature end to end.
 
 # Started first: `api` waits until `redis-cli ping` succeeds inside this container.
@@ -10,7 +10,7 @@ cmd = ["redis-server", "--appendonly", "yes"]
 volumes = ["cache:/data"]
 health = { cmd = ["redis-cli", "ping"], interval_secs = 1, retries = 5 }
 
-# Built from ./api with `fastcon build`: a static Go binary in an otherwise empty rootfs.
+# Built from ./api with `forge build`: a static Go binary in an otherwise empty rootfs.
 [services.api]
 build = "./api"
 cmd = ["/api"]

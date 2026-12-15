@@ -1,4 +1,4 @@
-# fastcon cluster sample: `fastcon cluster up --nodes nodes.toml` spreads these over node agents.
+# forge cluster sample: `forge cluster up --nodes nodes.toml` spreads these over node agents.
 # Run ./test.sh to start 3 local agents and check placement, failover and recovery end to end.
 
 # A replica per node at most is preferred; this one also keeps its data in a per-node named volume.

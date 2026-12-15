@@ -1,16 +1,16 @@
-# fastcon reference
+# forge reference
 
-## fastcon.toml
+## forge.toml
 
 The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `image` | string | — | An OCI image reference, or a local rootfs directory. Set exactly one of `image` and `build`. |
-| `build` | string | — | A directory built with `fastcon build`. The build must produce `DIR/rootfs`, which becomes the container's root. |
+| `build` | string | — | A directory built with `forge build`. The build must produce `DIR/rootfs`, which becomes the container's root. |
 | `cmd` | [string] | image CMD | Replaces the image's CMD. The ENTRYPOINT is kept. |
 | `ports` | [string] | [] | `[IP:]HOST_PORT:CONTAINER_PORT` (TCP). A bare host port listens on all interfaces. In `up`, the controller owns the host port and balances it over the healthy replicas. |
-| `volumes` | [string] | [] | `SRC:/ctr/path[:ro]`. If SRC has no `/` and isn't `.` or `..`, it is a named volume (letters, digits, `._-`). Otherwise it is a host path, relative to the fastcon.toml directory. |
+| `volumes` | [string] | [] | `SRC:/ctr/path[:ro]`. If SRC has no `/` and isn't `.` or `..`, it is a named volume (letters, digits, `._-`). Otherwise it is a host path, relative to the forge.toml directory. |
 | `env` | {string = string} | {} | Environment variables, added to the image's. |
 | `depends_on` | [string] | [] | Services that must be healthy before this one starts. Cycles and unknown names are errors. |
 | `replicas` | integer | 1 | Used by `up` only. `dev` runs one container per service. |
@@ -38,10 +38,10 @@ Leaving the port out allows every port. Name rules match the addresses that DNS 
 container for that name, so the container has to resolve the name through the project's DNS first. A
 hard-coded IP never matches a name rule.
 
-## fastcon.build.toml
+## forge.build.toml
 
 Steps are detected from Cargo.toml, package.json, pyproject.toml/requirements.txt and go.mod. A step
-in `fastcon.build.toml` with the same name replaces the detected step; other names add new steps.
+in `forge.build.toml` with the same name replaces the detected step; other names add new steps.
 
 ```toml
 [build.gen]
@@ -56,7 +56,7 @@ deps = ["gen"]                          # steps that run first
 env = { CC = "cc" }
 ```
 
-For a `build` service, the steps must produce `rootfs/`. `examples/demo/api/fastcon.build.toml`
+For a `build` service, the steps must produce `rootfs/`. `examples/demo/api/forge.build.toml`
 replaces the detected Go step to do that:
 
 ```toml
@@ -67,36 +67,36 @@ outputs = ["rootfs"]
 env = { CGO_ENABLED = "0" }
 ```
 
-The local cache is in `$XDG_DATA_HOME/fastcon/cache`. `--remote-cache URL` reads from and writes to a
+The local cache is in `$XDG_DATA_HOME/forge/cache`. `--remote-cache URL` reads from and writes to a
 shared HTTP cache in the bazel-remote layout.
 
-## Where things live (`$XDG_DATA_HOME/fastcon`)
+## Where things live (`$XDG_DATA_HOME/forge`)
 
 | Path | Contents |
 |---|---|
 | `images/<ref>/` | Pulled images: a rootfs and config.json. |
 | `containers/<name>-<pid>/` | The overlay of a running image container, removed when it exits. |
 | `volumes/<project>/<name>/` | Named volumes. |
-| `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `mcp-up.log` holds the log of a project started with `fastcon_up`. |
+| `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `mcp-up.log` holds the log of a project started with `forge_up`. |
 | `dev/<svc>.pid` | The pid of a `dev` service, used by `exec`. |
 | `cache/` | The build cache. |
 
 Files under `images`, `containers` and `volumes` can belong to subuids. Delete them with
-`fastcon unshare -- rm -rf PATH`.
+`forge unshare -- rm -rf PATH`.
 
 ## Troubleshooting
 
 **AppArmor blocks user namespaces** (Ubuntu 23.10+, `kernel.apparmor_restrict_unprivileged_userns=1`).
-fastcon's error ends with a hint. The fix is a profile for the fastcon binary (needs root, once; use
-the real path to fastcon):
+forge's error ends with a hint. The fix is a profile for the forge binary (needs root, once; use
+the real path to forge):
 
 ```sh
-printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile fastcon /path/to/fastcon flags=(unconfined) {\n  userns,\n}\n' \
-  | sudo tee /etc/apparmor.d/fastcon && sudo apparmor_parser -r /etc/apparmor.d/fastcon
+printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile forge /path/to/forge flags=(unconfined) {\n  userns,\n}\n' \
+  | sudo tee /etc/apparmor.d/forge && sudo apparmor_parser -r /etc/apparmor.d/forge
 ```
 
 **No subuid range.** Without a line for the user in `/etc/subuid` and `/etc/subgid`, plus the setuid
-`newuidmap`/`newgidmap`, fastcon falls back to a single-uid mapping: only uid 0 exists in the
+`newuidmap`/`newgidmap`, forge falls back to a single-uid mapping: only uid 0 exists in the
 container. Most images work. An image whose `User` is not root fails, and so does any command that
 switches users. The fix needs root:
 `sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $USER` (and the uidmap package).
@@ -104,17 +104,17 @@ With a range but broken helpers, the error is `newuidmap/newgidmap failed`.
 
 **cgroup limits.** `cpus` and `memory_mb` need a cgroup v2 subtree delegated to the user, with the
 `cpu`/`memory` controllers. Without it, `up` warns once and runs the replicas without limits. Run it
-in a delegated scope: `systemd-run --user --scope -p Delegate=yes fastcon up`.
+in a delegated scope: `systemd-run --user --scope -p Delegate=yes forge up`.
 
 **Internet path.** `dev`/`up` log `internet via pasta` or `internet via the built-in relay (TCP and DNS
 only)`. With pasta, services without `egress` rules get full IP access. Services with `egress` rules
 always go through the relay, which checks each connection. Without pasta, everything goes through the
 relay: TCP and DNS only, so no UDP (other than DNS) and no ICMP/ping.
 
-**Egress denials.** Each blocked connection is logged as `fastcon: egress denied: SVC -> IP:PORT`.
+**Egress denials.** Each blocked connection is logged as `forge: egress denied: SVC -> IP:PORT`.
 Either add a rule, or check that the container resolved the name itself: a rule for `example.com`
 does not cover an IP the app got some other way.
 
-**Stale state.** `project X is already up` means a controller is running: use `fastcon ps`. `replicas
-left from a controller that died` means old replicas are still running: `fastcon down -f FILE` kills
+**Stale state.** `project X is already up` means a controller is running: use `forge ps`. `replicas
+left from a controller that died` means old replicas are still running: `forge down -f FILE` kills
 them and cleans up.

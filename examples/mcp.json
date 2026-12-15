@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "fastcon": {
-      "command": "fastcon",
+    "forge": {
+      "command": "forge",
       "args": ["mcp"]
     }
   }

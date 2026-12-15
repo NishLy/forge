@@ -1,5 +1,5 @@
-//! `fastcon up`: the foreground controller. Each pass compares the services file with the live
-//! replicas (plan.rs) and applies the difference; replicas are `fastcon run` child processes.
+//! `forge up`: the foreground controller. Each pass compares the services file with the live
+//! replicas (plan.rs) and applies the difference; replicas are `forge run` child processes.
 
 use super::health::{self, Probe};
 use super::plan::{self, Action, Health, Seen, Want};
@@ -132,7 +132,7 @@ pub fn up(file: &Path) -> Result<()> {
             bail!("project {project} is already up (controller pid {})", st.controller);
         }
         if st.replicas.iter().any(|r| alive(r.pid, &r.name)) {
-            bail!("project {project} has replicas left from a controller that died; run `fastcon down` first");
+            bail!("project {project} has replicas left from a controller that died; run `forge down` first");
         }
     }
     fs::create_dir_all(state_dir(&project))?;
@@ -167,7 +167,7 @@ pub fn up(file: &Path) -> Result<()> {
     };
     c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
     c.load()?;
-    println!("fastcon: project {} up; Ctrl-C (or `fastcon down`) stops it", c.project);
+    println!("forge: project {} up; Ctrl-C (or `forge down`) stops it", c.project);
     while !STOP.load(Ordering::Relaxed) {
         c.reload_if_changed();
         c.reconcile();
@@ -203,7 +203,7 @@ impl Ctl {
         for (name, s) in &cfg.services {
             let spec = self.spec(name, s)?;
             if !self.dir.join(&spec.target).is_dir() {
-                // shortcut: pulls block the loop (and fork from a multithreaded process; only this thread prints), pre-pull with `fastcon pull` for big images.
+                // shortcut: pulls block the loop (and fork from a multithreaded process; only this thread prints), pre-pull with `forge pull` for big images.
                 crate::image::get(&spec.target, false).with_context(|| format!("service {name}"))?;
             }
             for (addr, _) in &spec.ports {
@@ -244,7 +244,7 @@ impl Ctl {
     }
 
     fn spec(&self, name: &str, s: &Service) -> Result<Spec> {
-        // shortcut: `build` services are rebuilt only at start and when fastcon.toml changes, not on source edits; that's `fastcon dev`'s job.
+        // shortcut: `build` services are rebuilt only at start and when forge.toml changes, not on source edits; that's `forge dev`'s job.
         let (target, build) = match (&s.image, &s.build) {
             (Some(img), _) => (img.clone(), None),
             (None, Some(dir)) => {
@@ -273,8 +273,8 @@ impl Ctl {
         }
         self.mtime = m;
         match self.load() {
-            Ok(()) => println!("fastcon: reloaded {}", self.file.display()),
-            Err(e) => eprintln!("fastcon: {e:#}; keeping the previous config"),
+            Ok(()) => println!("forge: reloaded {}", self.file.display()),
+            Err(e) => eprintln!("forge: {e:#}; keeping the previous config"),
         }
     }
 
@@ -286,11 +286,11 @@ impl Ctl {
                 self.dead_cgroups.extend(r.cgroup);
                 let status = status.map_or_else(|e| e.to_string(), |s| s.to_string());
                 if r.stopping.is_some() {
-                    println!("fastcon: {} stopped", r.name);
+                    println!("forge: {} stopped", r.name);
                 } else if let Some(s) = self.svcs.get_mut(&r.service) {
                     s.fails += 1;
                     s.next_start = Instant::now() + plan::backoff(s.fails);
-                    println!("fastcon: {} crashed ({status}); restarting in {:?}", r.name, plan::backoff(s.fails));
+                    println!("forge: {} crashed ({status}); restarting in {:?}", r.name, plan::backoff(s.fails));
                 }
             }
             Event::Stop => {}
@@ -301,7 +301,7 @@ impl Ctl {
                     r.fails = 0;
                     if r.health == Health::Starting {
                         r.health = Health::Healthy;
-                        println!("fastcon: {} healthy", r.name);
+                        println!("forge: {} healthy", r.name);
                         if let Some(s) = self.svcs.get_mut(&r.service) {
                             s.fails = 0;
                         }
@@ -311,7 +311,7 @@ impl Ctl {
                     let retries = self.svcs.get(&r.service).map_or(3, |s| s.health.2);
                     if r.fails >= retries {
                         r.health = Health::Unhealthy;
-                        println!("fastcon: {} unhealthy after {} failed checks; replacing it", r.name, r.fails);
+                        println!("forge: {} unhealthy after {} failed checks; replacing it", r.name, r.fails);
                     }
                 }
             }
@@ -325,7 +325,7 @@ impl Ctl {
             // Generous: the first start of an image also sets up its overlay.
             if now - r.started > Duration::from_secs(30) + interval * retries {
                 r.health = Health::Unhealthy;
-                println!("fastcon: {} never became healthy", r.name);
+                println!("forge: {} never became healthy", r.name);
             }
         }
         let desired: Vec<(String, Want)> = self
@@ -347,7 +347,7 @@ impl Ctl {
             match a {
                 Action::Start { service, hash } => {
                     if let Err(e) = self.start(&service, hash) {
-                        eprintln!("fastcon: start {service}: {e:#}");
+                        eprintln!("forge: start {service}: {e:#}");
                         let s = self.svcs.get_mut(&service).unwrap();
                         s.fails += 1;
                         s.next_start = now + plan::backoff(s.fails);
@@ -362,7 +362,7 @@ impl Ctl {
                     }
                 }
                 Action::Abort { service, hash } => {
-                    println!("fastcon: rollout of {service} aborted: the new spec never became healthy; keeping the old replicas");
+                    println!("forge: rollout of {service} aborted: the new spec never became healthy; keeping the old replicas");
                     self.svcs.get_mut(&service).unwrap().aborted = Some(hash);
                 }
             }
@@ -390,7 +390,7 @@ impl Ctl {
             .map(|r| Member { name: r.name.clone(), service: r.service.clone(), run_pid: r.pid, addr: r.addr, serving: r.health == Health::Healthy && r.stopping.is_none() })
             .collect();
         if let Err(e) = self.net.update(&members, &self.policies) {
-            eprintln!("fastcon: {e:#}");
+            eprintln!("forge: {e:#}");
         }
     }
 
@@ -405,14 +405,14 @@ impl Ctl {
         // Replicas keep their address until they exit, so the lowest free one never collides.
         let n = (2..).find(|n| !self.replicas.iter().any(|r| u32::from(r.addr) & 0xffff == *n)).unwrap();
         let addr = net_addr(n)?;
-        let cgroup = cgroup(self.cgroup.as_ref(), &mut self.cg_warned, format!("fastcon-{}-{name}", self.project), &spec);
+        let cgroup = cgroup(self.cgroup.as_ref(), &mut self.cg_warned, format!("forge-{}-{name}", self.project), &spec);
         let mut cmd = run_command(&self.exe, &spec, &name, self.net.args(addr), ([127, 0, 0, 1].into(), &ports), cgroup.as_deref())?;
         cmd.current_dir(&self.dir);
-        let mut child = cmd.spawn().context("spawn fastcon run")?;
+        let mut child = cmd.spawn().context("spawn forge run")?;
         let (id, pid, tx) = (self.next_id, child.id(), self.tx.clone());
         self.next_id += 1;
         thread::spawn(move || drop(tx.send(Event::Exited(id, child.wait()))));
-        println!("fastcon: {name} starting (pid {pid})");
+        println!("forge: {name} starting (pid {pid})");
         let now = Instant::now();
         self.replicas.push(Replica {
             id,
@@ -476,13 +476,13 @@ impl Ctl {
         // Write then rename, so `ps` and `down` never read half a file.
         let res = serde_json::to_vec_pretty(&st).map_err(io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, dir.join("state.json")));
         if let Err(e) = res {
-            eprintln!("fastcon: write state: {e}");
+            eprintln!("forge: write state: {e}");
         }
     }
 
     /// Stop dependents before their dependencies: services in reverse start order, each fully before the next.
     fn shutdown(&mut self, rx: &Receiver<Event>) {
-        println!("fastcon: stopping project {}", self.project);
+        println!("forge: stopping project {}", self.project);
         let mut order: Vec<String> = self.order.iter().rev().cloned().collect();
         order.extend(self.replicas.iter().map(|r| r.service.clone()).filter(|s| !self.order.contains(s)));
         for svc in order {
@@ -514,7 +514,7 @@ impl Ctl {
     }
 }
 
-/// `fastcon run` for one replica: `net` args, ports published on `publish`, in its own process group
+/// `forge run` for one replica: `net` args, ports published on `publish`, in its own process group
 /// (Ctrl-C reaches only its controller, which stops replicas in order) and, if given, its cgroup.
 pub(super) fn run_command(exe: &Path, spec: &Spec, name: &str, net: Vec<String>, publish: (IpAddr, &[u16]), cgroup: Option<&Path>) -> Result<Command> {
     let mut cmd = Command::new(exe);
@@ -570,8 +570,8 @@ pub(super) fn cgroup(parent: Option<&(PathBuf, String)>, warned: &mut HashSet<&'
             Some((_, have)) if have.split_whitespace().any(|c| c == ctl) => set.push((file, value)),
             _ if warned.insert(ctl) => {
                 eprintln!(
-                    "fastcon: warning: {ctl} limits need cgroup v2 delegation of `{ctl}`; skipping them. \
-                     Start fastcon under a delegated scope to get it: systemd-run --user --scope -p Delegate=yes fastcon up"
+                    "forge: warning: {ctl} limits need cgroup v2 delegation of `{ctl}`; skipping them. \
+                     Start forge under a delegated scope to get it: systemd-run --user --scope -p Delegate=yes forge up"
                 )
             }
             _ => {}
@@ -583,7 +583,7 @@ pub(super) fn cgroup(parent: Option<&(PathBuf, String)>, warned: &mut HashSet<&'
     match made.and_then(|_| set.iter().try_for_each(|(f, v)| fs::write(dir.join(f), v))) {
         Ok(()) => Some(dir),
         Err(e) => {
-            eprintln!("fastcon: warning: cgroup {}: {e}; running {dir_name} without limits", dir.display());
+            eprintln!("forge: warning: cgroup {}: {e}; running {dir_name} without limits", dir.display());
             let _ = fs::remove_dir(&dir);
             None
         }
@@ -608,6 +608,6 @@ pub(super) fn proxy(listener: TcpListener, backends: Backends) {
         (0..list.len()).map(|i| list[(n + i) % list.len()]).collect()
     });
     if let Err(e) = crate::fwd::forward(vec![(listener, dial)]) {
-        eprintln!("fastcon: load balancer {e}");
+        eprintln!("forge: load balancer {e}");
     }
 }

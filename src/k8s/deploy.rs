@@ -30,7 +30,7 @@ pub fn deploy(c: &Cluster, ns: &str, project: &str, objects: &[Value], timeout: 
     let mut rendered = BTreeSet::new();
     for o in objects {
         let (kind, name) = (o["kind"].as_str().unwrap_or_default(), o["metadata"]["name"].as_str().unwrap_or_default());
-        c.call("PATCH", &format!("{}/{name}?fieldManager=fastcon&force=true", collection(kind, ns)?), Some(o))?;
+        c.call("PATCH", &format!("{}/{name}?fieldManager=forge&force=true", collection(kind, ns)?), Some(o))?;
         println!("applied {kind}/{name}");
         rendered.insert((kind, name));
     }
@@ -41,7 +41,7 @@ pub fn deploy(c: &Cluster, ns: &str, project: &str, objects: &[Value], timeout: 
                 continue;
             }
             if kind == "PersistentVolumeClaim" {
-                // Like `fastcon down`, never delete data on our own.
+                // Like `forge down`, never delete data on our own.
                 println!("kept {kind}/{name}: no service uses it any more; delete it yourself if its data can go");
                 continue;
             }
@@ -174,7 +174,7 @@ mod tests {
                         json!({})
                     }
                     ("GET", q) if q.starts_with("labelSelector=") => {
-                        assert_eq!(q, "labelSelector=app.kubernetes.io%2Fmanaged-by%3Dfastcon%2Capp.kubernetes.io%2Fpart-of%3Ddemo");
+                        assert_eq!(q, "labelSelector=app.kubernetes.io%2Fmanaged-by%3Dforge%2Capp.kubernetes.io%2Fpart-of%3Ddemo");
                         let names: &[&str] = match name.as_str() {
                             "deployments" => &["api", "cache", "worker"],
                             "services" => &["api", "api-published", "cache", "worker"],
@@ -213,7 +213,7 @@ mod tests {
     }
 
     fn demo() -> Vec<Value> {
-        let cfg = crate::config::Config::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo/fastcon.toml")).unwrap();
+        let cfg = crate::config::Config::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo/forge.toml")).unwrap();
         super::super::render::render(&cfg, "demo", "ns", &["api=reg.example/api:1".into()], "ClusterIP").unwrap().objects
     }
 
@@ -223,7 +223,7 @@ mod tests {
         deploy(&c, "ns", "demo", &demo(), Duration::from_secs(10), Duration::from_millis(1)).unwrap();
         let log = log.lock().unwrap();
         let of = |m: &str| log.iter().filter(|l| l.starts_with(m)).cloned().collect::<Vec<_>>();
-        let apply = |p: &str| format!("PATCH {p}?fieldManager=fastcon&force=true");
+        let apply = |p: &str| format!("PATCH {p}?fieldManager=forge&force=true");
         assert_eq!(
             of("PATCH"),
             [

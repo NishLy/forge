@@ -94,7 +94,7 @@ pub fn parse(text: &str, dir: &Path, context: Option<&str>) -> Result<Cluster> {
     };
     if user.exec.is_some() || user.auth_provider.is_some() {
         // shortcut: no credential plugins (EKS/GKE/AKS logins), run the plugin and pass its token as a `token:` user meanwhile.
-        bail!("user {:?} uses an exec/auth-provider credential plugin, which fastcon doesn't run; use a token or client certificate", ctx.user);
+        bail!("user {:?} uses an exec/auth-provider credential plugin, which forge doesn't run; use a token or client certificate", ctx.user);
     }
     let read = |data: &Option<String>, file: &Option<PathBuf>, what: &str| -> Result<Option<Vec<u8>>> {
         Ok(match (data, file) {

@@ -1,11 +1,11 @@
-//! End-to-end shared cache and remote execution against `fastcon cache serve` (the client is Linux only).
+//! End-to-end shared cache and remote execution against `forge cache serve` (the client is Linux only).
 #![cfg(target_os = "linux")]
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-const BIN: &str = env!("CARGO_BIN_EXE_fastcon");
+const BIN: &str = env!("CARGO_BIN_EXE_forge");
 const TOKEN: &str = "e2e-token";
 
 struct Server(Child, String);
@@ -35,13 +35,13 @@ fn serve(dir: &Path, token_file: &Path, extra: &[&str]) -> Server {
     Server(child, url)
 }
 
-/// Run `fastcon build` with a fresh or given local cache; returns (stdout, stderr).
+/// Run `forge build` with a fresh or given local cache; returns (stdout, stderr).
 fn build(proj: &Path, data: &Path, args: &[&str], token: Option<&str>) -> (String, String) {
     let mut cmd = Command::new(BIN);
     cmd.args(["build", "-j", "4"]).args(args).arg(proj).env("XDG_DATA_HOME", data).env("GOFLAGS", "-trimpath");
-    cmd.env_remove("FASTCON_REMOTE_TOKEN");
+    cmd.env_remove("FORGE_REMOTE_TOKEN");
     if let Some(t) = token {
-        cmd.env("FASTCON_REMOTE_TOKEN", t);
+        cmd.env("FORGE_REMOTE_TOKEN", t);
     }
     let out = cmd.output().unwrap();
     let (o, e) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
@@ -69,14 +69,14 @@ fn projects(at: &Path) -> (PathBuf, PathBuf) {
     let (sh, go) = (at.join("sh"), at.join("go"));
     fs::create_dir_all(&sh).unwrap();
     fs::create_dir_all(&go).unwrap();
-    fs::write(sh.join("fastcon.build.toml"), SHELL).unwrap();
+    fs::write(sh.join("forge.build.toml"), SHELL).unwrap();
     fs::write(sh.join("msg.txt"), "hello remote\n").unwrap();
     fs::write(sh.join("tool.sh"), "#!/bin/sh\necho tool ran\n").unwrap();
     let mut perm = fs::metadata(sh.join("tool.sh")).unwrap().permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
     fs::set_permissions(sh.join("tool.sh"), perm).unwrap();
     let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo/api");
-    for f in ["fastcon.build.toml", "go.mod", "main.go"] {
+    for f in ["forge.build.toml", "go.mod", "main.go"] {
         fs::copy(demo.join(f), go.join(f)).unwrap();
     }
     (sh, go)
@@ -84,7 +84,7 @@ fn projects(at: &Path) -> (PathBuf, PathBuf) {
 
 #[test]
 fn shared_cache_and_remote_exec() {
-    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fastcon-e2e-remote-{}", std::process::id()));
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("forge-e2e-remote-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
     let tok = tmp.join("token");

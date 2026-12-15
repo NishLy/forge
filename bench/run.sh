@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# fastcon vs Docker on this machine. Usage:
-#   FASTCON=target/release/fastcon bench/run.sh [start pull mem http updown c2c build fs]   (default: all)
-#   bench/run.sh clean      remove the scratch dir, the fastcon-bench-api image and images this script pulled
+# forge vs Docker on this machine. Usage:
+#   FORGE=target/release/forge bench/run.sh [start pull mem http updown c2c build fs]   (default: all)
+#   bench/run.sh clean      remove the scratch dir, the forge-bench-api image and images this script pulled
 # Env: N (runs for start latency, default 30), R (runs for the slow benches, default 5), PULL_R (3),
-#      BENCH_HOME (scratch + fastcon data, default ~/.cache/fastcon-bench; must not be ntfs/fuse: overlayfs
+#      BENCH_HOME (scratch + forge data, default ~/.cache/forge-bench; must not be ntfs/fuse: overlayfs
 #      and device nodes need a real Linux filesystem).
 # Results: one JSON object per line in bench/results/<bench>.jsonl, every line with the 1-minute load.
-# Docker objects are all named or labelled fastcon-bench; cleanup removes only those.
+# Docker objects are all named or labelled forge-bench; cleanup removes only those.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(dirname "$here")
-FASTCON=$(realpath "${FASTCON:-$repo/target/release/fastcon}")
+FORGE=$(realpath "${FORGE:-$repo/target/release/forge}")
 N=${N:-30} R=${R:-5} PULL_R=${PULL_R:-3}
-BH=${BENCH_HOME:-$HOME/.cache/fastcon-bench}
-export XDG_DATA_HOME=$BH/data # fastcon's images, containers, build cache: never the user's own store
+BH=${BENCH_HOME:-$HOME/.cache/forge-bench}
+export XDG_DATA_HOME=$BH/data # forge's images, containers, build cache: never the user's own store
 res=$here/results
 mkdir -p "$res" "$BH/bin" "$BH/work" "$XDG_DATA_HOME"
-LABEL=(--label fastcon-bench=1)
+LABEL=(--label forge-bench=1)
 TOOL=$BH/bin/benchtool
-FC() { "$FASTCON" "$@"; }
+FC() { "$FORGE" "$@"; }
 
 load1() { cut -d' ' -f1 /proc/loadavg; }
 # rec BENCH RUNTIME CASE JSON: one result line, tagged with where and when it was taken.
@@ -47,9 +47,9 @@ bgpids=()
 cleanup() {
   for p in "${bgpids[@]}"; do kill -TERM "$p" 2>/dev/null || true; done
   for p in "${bgpids[@]}"; do timeout 20 tail --pid="$p" -f /dev/null 2>/dev/null || kill -9 "$p" 2>/dev/null || true; done
-  docker ps -aq --filter label=fastcon-bench=1 | xargs -r docker rm -f >/dev/null 2>&1 || true
-  docker network rm fastcon-bench-net >/dev/null 2>&1 || true
-  [ -f "$BH/work/compose.yml" ] && docker compose -p fastcon-bench -f "$BH/work/compose.yml" down -v >/dev/null 2>&1 || true
+  docker ps -aq --filter label=forge-bench=1 | xargs -r docker rm -f >/dev/null 2>&1 || true
+  docker network rm forge-bench-net >/dev/null 2>&1 || true
+  [ -f "$BH/work/compose.yml" ] && docker compose -p forge-bench -f "$BH/work/compose.yml" down -v >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -62,9 +62,9 @@ setup() {
 # 1. Start latency, image already local.
 bench_start() {
   header start
-  rec start fastcon true "$($TOOL time -n "$N" -warmup 3 -- "$FASTCON" run alpine -- /bin/true)"
+  rec start forge true "$($TOOL time -n "$N" -warmup 3 -- "$FORGE" run alpine -- /bin/true)"
   rec start docker true "$($TOOL time -n "$N" -warmup 3 -- docker run --rm "${LABEL[@]}" alpine /bin/true)"
-  rec start fastcon first-output "$($TOOL time -n "$N" -warmup 3 -first -- "$FASTCON" run alpine -- echo hi)"
+  rec start forge first-output "$($TOOL time -n "$N" -warmup 3 -first -- "$FORGE" run alpine -- echo hi)"
   rec start docker first-output "$($TOOL time -n "$N" -warmup 3 -first -- docker run --rm "${LABEL[@]}" alpine echo hi)"
 }
 
@@ -73,8 +73,8 @@ bench_pull() {
   header pull
   local img d="$BH/pull-data"
   for img in alpine:3.20 redis:7.2-alpine3.20; do
-    rec pull fastcon "$img" "$($TOOL time -n "$PULL_R" -warmup 0 \
-      -before "'$FASTCON' unshare -- rm -rf '$d'" -- env XDG_DATA_HOME="$d" "$FASTCON" pull "$img")"
+    rec pull forge "$img" "$($TOOL time -n "$PULL_R" -warmup 0 \
+      -before "'$FORGE' unshare -- rm -rf '$d'" -- env XDG_DATA_HOME="$d" "$FORGE" pull "$img")"
     if docker image inspect "$img" >/dev/null 2>&1; then
       echo "  docker $img: already present, not removed, skipped"; continue
     fi
@@ -94,22 +94,22 @@ bench_mem() {
   header mem
   local i pid tree run_pids
   for i in $(seq "$R"); do
-    "$FASTCON" run -p 127.0.0.1:38201:8080 alpine -- sleep 3600 & pid=$!; bgpids+=("$pid")
+    "$FORGE" run -p 127.0.0.1:38201:8080 alpine -- sleep 3600 & pid=$!; bgpids+=("$pid")
     sleep 2
     tree=$(descendants "$pid")
     run_pids=$(for p in $tree; do [ "$(cat /proc/$p/comm 2>/dev/null)" = sleep ] || echo "$p"; done)
-    rec mem fastcon runtime-tree "$(rss $run_pids)"
+    rec mem forge runtime-tree "$(rss $run_pids)"
     kill -TERM "$pid"; wait "$pid" 2>/dev/null || true; bgpids=()
 
-    docker run -d --name fastcon-bench-mem "${LABEL[@]}" -p 127.0.0.1:38202:8080 alpine sleep 3600 >/dev/null
+    docker run -d --name forge-bench-mem "${LABEL[@]}" -p 127.0.0.1:38202:8080 alpine sleep 3600 >/dev/null
     sleep 2
-    pid=$(docker inspect -f '{{.State.Pid}}' fastcon-bench-mem)
+    pid=$(docker inspect -f '{{.State.Pid}}' forge-bench-mem)
     local shim proxy
     shim=$(ps -o ppid= -p "$pid" | tr -d ' ')
     proxy=$(pgrep -f 'docker-proxy .*-host-port 38202 ' || true)
     rec mem docker shim+proxy "$(rss $shim $proxy)"
     rec mem docker daemons "$(rss $(pgrep -x dockerd) $(pgrep -x containerd))"
-    docker rm -f fastcon-bench-mem >/dev/null
+    docker rm -f forge-bench-mem >/dev/null
   done
 }
 
@@ -118,17 +118,17 @@ bench_http() {
   header http
   local pid url
   "$TOOL" serve -addr 127.0.0.1:38212 & pid=$!; bgpids+=("$pid")
-  "$FASTCON" run -v "$BH/bin:/b:ro" -p 127.0.0.1:38210:8080 alpine -- /b/benchtool serve & bgpids+=("$!")
-  docker run -d --name fastcon-bench-http "${LABEL[@]}" -v "$BH/bin:/b:ro" -p 127.0.0.1:38211:8080 alpine /b/benchtool serve >/dev/null
+  "$FORGE" run -v "$BH/bin:/b:ro" -p 127.0.0.1:38210:8080 alpine -- /b/benchtool serve & bgpids+=("$!")
+  docker run -d --name forge-bench-http "${LABEL[@]}" -v "$BH/bin:/b:ro" -p 127.0.0.1:38211:8080 alpine /b/benchtool serve >/dev/null
   for url in 38212 38210 38211; do until_ok "curl -fs http://127.0.0.1:$url/" 20; done
-  for rt in host:38212 fastcon:38210 docker:38211; do
+  for rt in host:38212 forge:38210 docker:38211; do
     url=http://127.0.0.1:${rt#*:}/
     $TOOL http -url "$url" -c 8 -d 2s >/dev/null # warmup
     rec http "${rt%:*}" keepalive-c1 "$($TOOL http -url "$url" -c 1 -d 10s)"
     rec http "${rt%:*}" keepalive-c8 "$($TOOL http -url "$url" -c 8 -d 10s)"
     rec http "${rt%:*}" newconn-c8 "$($TOOL http -url "$url" -c 8 -d 10s -new)"
   done
-  docker rm -f fastcon-bench-http >/dev/null
+  docker rm -f forge-bench-http >/dev/null
   cleanup; bgpids=()
 }
 
@@ -137,42 +137,42 @@ bench_updown() {
   header updown
   local w=$BH/work/demo i t0 pid
   rm -rf "$w"; cp -r "$repo/examples/demo" "$w"
-  sed -i 's/18090/38290/' "$w/fastcon.toml"   # never collide with a demo run elsewhere
+  sed -i 's/18090/38290/' "$w/forge.toml"   # never collide with a demo run elsewhere
   FC pull redis:alpine >/dev/null
   FC build "$w/api" >/dev/null
   # Docker equivalent: same redis health check, api waits for it, 2 api replicas on a port range.
   cp "$here/docker/Dockerfile.api" "$w/api/Dockerfile"
-  docker build -q -t fastcon-bench-api "${LABEL[@]}" "$w/api" >/dev/null
+  docker build -q -t forge-bench-api "${LABEL[@]}" "$w/api" >/dev/null
   docker image inspect redis:alpine >/dev/null 2>&1 || { docker pull -q redis:alpine >/dev/null; echo redis:alpine >>"$BH/docker-pulled"; }
   cp "$here/docker/compose.yml" "$BH/work/compose.yml"
   for i in $(seq "$R"); do
     t0=$(now)
-    (cd "$w" && exec "$FASTCON" up >"$w/up.log" 2>&1) & pid=$!; bgpids=("$pid")
-    until_ok "[ \$(cd '$w' && '$FASTCON' ps | grep -c healthy) = 3 ] && curl -fs http://127.0.0.1:38290/" 120 || { cat "$w/up.log"; return 1; }
-    rec updown fastcon up "{\"ms\":$(ms_since "$t0")}"
+    (cd "$w" && exec "$FORGE" up >"$w/up.log" 2>&1) & pid=$!; bgpids=("$pid")
+    until_ok "[ \$(cd '$w' && '$FORGE' ps | grep -c healthy) = 3 ] && curl -fs http://127.0.0.1:38290/" 120 || { cat "$w/up.log"; return 1; }
+    rec updown forge up "{\"ms\":$(ms_since "$t0")}"
     t0=$(now)
-    (cd "$w" && "$FASTCON" down >/dev/null); timeout 60 tail --pid="$pid" -f /dev/null
-    rec updown fastcon down "{\"ms\":$(ms_since "$t0")}"
+    (cd "$w" && "$FORGE" down >/dev/null); timeout 60 tail --pid="$pid" -f /dev/null
+    rec updown forge down "{\"ms\":$(ms_since "$t0")}"
     bgpids=()
 
     t0=$(now)
-    docker compose -p fastcon-bench -f "$BH/work/compose.yml" up -d --wait >/dev/null 2>&1
+    docker compose -p forge-bench -f "$BH/work/compose.yml" up -d --wait >/dev/null 2>&1
     until_ok "curl -fs http://127.0.0.1:38291/ && curl -fs http://127.0.0.1:38292/" 120
     rec updown docker up "{\"ms\":$(ms_since "$t0")}"
     t0=$(now)
-    docker compose -p fastcon-bench -f "$BH/work/compose.yml" down >/dev/null 2>&1
+    docker compose -p forge-bench -f "$BH/work/compose.yml" down >/dev/null 2>&1
     rec updown docker down "{\"ms\":$(ms_since "$t0")}"
   done
-  (cd "$w" && "$FASTCON" down --volumes >/dev/null 2>&1) || true
-  docker compose -p fastcon-bench -f "$BH/work/compose.yml" down -v >/dev/null 2>&1
+  (cd "$w" && "$FORGE" down --volumes >/dev/null 2>&1) || true
+  docker compose -p forge-bench -f "$BH/work/compose.yml" down -v >/dev/null 2>&1
 }
 
-# 6. Container to container: 1-byte TCP round trips, fastcon project network vs a docker user network.
+# 6. Container to container: 1-byte TCP round trips, forge project network vs a docker user network.
 bench_c2c() {
   header c2c
   local w=$BH/work/c2c pid i
   mkdir -p "$w"
-  cat >"$w/fastcon.toml" <<EOF
+  cat >"$w/forge.toml" <<EOF
 [services.srv]
 image = "alpine"
 cmd = ["/b/benchtool", "echo", "-addr", ":9000"]
@@ -184,17 +184,17 @@ volumes = ["$BH/bin:/b:ro"]
 depends_on = ["srv"]
 EOF
   "$TOOL" echo -addr 127.0.0.1:38220 & bgpids+=("$!")
-  docker network create "${LABEL[@]}" fastcon-bench-net >/dev/null
-  docker run -d --name fastcon-bench-srv "${LABEL[@]}" --network fastcon-bench-net -v "$BH/bin:/b:ro" alpine /b/benchtool echo -addr :9000 >/dev/null
+  docker network create "${LABEL[@]}" forge-bench-net >/dev/null
+  docker run -d --name forge-bench-srv "${LABEL[@]}" --network forge-bench-net -v "$BH/bin:/b:ro" alpine /b/benchtool echo -addr :9000 >/dev/null
   for i in $(seq "$R"); do
     rec c2c host loopback "$($TOOL rtt -addr 127.0.0.1:38220)"
-    (cd "$w" && exec "$FASTCON" dev --only cli >"$w/dev.log" 2>&1) & pid=$!
+    (cd "$w" && exec "$FORGE" dev --only cli >"$w/dev.log" 2>&1) & pid=$!
     until_ok "grep -q p50_us '$w/dev.log'" 60 || { cat "$w/dev.log"; return 1; }
-    rec c2c fastcon project-net "$(grep -o '{.*p50_us.*}' "$w/dev.log")"
+    rec c2c forge project-net "$(grep -o '{.*p50_us.*}' "$w/dev.log")"
     kill -TERM "$pid"; timeout 30 tail --pid="$pid" -f /dev/null
-    rec c2c docker user-net "$(docker run --rm "${LABEL[@]}" --network fastcon-bench-net -v "$BH/bin:/b:ro" alpine /b/benchtool rtt -addr fastcon-bench-srv:9000)"
+    rec c2c docker user-net "$(docker run --rm "${LABEL[@]}" --network forge-bench-net -v "$BH/bin:/b:ro" alpine /b/benchtool rtt -addr forge-bench-srv:9000)"
   done
-  docker rm -f fastcon-bench-srv >/dev/null; docker network rm fastcon-bench-net >/dev/null
+  docker rm -f forge-bench-srv >/dev/null; docker network rm forge-bench-net >/dev/null
   cleanup; bgpids=()
 }
 
@@ -205,23 +205,23 @@ bench_build() {
   rm -rf "$w"; mkdir -p "$w"; cp -r "$repo/examples/demo/api" "$w/fc"; cp -r "$repo/examples/demo/api" "$w/dk"
   cp "$here/docker/Dockerfile.api" "$w/dk/Dockerfile"
   local gocache=$BH/gocache
-  fcb() { (cd "$w/fc" && GOCACHE=$gocache "$FASTCON" build . >/dev/null); }
-  dkb() { docker build -q "$@" -t fastcon-bench-api "${LABEL[@]}" "$w/dk" >/dev/null; }
+  fcb() { (cd "$w/fc" && GOCACHE=$gocache "$FORGE" build . >/dev/null); }
+  dkb() { docker build -q "$@" -t forge-bench-api "${LABEL[@]}" "$w/dk" >/dev/null; }
   timed() { local t0; t0=$(now); "$@"; echo "{\"ms\":$(ms_since "$t0")}"; }
   for i in $(seq "$R"); do
-    # cold: no fastcon build cache, no Go build cache, no output; docker: --no-cache (builder image is local)
-    FC unshare -- rm -rf "$XDG_DATA_HOME/fastcon/cache" "$w/fc/rootfs"; rm -rf "$gocache"
-    rec build fastcon cold "$(timed fcb)"
-    rec build fastcon no-change "$(timed fcb)"
+    # cold: no forge build cache, no Go build cache, no output; docker: --no-cache (builder image is local)
+    FC unshare -- rm -rf "$XDG_DATA_HOME/forge/cache" "$w/fc/rootfs"; rm -rf "$gocache"
+    rec build forge cold "$(timed fcb)"
+    rec build forge no-change "$(timed fcb)"
     sed -i "s/^const version = .*/const version = \"v$i$RANDOM\"/" "$w/fc/main.go"
-    rec build fastcon one-line-edit "$(timed fcb)"
+    rec build forge one-line-edit "$(timed fcb)"
 
     rec build docker cold "$(timed dkb --no-cache)"
     rec build docker no-change "$(timed dkb)"
     sed -i "s/^const version = .*/const version = \"v$i$RANDOM\"/" "$w/dk/main.go"
     rec build docker one-line-edit "$(timed dkb)"
   done
-  docker image prune -f --filter label=fastcon-bench=1 >/dev/null # the untagged old builds
+  docker image prune -f --filter label=forge-bench=1 >/dev/null # the untagged old builds
 }
 
 # 8. Overlay write/read: 512 MB through the container's root filesystem.
@@ -232,7 +232,7 @@ bench_fs() {
   mbps() { awk -v want="$1" 'NR==want{for(i=1;i<=NF;i++) if($i=="seconds,") printf "%.0f", $1/$(i-1)/1e6}'; }
   for i in $(seq "$R"); do
     out=$(FC run alpine -- sh -c "$cmd")
-    rec fs fastcon write-fsync "{\"mbps\":$(mbps 1 <<<"$out")}"; rec fs fastcon read-cached "{\"mbps\":$(mbps 2 <<<"$out")}"
+    rec fs forge write-fsync "{\"mbps\":$(mbps 1 <<<"$out")}"; rec fs forge read-cached "{\"mbps\":$(mbps 2 <<<"$out")}"
     out=$(docker run --rm "${LABEL[@]}" alpine sh -c "$cmd")
     rec fs docker write-fsync "{\"mbps\":$(mbps 1 <<<"$out")}"; rec fs docker read-cached "{\"mbps\":$(mbps 2 <<<"$out")}"
   done
@@ -240,7 +240,7 @@ bench_fs() {
 
 # Not in "all": remove the scratch dir (subuid-owned files need unshare), our image, and images we pulled.
 bench_clean() {
-  docker image rm -f fastcon-bench-api >/dev/null 2>&1 || true
+  docker image rm -f forge-bench-api >/dev/null 2>&1 || true
   [ -f "$BH/docker-pulled" ] && sort -u "$BH/docker-pulled" | xargs -r docker image rm >/dev/null 2>&1 || true
   FC unshare -- rm -rf "$BH"
 }
@@ -248,5 +248,5 @@ bench_clean() {
 all=(start pull mem http updown c2c build fs)
 [ "${1:-}" = clean ] && { bench_clean; exit; }
 setup
-echo "fastcon $(git -C "$repo" rev-parse --short HEAD) | docker $(docker version -f '{{.Server.Version}}') | $(nproc) cpus | load $(cut -d' ' -f1-3 /proc/loadavg)"
+echo "forge $(git -C "$repo" rev-parse --short HEAD) | docker $(docker version -f '{{.Server.Version}}') | $(nproc) cpus | load $(cut -d' ' -f1-3 /proc/loadavg)"
 for b in "${@:-${all[@]}}"; do "bench_$b"; done

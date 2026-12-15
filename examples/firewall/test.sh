@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# End-to-end test of fastcon.toml's network rules, through `fastcon dev` and `fastcon exec`.
-#   FASTCON=/path/to/fastcon ./test.sh      (default: fastcon on PATH)
-# Needs: Linux, nftables, iproute2, internet access to example.com. Pass FASTCON_NO_PASTA=1 to test the
+# End-to-end test of forge.toml's network rules, through `forge dev` and `forge exec`.
+#   FORGE=/path/to/forge ./test.sh      (default: forge on PATH)
+# Needs: Linux, nftables, iproute2, internet access to example.com. Pass FORGE_NO_PASTA=1 to test the
 # built-in relay on a machine with pasta.
 set -uo pipefail
 
-FASTCON=${FASTCON:-fastcon}
+FORGE=${FORGE:-forge}
 cd "$(dirname "$0")"
 fails=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; fails=$((fails + 1)); }
 yes_() { local what=$1; shift; if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi; }
 no_() { local what=$1; shift; if "$@" >/dev/null 2>&1; then fail "$what"; else pass "$what"; fi; }
-in_() { local svc=$1; shift; timeout 15 "$FASTCON" exec "$svc" -- "$@"; }
+in_() { local svc=$1; shift; timeout 15 "$FORGE" exec "$svc" -- "$@"; }
 
-log=$(mktemp "${TMPDIR:-/tmp}/fastcon-fw.XXXXXX")
-"$FASTCON" dev > "$log" 2>&1 & dev=$!
+log=$(mktemp "${TMPDIR:-/tmp}/forge-fw.XXXXXX")
+"$FORGE" dev > "$log" 2>&1 & dev=$!
 trap 'kill -INT $dev 2>/dev/null; timeout 30 tail --pid=$dev -f /dev/null; rm -f "$log"' EXIT
 for _ in $(seq 240); do grep -q "started web" "$log" && break; sleep 0.5; done
 sleep 1
@@ -33,8 +33,8 @@ no_ "offline can't reach an IP" in_ offline wget -q -T 5 -O /dev/null http://1.1
 
 echo "== between services"
 yes_ "services reach each other by name" in_ offline ping -c 1 -W 2 web
-yes_ "web reaches db" bash -c "in_() { timeout 15 '$FASTCON' exec \"\$@\"; }; in_ web -- nc -w 3 db 7000 | grep -q pong"
-no_ "locked can't reach db" bash -c "timeout 15 '$FASTCON' exec locked -- nc -w 3 db 7000 | grep -q pong"
+yes_ "web reaches db" bash -c "in_() { timeout 15 '$FORGE' exec \"\$@\"; }; in_ web -- nc -w 3 db 7000 | grep -q pong"
+no_ "locked can't reach db" bash -c "timeout 15 '$FORGE' exec locked -- nc -w 3 db 7000 | grep -q pong"
 # Forge web's address (which db trusts) on a UDP packet: no reply needed, so only the link guard can stop it.
 in_ db sh -c 'nc -u -l -p 7001 > /tmp/got 2>&1 &'; sleep 0.5
 webip=$(in_ web ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)

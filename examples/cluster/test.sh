@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# End-to-end test of `fastcon cluster` on one machine: 3 agents, each its own "node" (own
+# End-to-end test of `forge cluster` on one machine: 3 agents, each its own "node" (own
 # XDG_DATA_HOME), and a controller. Checks placement, failover, agent and controller restarts,
 # a rolling update and a clean shutdown. Works on a copy, so the repo is never edited.
-#   FASTCON=/path/to/fastcon ./test.sh      (default: fastcon on PATH)
+#   FORGE=/path/to/forge ./test.sh      (default: forge on PATH)
 # Needs: Linux, curl, free 127.0.0.1 ports 17801-17803 and 18291. Pulls redis:alpine and python:3-alpine.
 # Temp files go to $TMPDIR (default /tmp), which must not be NTFS/FAT (overlays need a Linux filesystem).
 # IMAGES=dir keeps the image cache there between runs (default: pulled into the temp dir each run).
 set -uo pipefail
 
-FASTCON=${FASTCON:-fastcon}
+FORGE=${FORGE:-forge}
 URL=http://127.0.0.1:18291/
-work=$(mktemp -d "${TMPDIR:-/tmp}/fastcon-cluster.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/forge-cluster.XXXXXX")
 cp -r "$(dirname "$0")"/. "$work"
 cd "$work"
 head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > token
@@ -24,14 +24,14 @@ check() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; f
 # Node i keeps its data in node$i/ and shares one image cache, pulled once.
 start_agent() {
   local i=$1
-  mkdir -p "node$i/fastcon"
-  [ -e "node$i/fastcon/images" ] || ln -s "$images/fastcon/images" "node$i/fastcon/images"
-  XDG_DATA_HOME=$work/node$i "$FASTCON" agent --listen "127.0.0.1:1780$i" --token-file token --name "node$i" --cpus 2 --memory-mb 1024 >> "agent$i.log" 2>&1 &
+  mkdir -p "node$i/forge"
+  [ -e "node$i/forge/images" ] || ln -s "$images/forge/images" "node$i/forge/images"
+  XDG_DATA_HOME=$work/node$i "$FORGE" agent --listen "127.0.0.1:1780$i" --token-file token --name "node$i" --cpus 2 --memory-mb 1024 >> "agent$i.log" 2>&1 &
   agents[$i]=$!
   disown  # no "Killed" job notices when the test kills it
 }
-start_ctl() { XDG_DATA_HOME=$work/ctl "$FASTCON" cluster up >> ctl.log 2>&1 & ctl=$!; }
-cl() { XDG_DATA_HOME=$work/ctl "$FASTCON" cluster "$@"; }
+start_ctl() { XDG_DATA_HOME=$work/ctl "$FORGE" cluster up >> ctl.log 2>&1 & ctl=$!; }
+cl() { XDG_DATA_HOME=$work/ctl "$FORGE" cluster "$@"; }
 # `cluster ps` rows of a service: NODE SERVICE WANT REPLICA PID STATE ...
 rows() { cl ps | awk -v s="$1" '$2 == s'; }
 healthy() { [ "$(rows "$1" | awk '$6 == "healthy"' | wc -l)" = "$2" ] && [ "$(rows "$1" | wc -l)" = "$2" ]; }
@@ -40,7 +40,7 @@ pids() { rows greet | awk '{print $5}' | sort | tr '\n' ' '; }
 rolled() { [ "$(rows greet | awk -v old="$1" '$6 == "healthy" && $7 != old' | wc -l)" = 3 ] && [ "$(rows greet | wc -l)" = 3 ]; }
 not_on() { ! rows greet | grep -q "^127.0.0.1:$1 "; }
 gone() { for p in "$@"; do kill -0 "$p" 2>/dev/null && return 1; done; return 0; }
-replica_pids() { grep -o '"pid": [0-9]*' "node$1/fastcon/agent/state.json" | awk '{print $2}' | tail -n +2; }
+replica_pids() { grep -o '"pid": [0-9]*' "node$1/forge/agent/state.json" | awk '{print $2}' | tail -n +2; }
 wait_until() { local secs=$1; shift; for _ in $(seq $((secs * 2))); do "$@" && return 0; sleep 0.5; done; return 1; }
 # Status of N requests: prints the number that failed.
 failed_requests() {
@@ -50,21 +50,21 @@ failed_requests() {
 }
 # Requests in the background while a step runs; the count of failures lands in $1.
 load_start() { (failed_requests "$2" > "$1") & load=$!; }
-export work FASTCON
+export work FORGE
 export -f cl rows healthy pids rolled not_on gone
 cleanup() {
   [ -n "$ctl" ] && kill "$ctl" 2>/dev/null && timeout 60 tail --pid="$ctl" -f /dev/null
   cl down >/dev/null 2>&1
   for p in "${agents[@]}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   sleep 0.5
-  "$FASTCON" unshare -- rm -rf "$work"
+  "$FORGE" unshare -- rm -rf "$work"
 }
 trap cleanup EXIT
 trap "exit 130" INT TERM
 
 echo "== setup: pull images once, start 3 agents and the controller"
 for img in redis:alpine python:3-alpine; do
-  [ -e "$images/fastcon/images/${img//[:\/]/_}/config.json" ] || XDG_DATA_HOME=$images "$FASTCON" pull "$img" >/dev/null 2>&1
+  [ -e "$images/forge/images/${img//[:\/]/_}/config.json" ] || XDG_DATA_HOME=$images "$FORGE" pull "$img" >/dev/null 2>&1
 done
 for i in 1 2 3; do start_agent $i; done
 check "agent rejects a wrong token" bash -c "sleep 1; [ \$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer nope' http://127.0.0.1:17801/node) = 401 ]"
@@ -119,7 +119,7 @@ check "still 1 store" healthy store 1
 echo "== rolling update on a config edit"
 old=$(rows greet | awk '{print $7}' | head -1)
 load_start bad2 400
-sed -i 's/GREETING = "hello"/GREETING = "hi"/' fastcon.toml
+sed -i 's/GREETING = "hello"/GREETING = "hi"/' forge.toml
 check "update rolls out to all 3 replicas" wait_until 120 rolled "$old"
 wait "$load"; bad=$(cat bad2)
 check "rolling update: 0 failed requests (got $bad)" [ "$bad" = 0 ]

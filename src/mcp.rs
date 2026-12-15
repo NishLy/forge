@@ -1,5 +1,5 @@
-//! `fastcon mcp`: a Model Context Protocol server over stdio (JSON-RPC 2.0, one message per line).
-//! Every tool runs this same binary with an argv (never a shell), so tools can only do what fastcon's
+//! `forge mcp`: a Model Context Protocol server over stdio (JSON-RPC 2.0, one message per line).
+//! Every tool runs this same binary with an argv (never a shell), so tools can only do what forge's
 //! own commands do. stdout carries protocol messages only; logs go to stderr.
 
 use crate::config::Config;
@@ -30,15 +30,15 @@ struct Tool {
     call: fn(&Args) -> Result<Reply>,
 }
 
-const FILE: &str = r#""file": {"type": "string", "description": "Path to the services file (default fastcon.toml in the server's working directory)."}"#;
+const FILE: &str = r#""file": {"type": "string", "description": "Path to the services file (default forge.toml in the server's working directory)."}"#;
 
 // New commands (push, k8s render/deploy/status, cache serve, cluster, cri) go here: one entry each,
 // usually `call: |a| run(&[...argv from a...], timeout(a, N)?)`.
 static TOOLS: &[Tool] = &[
     Tool {
-        name: "fastcon_run",
+        name: "forge_run",
         description: "Run a one-shot command in a rootless container and return its output and exit code. For commands that finish \
-                      (tests, scripts, `echo`); not for servers or long-running services: use fastcon_up for those. \
+                      (tests, scripts, `echo`); not for servers or long-running services: use forge_up for those. \
                       Pulls the image first if it is not cached.",
         schema: r#"{"type": "object", "required": ["image", "cmd"], "additionalProperties": false, "properties": {
             "image": {"type": "string", "description": "OCI image reference such as alpine or ghcr.io/org/app:tag, or an absolute path to a rootfs directory."},
@@ -50,16 +50,16 @@ static TOOLS: &[Tool] = &[
         call: run_tool,
     },
     Tool {
-        name: "fastcon_pull",
-        description: "Download or refresh an OCI image into fastcon's local cache.",
+        name: "forge_pull",
+        description: "Download or refresh an OCI image into forge's local cache.",
         schema: r#"{"type": "object", "required": ["image"], "additionalProperties": false, "properties": {
             "image": {"type": "string", "description": "Image reference, e.g. redis:alpine."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds (default 600)."}}}"#,
         call: |a| run(&["pull".into(), word(a, "image")?], timeout(a, 600)?),
     },
     Tool {
-        name: "fastcon_build",
-        description: "Incrementally build a project directory (steps from its fastcon.build.toml, or detected Cargo/npm/Python/Go). \
+        name: "forge_build",
+        description: "Incrementally build a project directory (steps from its forge.build.toml, or detected Cargo/npm/Python/Go). \
                       Build steps run on the host, as the project's own build commands do. Unchanged steps are cache hits.",
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
             "dir": {"type": "string", "description": "Project directory (default: the server's working directory)."},
@@ -69,27 +69,27 @@ static TOOLS: &[Tool] = &[
         call: build_tool,
     },
     Tool {
-        name: "fastcon_up",
-        description: "Start the services of a fastcon.toml in the background (`fastcon up`), wait until every replica is healthy \
-                      or the timeout passes, and return `fastcon ps` plus the log tail. The project keeps running after this \
-                      returns; stop it with fastcon_down. Read later logs with fastcon_logs.",
+        name: "forge_up",
+        description: "Start the services of a forge.toml in the background (`forge up`), wait until every replica is healthy \
+                      or the timeout passes, and return `forge ps` plus the log tail. The project keeps running after this \
+                      returns; stop it with forge_down. Read later logs with forge_logs.",
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
-            "file": {"type": "string", "description": "Path to the services file (default fastcon.toml in the server's working directory)."},
+            "file": {"type": "string", "description": "Path to the services file (default forge.toml in the server's working directory)."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds to wait for health (default 120)."}}}"#,
         call: up_tool,
     },
     Tool {
-        name: "fastcon_ps",
-        description: "Show the replicas of a project started with fastcon up: service, wanted count, pid, health, spec, ports.",
+        name: "forge_ps",
+        description: "Show the replicas of a project started with forge up: service, wanted count, pid, health, spec, ports.",
         schema: "",
         call: |a| run(&["ps".into(), file_flag(a)?], timeout(a, 10)?),
     },
     Tool {
-        name: "fastcon_down",
-        description: "Stop a project started with fastcon up. With volumes=true it also DELETES the project's named volumes: \
+        name: "forge_down",
+        description: "Stop a project started with forge up. With volumes=true it also DELETES the project's named volumes: \
                       their data is destroyed for good. Only set it when the user asked to remove the data.",
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
-            "file": {"type": "string", "description": "Path to the services file (default fastcon.toml in the server's working directory)."},
+            "file": {"type": "string", "description": "Path to the services file (default forge.toml in the server's working directory)."},
             "volumes": {"type": "boolean", "description": "Also delete named volumes (destroys data). Default false."}}}"#,
         call: |a| {
             let mut argv = vec!["down".into(), file_flag(a)?];
@@ -100,19 +100,19 @@ static TOOLS: &[Tool] = &[
         },
     },
     Tool {
-        name: "fastcon_logs",
-        description: "Tail of the merged log of a project started by fastcon_up (not of one started by hand in a terminal).",
+        name: "forge_logs",
+        description: "Tail of the merged log of a project started by forge_up (not of one started by hand in a terminal).",
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
-            "file": {"type": "string", "description": "Path to the services file (default fastcon.toml in the server's working directory)."},
+            "file": {"type": "string", "description": "Path to the services file (default forge.toml in the server's working directory)."},
             "lines": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "Lines to return (default 100)."}}}"#,
         call: logs_tool,
     },
     Tool {
-        name: "fastcon_exec",
-        description: "Run a command inside a service container started by `fastcon dev` (not `fastcon up`). The command runs in \
+        name: "forge_exec",
+        description: "Run a command inside a service container started by `forge dev` (not `forge up`). The command runs in \
                       the container's namespaces and root, never on the host.",
         schema: r#"{"type": "object", "required": ["service", "cmd"], "additionalProperties": false, "properties": {
-            "service": {"type": "string", "description": "Service name from fastcon.toml."},
+            "service": {"type": "string", "description": "Service name from forge.toml."},
             "cmd": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Command and arguments."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds (default 60)."}}}"#,
         call: |a| {
@@ -125,8 +125,8 @@ static TOOLS: &[Tool] = &[
         },
     },
     Tool {
-        name: "fastcon_validate_config",
-        description: "Check a fastcon.toml without running anything: reports parse/validation errors, or the service start order.",
+        name: "forge_validate_config",
+        description: "Check a forge.toml without running anything: reports parse/validation errors, or the service start order.",
         schema: "",
         call: |a| {
             let cfg = Config::load(&file(a)?)?;
@@ -142,7 +142,7 @@ fn schema(t: &Tool) -> Value {
 }
 
 pub fn serve() -> Result<()> {
-    eprintln!("fastcon mcp: serving on stdio");
+    eprintln!("forge mcp: serving on stdio");
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -150,7 +150,7 @@ pub fn serve() -> Result<()> {
             continue;
         }
         if let Some(resp) = handle(&line) {
-            // shortcut: one request at a time, no cancellation or progress; a long fastcon_up blocks the next request.
+            // shortcut: one request at a time, no cancellation or progress; a long forge_up blocks the next request.
             writeln!(out, "{resp}")?;
             out.flush()?;
         }
@@ -178,7 +178,7 @@ fn handle(line: &str) -> Option<Value> {
             json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "fastcon", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": "forge", "version": env!("CARGO_PKG_VERSION")},
             })
         }
         "ping" => json!({}),
@@ -196,7 +196,7 @@ fn handle(line: &str) -> Option<Value> {
                 Value::Object(m) => m.clone(),
                 _ => return Some(error(id, -32602, "arguments must be an object")),
             };
-            eprintln!("fastcon mcp: {name}");
+            eprintln!("forge mcp: {name}");
             let (text, is_error) = (tool.call)(&args).unwrap_or_else(|e| (format!("{e:#}"), true));
             json!({"content": [{"type": "text", "text": text}], "isError": is_error})
         }
@@ -209,7 +209,7 @@ fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-// --- arguments, validated here so nothing reaches fastcon's argv as a flag by accident ---
+// --- arguments, validated here so nothing reaches forge's argv as a flag by accident ---
 
 fn strings(a: &Args, key: &str) -> Result<Vec<String>> {
     match a.get(key) {
@@ -257,7 +257,7 @@ fn timeout(a: &Args, default: u64) -> Result<Duration> {
 
 /// The services file, made absolute: it must exist.
 fn file(a: &Args) -> Result<PathBuf> {
-    let f = opt_str(a, "file")?.unwrap_or("fastcon.toml");
+    let f = opt_str(a, "file")?.unwrap_or("forge.toml");
     fs::canonicalize(f).with_context(|| format!("services file {f}"))
 }
 
@@ -306,7 +306,7 @@ fn build_tool(a: &Args) -> Result<Reply> {
     run(&argv, timeout(a, 1800)?)
 }
 
-/// Where fastcon_up sends the controller's output; `fastcon down` removes it with the project state.
+/// Where forge_up sends the controller's output; `forge down` removes it with the project state.
 fn log_path(file: &Path) -> Result<PathBuf> {
     let (_, project) = crate::orch::project(file)?;
     Ok(crate::orch::state_dir(&project).join("mcp-up.log"))
@@ -333,19 +333,19 @@ fn up_tool(a: &Args) -> Result<Reply> {
     let deadline = Instant::now() + wait;
     loop {
         if let Ok(status) = exited.try_recv() {
-            return Ok((format!("fastcon up exited ({})\n{}", status.map(|s| s.to_string()).unwrap_or_default(), tail(&log, 50)), true));
+            return Ok((format!("forge up exited ({})\n{}", status.map(|s| s.to_string()).unwrap_or_default(), tail(&log, 50)), true));
         }
-        let (_, ps) = fastcon(&["ps".into(), format!("--file={}", file.display())], Duration::from_secs(10))?;
+        let (_, ps) = forge(&["ps".into(), format!("--file={}", file.display())], Duration::from_secs(10))?;
         let ready = ready(&cfg, &ps);
         if ready || Instant::now() > deadline {
-            let note = if ready { "" } else { "\nnot all replicas healthy yet; the project is still running (fastcon_down stops it)" };
+            let note = if ready { "" } else { "\nnot all replicas healthy yet; the project is still running (forge_down stops it)" };
             return Ok((format!("{ps}{note}\n--- log tail ---\n{}", tail(&log, 30)), !ready));
         }
         thread::sleep(Duration::from_secs(1));
     }
 }
 
-/// Does `fastcon ps` output show a live controller and every wanted replica healthy on the current spec?
+/// Does `forge ps` output show a live controller and every wanted replica healthy on the current spec?
 fn ready(cfg: &Config, ps: &str) -> bool {
     if !ps.lines().next().is_some_and(|l| l.ends_with(')') && l.contains(" running (")) {
         return false;
@@ -357,7 +357,7 @@ fn ready(cfg: &Config, ps: &str) -> bool {
 fn logs_tool(a: &Args) -> Result<Reply> {
     let log = log_path(&file(a)?)?;
     if !log.exists() {
-        bail!("no log at {}: start the project with fastcon_up first", log.display());
+        bail!("no log at {}: start the project with forge_up first", log.display());
     }
     Ok((tail(&log, int(a, "lines", 5000)?.unwrap_or(100) as usize), false))
 }
@@ -377,9 +377,9 @@ fn cut(b: &[u8]) -> String {
     }
 }
 
-/// Run fastcon and turn its exit code and output into a reply.
+/// Run forge and turn its exit code and output into a reply.
 fn run(argv: &[String], timeout: Duration) -> Result<Reply> {
-    let (code, out) = fastcon(argv, timeout)?;
+    let (code, out) = forge(argv, timeout)?;
     Ok(match code {
         Some(c) => (format!("{out}\n[exit code {c}]"), c != 0),
         None => (format!("{out}\n[killed: still running after {}s]", timeout.as_secs()), true),
@@ -387,7 +387,7 @@ fn run(argv: &[String], timeout: Duration) -> Result<Reply> {
 }
 
 /// This binary with `argv`, stdout and stderr interleaved; exit code (128+signal if killed), None on timeout.
-fn fastcon(argv: &[String], timeout: Duration) -> Result<(Option<i32>, String)> {
+fn forge(argv: &[String], timeout: Duration) -> Result<(Option<i32>, String)> {
     let (mut r, w) = std::io::pipe()?;
     let mut child = Command::new(std::env::current_exe()?)
         .args(argv)
@@ -449,7 +449,7 @@ mod tests {
         let r = call(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}));
         assert_eq!(r["id"], 1);
         assert_eq!(r["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(r["result"]["serverInfo"]["name"], "fastcon");
+        assert_eq!(r["result"]["serverInfo"]["name"], "forge");
         assert!(r["result"]["capabilities"]["tools"].is_object());
         let r = call(json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}}));
         assert_eq!(r["result"]["protocolVersion"], VERSIONS[0]);
@@ -470,7 +470,7 @@ mod tests {
                 assert!(s["properties"][req.as_str().unwrap()].is_object(), "{} requires an unknown property", t["name"]);
             }
         }
-        assert!(tools.iter().any(|t| t["name"] == "fastcon_validate_config"));
+        assert!(tools.iter().any(|t| t["name"] == "forge_validate_config"));
     }
 
     #[test]
@@ -486,33 +486,33 @@ mod tests {
     fn bad_arguments_are_tool_errors() {
         let call_tool = |name: &str, args: Value| call(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}))["result"].clone();
         for (name, args) in [
-            ("fastcon_run", json!({"image": "--privileged", "cmd": ["sh"]})),
-            ("fastcon_run", json!({"cmd": ["sh"]})),
-            ("fastcon_run", json!({"image": "alpine", "volumes": ["rel/dir:/x"]})),
-            ("fastcon_run", json!({"image": "alpine", "env": {"A=B": "c"}})),
-            ("fastcon_exec", json!({"service": "web", "cmd": []})),
-            ("fastcon_build", json!({"remote_cache": "file:///etc"})),
-            ("fastcon_down", json!({"file": "/no/such/fastcon.toml"})),
-            ("fastcon_pull", json!({"image": "alpine", "timeout": 0})),
+            ("forge_run", json!({"image": "--privileged", "cmd": ["sh"]})),
+            ("forge_run", json!({"cmd": ["sh"]})),
+            ("forge_run", json!({"image": "alpine", "volumes": ["rel/dir:/x"]})),
+            ("forge_run", json!({"image": "alpine", "env": {"A=B": "c"}})),
+            ("forge_exec", json!({"service": "web", "cmd": []})),
+            ("forge_build", json!({"remote_cache": "file:///etc"})),
+            ("forge_down", json!({"file": "/no/such/forge.toml"})),
+            ("forge_pull", json!({"image": "alpine", "timeout": 0})),
         ] {
             let r = call_tool(name, args.clone());
             assert_eq!(r["isError"], true, "{name} {args}");
         }
-        let dir = std::env::temp_dir().join(format!("fastcon-mcp-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("forge-mcp-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("fastcon.toml");
+        let f = dir.join("forge.toml");
         fs::write(&f, "[services.a]\nimage='x'\ndepends_on=['b']\n[services.b]\nimage='y'\n").unwrap();
-        let r = call_tool("fastcon_validate_config", json!({"file": f}));
+        let r = call_tool("forge_validate_config", json!({"file": f}));
         assert_eq!((r["isError"].clone(), r["content"][0]["text"].clone()), (json!(false), json!("ok: 2 services; start order: b, a")));
         fs::write(&f, "[services.a]\n").unwrap();
-        assert_eq!(call_tool("fastcon_validate_config", json!({"file": f}))["isError"], true);
+        assert_eq!(call_tool("forge_validate_config", json!({"file": f}))["isError"], true);
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn reads_readiness_from_ps() {
         let cfg = Config::parse("[services.cache]\nimage='r'\n[services.api]\nimage='a'\nreplicas=2\n").unwrap();
-        let head = "project demo: controller pid 42 running (/x/fastcon.toml)\nSERVICE WANT REPLICA PID STATE SPEC PORTS\n";
+        let head = "project demo: controller pid 42 running (/x/forge.toml)\nSERVICE WANT REPLICA PID STATE SPEC PORTS\n";
         let ps = |rows: &str| format!("{head}{rows}");
         let cache = "cache 1 cache-1 10 healthy abc\n";
         let api = |n, s| format!("api 2 api-{n} 1{n} {s} def 127.0.0.1:1\n");
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn tails_and_cuts() {
-        let dir = std::env::temp_dir().join(format!("fastcon-mcp-tail-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("forge-mcp-tail-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("log");
         fs::write(&f, "a\nb\nc\n").unwrap();

@@ -1,8 +1,8 @@
-//! The project network. A `fastcon net` holder owns its namespaces; this side keeps the containers'
+//! The project network. A `forge net` holder owns its namespaces; this side keeps the containers'
 //! /etc/hosts and the holder's firewall in step with the running containers, answers their DNS, and
 //! relays their internet TCP: all of it with pasta missing, only for `egress`-restricted services with it.
 //!
-//! Each container hangs off the holder on its own veth (`fc<pid of its fastcon run>`), so every packet,
+//! Each container hangs off the holder on its own veth (`fc<pid of its forge run>`), so every packet,
 //! container to container included, passes the holder's nftables ruleset, which we regenerate whole.
 
 use super::{alive, state_dir};
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 const PROJECT_NET: &str = "10.88.0.0/16";
 
-/// A service's network rules, from fastcon.toml. The default (a service we no longer know) is closed.
+/// A service's network rules, from forge.toml. The default (a service we no longer know) is closed.
 #[derive(Clone, Default)]
 pub struct Policy {
     pub internet: bool,
@@ -43,7 +43,7 @@ impl Policy {
 pub struct Member {
     pub name: String,
     pub service: String,
-    /// Pid of its `fastcon run`, which names its link: `fc<pid>`.
+    /// Pid of its `forge run`, which names its link: `fc<pid>`.
     pub run_pid: u32,
     pub addr: Ipv4Addr,
     /// Listed under its service's name in /etc/hosts (healthy and not stopping).
@@ -96,10 +96,10 @@ impl Net {
             rules_text: String::new(),
             peers: Arc::default(),
         };
-        if std::env::var_os("FASTCON_NO_PASTA").is_none() {
+        if std::env::var_os("FORGE_NO_PASTA").is_none() {
             net.pasta = start_pasta(net.holder.id(), &dir.join(format!("{kind}.pasta.pid")));
         }
-        eprintln!("fastcon: internet via {}", if net.pasta.is_some() { "pasta" } else { "the built-in relay (TCP and DNS only)" });
+        eprintln!("forge: internet via {}", if net.pasta.is_some() { "pasta" } else { "the built-in relay (TCP and DNS only)" });
         fs::write(&net.resolv, format!("nameserver {GATEWAY}\n"))?;
         net.update(&[], &BTreeMap::new())?; // firewall up before the first container
         let peers = net.peers.clone();
@@ -221,7 +221,7 @@ fn start_pasta(holder: u32, pidfile: &std::path::Path) -> Option<u32> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Ok(s) if s.success() => fs::read_to_string(pidfile).ok()?.trim().parse().ok(),
         other => {
-            eprintln!("fastcon: pasta failed ({other:?}); using the built-in relay");
+            eprintln!("forge: pasta failed ({other:?}); using the built-in relay");
             None
         }
     }
@@ -234,7 +234,7 @@ fn ruleset(members: &[(&Member, &Policy)], pasta: bool) -> String {
     let direct = addrs(&|_, p| pasta && p.internet && p.egress.is_empty());
     let relayed = addrs(&|_, p| p.internet && !(pasta && p.egress.is_empty()));
 
-    let mut r = String::from("table inet fastcon\ndelete table inet fastcon\ntable inet fastcon {\n");
+    let mut r = String::from("table inet forge\ndelete table inet forge\ntable inet forge {\n");
     // Each link may only send from its own address: no posing as another service.
     r += " chain guard {\n  type filter hook prerouting priority raw;\n";
     for (m, _) in members {
@@ -296,7 +296,7 @@ fn serve_relay(listener: TcpListener, peers: Peers) {
                     }
                 }
                 Some((name, false)) => {
-                    eprintln!("fastcon: egress denied: {name} -> {dst}");
+                    eprintln!("forge: egress denied: {name} -> {dst}");
                     // We accepted before we could check: reset rather than close, so it reads as refused, not an empty reply.
                     let _ = nix::sys::socket::setsockopt(&conn, sockopt::Linger, &libc::linger { l_onoff: 1, l_linger: 0 });
                 }

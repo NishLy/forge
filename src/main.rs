@@ -35,7 +35,7 @@ enum Cmd {
     /// Run a command in a container.
     Run {
         /// Container hostname (Linux) / AppContainer profile name (Windows).
-        #[arg(long, default_value = "fastcon")]
+        #[arg(long, default_value = "forge")]
         name: String,
         /// Mount a host path: HOST:CONTAINER[:ro] on Linux, HOST[:ro] on Windows (grants access to that folder).
         #[arg(short, long = "volume")]
@@ -46,7 +46,7 @@ enum Cmd {
         /// Set an environment variable: KEY=VALUE.
         #[arg(short, long = "env")]
         env: Vec<String>,
-        /// Join the project network held by this `fastcon net` pid (used by `dev`/`up`). Linux only.
+        /// Join the project network held by this `forge net` pid (used by `dev`/`up`). Linux only.
         /// Without --ip, share the holder's network namespace itself (like a CRI pod's containers).
         #[arg(long)]
         net: Option<u32>,
@@ -64,9 +64,9 @@ enum Cmd {
     Net,
     /// Download (or refresh) an OCI image. Linux only for now.
     Pull { image: String },
-    /// Package a rootfs dir, or a fastcon.toml service (built first), as a one-layer OCI image and push it. Linux only.
+    /// Package a rootfs dir, or a forge.toml service (built first), as a one-layer OCI image and push it. Linux only.
     Push {
-        #[arg(short, long, default_value = "fastcon.toml")]
+        #[arg(short, long, default_value = "forge.toml")]
         file: PathBuf,
         /// Push this service of FILE, with its cmd and env, instead of a SOURCE dir.
         #[arg(long)]
@@ -75,12 +75,12 @@ enum Cmd {
         #[arg(required = true, num_args = 1..=2, value_names = ["SOURCE", "REF"])]
         args: Vec<String>,
     },
-    /// Run a host command as root of fastcon's user namespace (e.g. `rm -rf` image files owned by subuids). Linux only.
+    /// Run a host command as root of forge's user namespace (e.g. `rm -rf` image files owned by subuids). Linux only.
     Unshare {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Incrementally build a project (steps from fastcon.build.toml or detected Cargo/npm/Python/Go files).
+    /// Incrementally build a project (steps from forge.build.toml or detected Cargo/npm/Python/Go files).
     Build {
         #[arg(default_value = ".")]
         dir: PathBuf,
@@ -88,10 +88,10 @@ enum Cmd {
         #[arg(short, long)]
         jobs: Option<usize>,
         /// Shared HTTP cache in the bazel-remote layout, e.g. http://cache:8080. Linux only for now.
-        /// Bearer token: set FASTCON_REMOTE_TOKEN.
+        /// Bearer token: set FORGE_REMOTE_TOKEN.
         #[arg(long)]
         remote_cache: Option<String>,
-        /// Run uncached steps on a `fastcon cache serve --exec` worker at URL, which is also the remote cache. Linux only for now.
+        /// Run uncached steps on a `forge cache serve --exec` worker at URL, which is also the remote cache. Linux only for now.
         #[arg(long, conflicts_with = "remote_cache")]
         remote_exec: Option<String>,
     },
@@ -100,9 +100,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: CacheCmd,
     },
-    /// Run fastcon.toml's services in the foreground: dependency order, merged logs, hot reload. Linux only for now.
+    /// Run forge.toml's services in the foreground: dependency order, merged logs, hot reload. Linux only for now.
     Dev {
-        #[arg(short, long, default_value = "fastcon.toml")]
+        #[arg(short, long, default_value = "forge.toml")]
         file: PathBuf,
         /// Show only this service's logs.
         #[arg(long)]
@@ -111,36 +111,36 @@ enum Cmd {
         #[arg(long)]
         debug: Option<String>,
     },
-    /// Run a command inside a service started by `fastcon dev`. Linux only.
+    /// Run a command inside a service started by `forge dev`. Linux only.
     Exec {
         service: String,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Start the services in a fastcon.toml and keep them running, in the foreground, until Ctrl-C. Linux only.
+    /// Start the services in a forge.toml and keep them running, in the foreground, until Ctrl-C. Linux only.
     Up {
-        #[arg(short, long, default_value = "fastcon.toml")]
+        #[arg(short, long, default_value = "forge.toml")]
         file: PathBuf,
     },
-    /// Show the replicas of a project started with `fastcon up`. Linux only.
+    /// Show the replicas of a project started with `forge up`. Linux only.
     Ps {
-        #[arg(short, long, default_value = "fastcon.toml")]
+        #[arg(short, long, default_value = "forge.toml")]
         file: PathBuf,
     },
-    /// Deploy fastcon.toml to a Kubernetes cluster: render manifests, apply, track rollouts. Linux only.
+    /// Deploy forge.toml to a Kubernetes cluster: render manifests, apply, track rollouts. Linux only.
     K8s {
         #[command(subcommand)]
         cmd: k8s::Cmd,
     },
     /// Stop a project's replicas; named volumes are kept unless --volumes. Linux only.
     Down {
-        #[arg(short, long, default_value = "fastcon.toml")]
+        #[arg(short, long, default_value = "forge.toml")]
         file: PathBuf,
         /// Also delete the project's named volumes.
         #[arg(long)]
         volumes: bool,
     },
-    /// Run a node agent for `fastcon cluster`: an HTTP+JSON API that runs replicas on this machine. Linux only.
+    /// Run a node agent for `forge cluster`: an HTTP+JSON API that runs replicas on this machine. Linux only.
     Agent {
         /// Address to serve on, e.g. 10.0.0.5:7700; published replica ports bind to its IP.
         #[arg(long)]
@@ -158,7 +158,7 @@ enum Cmd {
         #[arg(long)]
         memory_mb: Option<u64>,
     },
-    /// Run a fastcon.toml's services across node agents. Linux only.
+    /// Run a forge.toml's services across node agents. Linux only.
     Cluster {
         #[command(subcommand)]
         cmd: ClusterCmd,
@@ -166,14 +166,14 @@ enum Cmd {
     /// Serve the Kubernetes CRI (runtime.v1) over gRPC until killed, for a kubelet or crictl. Linux only.
     #[cfg(feature = "cri")]
     Cri {
-        /// Socket to serve on [default: unix:///run/user/$UID/fastcon/cri.sock].
+        /// Socket to serve on [default: unix:///run/user/$UID/forge/cri.sock].
         #[arg(long, value_name = "unix:///PATH")]
         listen: Option<String>,
         /// Internal: run one CRI container from this JSON, as the server's child.
         #[arg(long, hide = true)]
         launch: Option<String>,
     },
-    /// Serve fastcon's commands as Model Context Protocol tools over stdio, for Claude and other MCP clients. Linux only.
+    /// Serve forge's commands as Model Context Protocol tools over stdio, for Claude and other MCP clients. Linux only.
     Mcp,
 }
 
@@ -189,7 +189,7 @@ enum ClusterCmd {
 
 #[derive(clap::Args)]
 struct ClusterArgs {
-    #[arg(short, long, default_value = "fastcon.toml")]
+    #[arg(short, long, default_value = "forge.toml")]
     file: PathBuf,
     /// Agent addresses and token file.
     #[arg(long, default_value = "nodes.toml")]
@@ -198,20 +198,20 @@ struct ClusterArgs {
 
 #[derive(Subcommand)]
 enum CacheCmd {
-    /// Serve a build cache over HTTP in the bazel-remote layout, for `fastcon build --remote-cache`.
+    /// Serve a build cache over HTTP in the bazel-remote layout, for `forge build --remote-cache`.
     Serve {
         /// Address to listen on, e.g. 0.0.0.0:9090.
         #[arg(long)]
         listen: String,
         #[arg(long)]
         dir: PathBuf,
-        /// Require `Authorization: Bearer <token>` with the token in this file (clients set FASTCON_REMOTE_TOKEN).
+        /// Require `Authorization: Bearer <token>` with the token in this file (clients set FORGE_REMOTE_TOKEN).
         #[arg(long)]
         token_file: Option<PathBuf>,
         /// Evict least recently used objects above this size.
         #[arg(long)]
         max_size_mb: Option<u64>,
-        /// Also run build steps for `fastcon build --remote-exec`. They run as this user on this host, so this
+        /// Also run build steps for `forge build --remote-exec`. They run as this user on this host, so this
         /// needs --token-file: anyone holding the token can run any command here.
         #[arg(long)]
         exec: bool,

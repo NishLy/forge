@@ -358,37 +358,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fastcon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "clap",
- "flate2",
- "hyper-util",
- "libc",
- "nix",
- "notify",
- "prost",
- "protox",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tiny_http",
- "tokio",
- "tokio-stream",
- "toml",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
- "tower",
- "ureq",
- "windows-sys 0.101.0",
- "yaml_serde",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -438,6 +407,37 @@ name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
+
+[[package]]
+name = "forge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "flate2",
+ "hyper-util",
+ "libc",
+ "nix",
+ "notify",
+ "prost",
+ "protox",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tiny_http",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
+ "ureq",
+ "windows-sys 0.101.0",
+ "yaml_serde",
+]
 
 [[package]]
 name = "futures-channel"

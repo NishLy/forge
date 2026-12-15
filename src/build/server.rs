@@ -1,4 +1,4 @@
-//! `fastcon cache serve`: the shared build cache over HTTP in the bazel-remote layout the client speaks
+//! `forge cache serve`: the shared build cache over HTTP in the bazel-remote layout the client speaks
 //! (`GET`/`HEAD`/`PUT /cas/<sha256>` and `/ac/<key>`), and with `--exec` a remote build worker:
 //!
 //! `POST /exec` with JSON `{"key", "cmd", "env": {..}, "inputs": "<manifest>", "outputs": [..]}`, where
@@ -68,7 +68,7 @@ pub fn serve(listen: &str, dir: &Path, token_file: Option<&Path>, max_size_mb: O
     };
     let st = State::open(dir, token, max_size_mb.map(|m| m << 20), exec)?;
     let server = tiny_http::Server::http(listen).map_err(|e| anyhow::anyhow!("listen on {listen}: {e}"))?;
-    println!("fastcon cache: serving {} on http://{}{}", dir.display(), server.server_addr(), if exec { " (remote exec on)" } else { "" });
+    println!("forge cache: serving {} on http://{}{}", dir.display(), server.server_addr(), if exec { " (remote exec on)" } else { "" });
     std::thread::scope(|sc| {
         for _ in 0..THREADS {
             sc.spawn(|| {
@@ -163,7 +163,7 @@ impl State {
         res
     }
 
-    // shortcut: the step runs directly on the worker host with the worker's environment, like local steps (not in a container), upgrade to a fastcon container per action for isolation from the host.
+    // shortcut: the step runs directly on the worker host with the worker's environment, like local steps (not in a container), upgrade to a forge container per action for isolation from the host.
     fn exec(&self, body: &mut dyn Read) -> Result<Reply> {
         let mut text = String::new();
         body.take(MAX_ACTION).read_to_string(&mut text)?;

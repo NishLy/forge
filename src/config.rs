@@ -1,4 +1,4 @@
-//! `fastcon.toml`: the services file shared by `fastcon dev` (Phase 3) and local orchestration (Phase 4).
+//! `forge.toml`: the services file shared by `forge dev` (Phase 3) and local orchestration (Phase 4).
 //!
 //! ```toml
 //! [services.db]
@@ -40,13 +40,13 @@ pub struct Service {
     pub image: Option<String>,
     /// Directory to build the service from (exclusive with `image`).
     pub build: Option<String>,
-    /// Replaces the image's CMD, like `fastcon run ... -- cmd`.
+    /// Replaces the image's CMD, like `forge run ... -- cmd`.
     #[serde(default)]
     pub cmd: Vec<String>,
-    /// Same syntax as `fastcon run -p`.
+    /// Same syntax as `forge run -p`.
     #[serde(default)]
     pub ports: Vec<String>,
-    /// Same syntax as `fastcon run -v`.
+    /// Same syntax as `forge run -v`.
     #[serde(default)]
     pub volumes: Vec<String>,
     #[serde(default)]
@@ -55,13 +55,13 @@ pub struct Service {
     pub depends_on: Vec<String>,
     #[serde(default = "one")]
     pub replicas: u32,
-    /// Paths whose changes trigger a rebuild/restart in `fastcon dev`.
+    /// Paths whose changes trigger a rebuild/restart in `forge dev`.
     #[serde(default)]
     pub watch: Vec<String>,
     pub health: Option<Health>,
-    /// CPU limit per replica in cores (`fastcon up`, needs cgroup v2 delegation).
+    /// CPU limit per replica in cores (`forge up`, needs cgroup v2 delegation).
     pub cpus: Option<f64>,
-    /// Memory limit per replica in MiB (`fastcon up`, needs cgroup v2 delegation).
+    /// Memory limit per replica in MiB (`forge up`, needs cgroup v2 delegation).
     pub memory_mb: Option<u64>,
     /// Outbound internet access; off still leaves the project network.
     #[serde(default = "yes")]

@@ -1,4 +1,4 @@
-//! `fastcon cluster up|ps|down`: `fastcon up` across node agents (agent.rs). The same reconcile
+//! `forge cluster up|ps|down`: `forge up` across node agents (agent.rs). The same reconcile
 //! loop and planner (plan.rs); replicas are placed by [`schedule`] and started over HTTP, and
 //! published ports are load-balanced by this controller to each replica's `agent-host:port`.
 //!
@@ -208,7 +208,7 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
     };
     c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
     c.load()?;
-    println!("fastcon: project {} up on {} nodes; Ctrl-C (or `fastcon cluster down`) stops it", c.project, c.nodes.len());
+    println!("forge: project {} up on {} nodes; Ctrl-C (or `forge cluster down`) stops it", c.project, c.nodes.len());
     while !STOP.load(Ordering::Relaxed) {
         c.poll();
         c.reload_if_changed();
@@ -287,8 +287,8 @@ impl Ctl {
         }
         self.mtime = m;
         match self.load() {
-            Ok(()) => println!("fastcon: reloaded {}", self.file.display()),
-            Err(e) => eprintln!("fastcon: {e:#}; keeping the previous config"),
+            Ok(()) => println!("forge: reloaded {}", self.file.display()),
+            Err(e) => eprintln!("forge: {e:#}; keeping the previous config"),
         }
     }
 
@@ -305,7 +305,7 @@ impl Ctl {
                     if n.state == NodeState::Up && now - n.last_ok > LOST_AFTER {
                         n.state = NodeState::Lost;
                         let gone = self.replicas.iter().filter(|r| r.node == i).count();
-                        println!("fastcon: node {addr} lost ({e:#}); rescheduling its {gone} replicas");
+                        println!("forge: node {addr} lost ({e:#}); rescheduling its {gone} replicas");
                         self.replicas.retain(|r| r.node != i);
                     }
                     continue;
@@ -314,7 +314,7 @@ impl Ctl {
             let n = &mut self.nodes[i];
             let returning = n.state == NodeState::Lost;
             if n.state != NodeState::Up {
-                println!("fastcon: node {} ({addr}) {}", info.name, if returning { "is back" } else { "up" });
+                println!("forge: node {} ({addr}) {}", info.name, if returning { "is back" } else { "up" });
             }
             (n.state, n.last_ok, n.info, n.names) = (NodeState::Up, now, Some(info), list.iter().map(|r| r.req.name.clone()).collect());
 
@@ -325,11 +325,11 @@ impl Ctl {
                     return true;
                 }
                 match (r.stopping, svcs.get_mut(&r.service)) {
-                    (Some(_), _) => println!("fastcon: {} stopped", r.name),
+                    (Some(_), _) => println!("forge: {} stopped", r.name),
                     (None, Some(s)) => {
                         s.fails += 1;
                         s.next_start = now + plan::backoff(s.fails);
-                        println!("fastcon: {} on {addr} exited; restarting in {:?}", r.name, plan::backoff(s.fails));
+                        println!("forge: {} on {addr} exited; restarting in {:?}", r.name, plan::backoff(s.fails));
                     }
                     (None, None) => {}
                 }
@@ -343,17 +343,17 @@ impl Ctl {
                 };
                 if let Some(r) = self.replicas.iter_mut().find(|r| r.node == i && r.name == a.req.name) {
                     if r.stopping.is_none() && r.health != health {
-                        println!("fastcon: {} {}", r.name, a.health);
+                        println!("forge: {} {}", r.name, a.health);
                         r.health = health;
                     }
                     r.published = a.published;
                 } else if returning {
-                    println!("fastcon: stopping stray {} on returning node {addr}", a.req.name);
+                    println!("forge: stopping stray {} on returning node {addr}", a.req.name);
                     let _ = self.client.stop(addr, &self.project, &a.req.name);
                 } else if let Ok(hash) = u64::from_str_radix(&a.req.spec, 16) {
                     let stopping = (a.health == "stopping").then_some(now);
                     let old = if self.svcs.get(&a.req.service).is_some_and(|s| s.hash == hash) { "" } else { " (old spec)" };
-                    println!("fastcon: adopted {} on {addr} (pid {}){old}", a.req.name, a.pid);
+                    println!("forge: adopted {} on {addr} (pid {}){old}", a.req.name, a.pid);
                     self.replicas.push(Replica { id: self.next_id, node: i, name: a.req.name, service: a.req.service, hash, health, published: a.published, stopping, deleted: stopping.is_some() });
                     self.next_id += 1;
                 }
@@ -377,7 +377,7 @@ impl Ctl {
             match a {
                 Action::Start { service, hash } => {
                     if let Err(e) = self.start(&service, hash) {
-                        eprintln!("fastcon: start {service}: {e:#}");
+                        eprintln!("forge: start {service}: {e:#}");
                         let s = self.svcs.get_mut(&service).unwrap();
                         s.fails += 1;
                         s.next_start = now + plan::backoff(s.fails);
@@ -392,7 +392,7 @@ impl Ctl {
                     }
                 }
                 Action::Abort { service, hash } => {
-                    println!("fastcon: rollout of {service} aborted: the new spec never became healthy; keeping the old replicas");
+                    println!("forge: rollout of {service} aborted: the new spec never became healthy; keeping the old replicas");
                     self.svcs.get_mut(&service).unwrap().aborted = Some(hash);
                 }
             }
@@ -401,7 +401,7 @@ impl Ctl {
         for r in self.replicas.iter_mut().filter(|r| !r.deleted && r.stopping.is_some_and(|s| now - s >= DRAIN)) {
             match self.client.stop(self.nodes[r.node].addr, &self.project, &r.name) {
                 Ok(()) => r.deleted = true,
-                Err(e) => eprintln!("fastcon: stop {}: {e:#}", r.name),
+                Err(e) => eprintln!("forge: stop {}: {e:#}", r.name),
             }
         }
         for (addr, b) in &self.proxies {
@@ -434,9 +434,9 @@ impl Ctl {
             })
             .collect();
         let i = schedule(&loads, req.cpus, req.memory_mb).with_context(|| format!("no node has room for {} cpus, {} MiB", req.cpus, req.memory_mb))?;
-        // shortcut: blocks the loop (heartbeats too) while the agent pulls a new image; pre-pull with `fastcon pull` on each node for big images.
+        // shortcut: blocks the loop (heartbeats too) while the agent pulls a new image; pre-pull with `forge pull` on each node for big images.
         let a: AgentRep = self.client.call("POST", self.nodes[i].addr, "/replicas", Some(&req))?;
-        println!("fastcon: {} starting on {} (pid {})", a.req.name, self.nodes[i].addr, a.pid);
+        println!("forge: {} starting on {} (pid {})", a.req.name, self.nodes[i].addr, a.pid);
         // Count it now: the next start in this pass must see it.
         let info = self.nodes[i].info.as_mut().unwrap();
         (info.used_cpus, info.used_memory_mb, info.replicas) = (info.used_cpus + req.cpus, info.used_memory_mb + req.memory_mb, info.replicas + 1);
@@ -457,13 +457,13 @@ impl Ctl {
         let tmp = dir.join("state.json.tmp");
         let res = serde_json::to_vec_pretty(&st).map_err(std::io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, dir.join("state.json")));
         if let Err(e) = res {
-            eprintln!("fastcon: write state: {e}");
+            eprintln!("forge: write state: {e}");
         }
     }
 
     /// Stop dependents before their dependencies, each service fully before the next.
     fn shutdown(&mut self) {
-        println!("fastcon: stopping project {}", self.project);
+        println!("forge: stopping project {}", self.project);
         let mut order: Vec<String> = self.order.iter().rev().cloned().collect();
         order.extend(self.replicas.iter().map(|r| r.service.clone()).filter(|s| !self.order.contains(s)));
         for svc in order {

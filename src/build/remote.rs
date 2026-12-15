@@ -1,6 +1,6 @@
 //! HTTP remote cache in the bazel-remote layout: `GET`/`PUT {url}/cas/<sha256>` and `{url}/ac/<key>`.
 //! With `--remote-exec`, `POST {url}/exec` runs a step on the server (see `server.rs`).
-//! A bearer token, if the server wants one, comes from `FASTCON_REMOTE_TOKEN`.
+//! A bearer token, if the server wants one, comes from `FORGE_REMOTE_TOKEN`.
 //! Every failure is a warning: the build falls back to local work and stops using the remote.
 
 use anyhow::Result;
@@ -20,7 +20,7 @@ impl Remote {
         Remote {
             base: url.trim_end_matches('/').to_string(),
             dead: AtomicBool::new(false),
-            token: std::env::var("FASTCON_REMOTE_TOKEN").ok().filter(|t| !t.is_empty()),
+            token: std::env::var("FORGE_REMOTE_TOKEN").ok().filter(|t| !t.is_empty()),
             #[cfg(target_os = "linux")]
             agent: ureq::Agent::config_builder()
                 .http_status_as_error(false)
