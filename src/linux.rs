@@ -67,9 +67,14 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
                     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
                         unsafe { signal(sig, SigHandler::SigDfl) }?; // CHILD's pid means nothing in here
                     }
-                    let threads: Vec<_> =
-                        listeners.into_iter().map(|(l, port)| std::thread::spawn(move || serve(l, port))).collect();
-                    threads.into_iter().for_each(|t| drop(t.join()));
+                    // We live in the container's netns now: dial its loopback.
+                    let ports = listeners
+                        .into_iter()
+                        .map(|(l, port)| (l, std::sync::Arc::new(move || vec![std::net::SocketAddr::from(([127u8, 0, 0, 1], port))]) as crate::fwd::Dial))
+                        .collect();
+                    if let Err(e) = crate::fwd::forward(ports) {
+                        eprintln!("fastcon: port forwarder: {e}");
+                    }
                     std::process::exit(0);
                 }
             drop(listeners);
@@ -221,17 +226,6 @@ fn ip(args: &[&str], netns: Option<&fs::File>) -> Result<()> {
         bail!("ip {}: {st}", args.join(" "));
     }
     Ok(())
-}
-
-/// Accept on the host socket and connect from inside the container's netns: we live in it now.
-fn serve(listener: TcpListener, port: u16) {
-    for conn in listener.incoming().flatten() {
-        std::thread::spawn(move || {
-            if let Ok(inner) = TcpStream::connect(("127.0.0.1", port)) {
-                splice(conn, inner);
-            }
-        });
-    }
 }
 
 /// Copy both ways until both sides are done, passing each half-close on.

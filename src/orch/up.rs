@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -589,12 +589,13 @@ fn cgroup_parent() -> Option<(PathBuf, String)> {
 
 /// Round-robin each connection to a healthy replica, skipping any that refuse (one that just died).
 fn proxy(listener: TcpListener, backends: Backends) {
-    for (n, conn) in listener.incoming().flatten().enumerate() {
-        let list = backends.lock().unwrap().clone();
-        thread::spawn(move || {
-            if let Some(up) = (0..list.len()).find_map(|i| TcpStream::connect(list[(n + i) % list.len()]).ok()) {
-                crate::linux::splice(conn, up);
-            }
-        });
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let dial = Arc::new(move || {
+        let list = backends.lock().unwrap();
+        let n = next.fetch_add(1, Ordering::Relaxed);
+        (0..list.len()).map(|i| list[(n + i) % list.len()]).collect()
+    });
+    if let Err(e) = crate::fwd::forward(vec![(listener, dial)]) {
+        eprintln!("fastcon: load balancer {e}");
     }
 }

@@ -67,11 +67,11 @@ Median of the runs; p95 or p99 where stated.
 | 1 | Time to first output of `echo hi`, p50 / p95 (n=30) | **7.6 / 8.1 ms** | 173.1 / 289.8 ms | 23× faster |
 | 2 | Cold pull `alpine:3.20`, p50 (n=3) | **5.2 s** | 8.4 s | network-bound |
 | 2 | Cold pull `redis:7.2-alpine3.20`, p50 (n=3) | 15.4 s | **14.8 s** (spread 11.0–21.7 s) | network-bound |
-| 3 | Runtime RSS for 1 idle container with 1 published port | **9.6 MiB** (1.1 MiB anon), 3 processes | 15.1 MiB (4.2 MiB anon): shim + docker-proxy | |
+| 3 | Runtime RSS for 1 idle container with 1 published port | **10.1 MiB** (1.4 MiB anon), 3 processes (9.6 / 1.1 MiB before the forwarder fix) | 15.1 MiB (4.2 MiB anon): shim + docker-proxy | |
 | 3 | Always-on daemon RSS | **0** | 169 MiB (117 MiB anon): dockerd + containerd | |
-| 4 | HTTP via published port, keep-alive, 1 client | **12,463 req/s**, p99 0.12 ms | 10,407 req/s, p99 0.15 ms | +20% |
-| 4 | HTTP via published port, keep-alive, 8 clients | **55,647 req/s**, p99 0.38 ms | 41,849 req/s, p99 0.43 ms | +33% |
-| 4 | HTTP via published port, new connection per request, 8 clients | 11,892 req/s, p99 1.49 ms | **12,721 req/s**, p99 1.29 ms | −7% |
+| 4 | HTTP via published port, keep-alive, 1 client | **12,400 req/s**, p99 0.12 ms | 10,556 req/s, p99 0.13 ms | +17% |
+| 4 | HTTP via published port, keep-alive, 8 clients | **55,386 req/s**, p99 0.35 ms | 41,166 req/s, p99 0.42 ms | +35% |
+| 4 | HTTP via published port, new connection per request, 8 clients | **16,584 req/s**, p99 1.04 ms (11,892 / 1.49 ms before the forwarder fix) | 12,477 req/s, p99 1.27 ms | +33% |
 | 5 | `examples/demo` up: all healthy and serving | **383 ms** (3,218 ms before the fix) | 2,563 ms | 6.7× faster |
 | 5 | `examples/demo` down: everything stopped | **216 ms** (1,216 ms before the fix) | 703 ms | 3.3× faster |
 | 6 | Container-to-container TCP RTT, 1 byte, p50 / p99 | **22.9 / 35.8 µs** | 26.6 / 41.2 µs | −14% |
@@ -141,14 +141,16 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
   new shim, then runc. It also creates and deletes container records, a network namespace with a veth
   on the bridge, and iptables rules. That chain costs about 300 ms on this machine, and 170 ms before
   the first output. This is the most solid result here: the spread is tight on both sides.
-- **Memory.** There is no daemon. The per-container cost is 1.1 MiB of anonymous memory. The rest of
-  the 9.6 MiB RSS is fastcon's own binary pages, shared between its 3 processes and counted 3 times.
+- **Memory.** There is no daemon. The per-container cost is 1.4 MiB of anonymous memory, 0.3 MiB more
+  since the forwarder runs 4 event loops. The rest of the 10.1 MiB RSS is fastcon's own binary pages,
+  shared between its 3 processes and counted 3 times.
   Docker pays 4.2 MiB anon per container (shim and proxy), plus about 117 MiB anon of daemons that
   stay resident.
-- **Port forwarding with keep-alive: 20–33% more throughput.** fastcon's forwarder is a process in the
-  container's network namespace. It accepts on the host socket and connects to `127.0.0.1:port`
-  inside, a plain user-space copy. docker-proxy is also a user-space copy, but it also dials across
-  the bridge to the container's IP. Neither comes near direct loopback (74.9k req/s).
+- **Port forwarding: 17–35% more throughput, with lower p99, after the forwarder fix below.**
+  fastcon's forwarder is a process in the container's network namespace. It accepts on the host
+  socket and connects to `127.0.0.1:port` inside, a plain user-space copy. docker-proxy is also a
+  user-space copy, but it also dials across the bridge to the container's IP. Neither comes near
+  direct loopback (74.9k req/s).
 - **Container-to-container latency, by 14%.** fastcon is within 1.3 µs of plain loopback. Docker's
   bridge path is about 5 µs slower; it likely pays for the netfilter hooks Docker installs on the
   bridge. That cause wasn't profiled.
@@ -160,7 +162,6 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
   buildx isn't installed here, and the legacy builder doesn't support cache mounts. The cold build
   (6.2 s against 12.6 s) is the fairer comparison: both compile everything from nothing, and Docker
   adds per-step containers, layer commits and the scratch export.
-
 - **Multi-service up and down, after the fix below.** Before the fix, fastcon was 25% and 80% slower
   than compose, because it waited on 1-second timers. Now it is 6.7× faster up and 3.3× faster down.
   To be fair to compose: most of its 2.6 s is its own health-check schedule. With `interval: 1s`, the
@@ -168,11 +169,7 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
   benchmark mirrors the demo's config literally.
 
 ### Where fastcon loses
-- **Port forwarding with a new connection per request: 7% slower, with a worse p99 (1.49 against
-  1.29 ms).** For every accepted connection, fastcon's forwarder spawns an OS thread, which connects
-  inside and then spawns a second thread for the other direction (`serve` and `splice` in
-  `src/linux.rs`). That is two thread creations per connection. docker-proxy uses goroutines. With
-  keep-alive this cost is paid once, so it doesn't show.
+
 - **Pull: no clear winner.** fastcon was faster on the small image (5.2 s against 8.4 s) and about
   equal on redis (15.4 s against 14.8 s), where Docker's spread was large (11.0–21.7 s). Both are
   dominated by Docker Hub and the network. fastcon fetches layers one at a time (`layer 1/7 …`), while
@@ -184,6 +181,46 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
 - **Filesystem.** Both runtimes are kernel overlayfs on the same disk, so read throughput is
   identical. The fsync write numbers moved by 2× from run to run under load 5 on both sides: the
   first fastcon run was 543 MB/s, later runs 1.3–1.5 GB/s. Treat them as equal.
+
+## Fixed: the port forwarder started two threads per connection
+
+Before this fix, the forwarder behind `fastcon run -p` (and `up`'s load balancer in front of it)
+spawned one OS thread for every accepted connection. That thread connected to the backend and then
+spawned a second thread for the other direction (`serve` and `splice` in `src/linux.rs`). With
+keep-alive this cost was paid once and didn't show, but with a new connection per request fastcon
+was 7% behind docker-proxy.
+
+`src/fwd.rs` replaces it with 4 epoll loops (fewer on smaller machines) over nonblocking sockets.
+- **Accepting:** every loop has the listeners in its epoll with `EPOLLEXCLUSIVE`, so a new
+  connection wakes only one loop.
+- **Connecting:** the connect to the backend is nonblocking too. `up` still falls back to the next
+  replica if one refuses.
+- **Buffering:** bytes the receiver can't take yet wait in a per-connection buffer, and reading from
+  the sender pauses until that buffer drains. A connection with nothing pending holds no buffer.
+- **Half-close:** a half-close is passed on once the data before it is through.
+
+A first version with a single loop was slower, because one thread now carried every connection:
+47.9k req/s with keep-alive and 8 clients, and 10.5k with new connections. So 4 loops it is.
+
+Old and new binaries, run alternately (old, new, old, new) with Docker as the control:
+
+| HTTP via published port, 8 clients | before (2 runs) | after (2 runs) | Docker in the same runs |
+|---|---|---|---|
+| new connection per request | 11,510 / 11,523 req/s, p99 1.45 ms | **16,010 / 16,584 req/s**, p99 1.04–1.23 ms | 11,279–12,555 req/s |
+| keep-alive | 54,088 / 54,873 req/s | 52,012 / 55,386 req/s | 37,316–41,614 req/s |
+
+New connections are 40% faster and p50 dropped from 0.65 to 0.44 ms. Keep-alive is unchanged: the
+dip to 52,012 req/s was in a round where Docker dipped too. The table above uses the second "after"
+round, whose load before the bench was 9.25. Its Docker numbers match the quiet runs, so the
+other work on the machine doesn't seem to have skewed it.
+
+`up`'s internet relay (`serve_relay` in `src/orch/net.rs`) still uses the thread pair. Its connects
+go out to the internet after an egress check, and it isn't on a published port's path.
+
+Tests: 4 new unit tests in `src/fwd.rs` cover 8 MB each way with backpressure and half-close, 64
+connections at once, skipping a refusing backend, and closing the client when nothing accepts. The
+20 checks in `examples/demo/test.sh` pass, including no failed requests while a replica dies and
+during a rolling update.
 
 ## Fixed: `fastcon up` and `down` waited on 1-second ticks
 
