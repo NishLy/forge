@@ -117,13 +117,23 @@ Docker's miss is by design: files a container creates in your folder belong to r
 ### Pulls: where forge loses, and the fix
 
 forge downloaded layers one at a time, so it was slowest on the 8-layer redis image. Branch
-`claude/parallel-pulls-f5512a` (not merged yet) downloads 3 at once. Six rounds, taking turns:
+`claude/parallel-pulls-f5512a` (commit `8b94401`, not merged yet) downloads 3 at once. Eight rounds per
+image, with all five taking turns in every round and a different one going first each time:
 
-| `redis:7.2-alpine3.20` | median | range |
+| | `redis:7.2-alpine3.20`, median (range) | `alpine:3.20`, median (range) |
 |---|---|---|
-| forge now | 8.4 s | 7.6–8.8 s |
-| forge with parallel downloads | 5.2 s | 4.7–8.4 s |
-| Docker, same rounds | 5.5 s | 5.1–7.8 s |
+| forge now | 8.6 s (7.1–10.2) | 5.5 s (3.3–8.7) |
+| forge with parallel downloads | 5.6 s (4.6–10.1) | 4.1 s (3.6–6.1) |
+| Docker | 6.5 s (5.6–7.0) | 5.1 s (4.6–6.8) |
+| Docker rootless | 6.0 s (5.0–6.6) | 4.8 s (4.7–5.1) |
+| podman | 5.7 s (5.5–8.1) | 4.8 s (3.7–5.2) |
+
+On redis, parallel downloads beat current forge in 7 of 8 rounds, by about a third. That makes forge
+level with the others, not ahead: the ranges overlap. Alpine has one layer, so parallel downloads can't
+help it, and the differences there are mostly network noise.
+
+These medians differ a little from the main table, whose pulls were 3 per engine in separate runs. Use
+this table to compare pulls.
 
 ## forge on Windows
 
