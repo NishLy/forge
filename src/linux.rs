@@ -404,8 +404,14 @@ fn ctr_path(root: &Path, ctr: &str, dir: bool) -> Result<PathBuf> {
         match p.symlink_metadata() {
             Ok(m) if m.file_type().is_symlink() => bail!("{ctr}: {} is a symlink in the image", p.display()),
             Ok(_) => {}
-            Err(_) if last && !dir => drop(fs::File::create(&p).with_context(|| format!("create {}", p.display()))?),
-            Err(_) => fs::create_dir(&p).with_context(|| format!("create {}", p.display()))?,
+            Err(_) => {
+                let made = if last && !dir { fs::File::create_new(&p).map(drop) } else { fs::create_dir(&p) };
+                match made {
+                    // Another replica sharing this rootfs created it first.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !p.is_symlink() => {}
+                    r => r.with_context(|| format!("create {}", p.display()))?,
+                }
+            }
         }
     }
     Ok(p)
@@ -481,6 +487,26 @@ fn userns_hint() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// Replicas share a rootfs dir, so several runs create the same mount points at once.
+    #[test]
+    fn concurrent_runs_create_the_same_paths() {
+        let root = std::env::temp_dir().join(format!("forge-test-race-{}", std::process::id()));
+        for i in 0..200 {
+            let root = root.join(i.to_string());
+            std::fs::create_dir_all(&root).unwrap();
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        start.wait();
+                        super::ctr_path(&root, "/etc/resolv.conf", false).unwrap();
+                    });
+                }
+            });
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn resolves_image_users() {
         let passwd = "root:x:0:0::/root:/bin/sh\nnginx:x:101:101::/var/cache/nginx:/sbin/nologin\n";
