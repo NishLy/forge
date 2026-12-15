@@ -38,6 +38,7 @@ healthy() { [ "$(rows "$1" | awk '$6 == "healthy"' | wc -l)" = "$2" ] && [ "$(ro
 pids() { rows greet | awk '{print $5}' | sort | tr '\n' ' '; }
 # Exactly 3 greet replicas, all healthy and none on spec $1 (`ps` column 7).
 rolled() { [ "$(rows greet | awk -v old="$1" '$6 == "healthy" && $7 != old' | wc -l)" = 3 ] && [ "$(rows greet | wc -l)" = 3 ]; }
+all_answer() { [ "$(for _ in $(seq 15); do curl -fs "$URL"; done | grep -o 'from greet-[0-9]*' | sort -u | wc -l)" = 3 ]; }
 not_on() { ! rows greet | grep -q "^127.0.0.1:$1 "; }
 gone() { for p in "$@"; do kill -0 "$p" 2>/dev/null && return 1; done; return 0; }
 replica_pids() { grep -o '"pid": [0-9]*' "node$1/forge/agent/state.json" | awk '{print $2}' | tail -n +2; }
@@ -73,8 +74,8 @@ check "3 greet replicas healthy" wait_until 120 healthy greet 3
 check "store healthy (redis health check)" wait_until 30 healthy store 1
 nodes=$(rows greet | awk '{print $1}' | sort -u | wc -l)
 check "greet spread over 3 nodes (saw $nodes)" [ "$nodes" = 3 ]
-seen=$(for _ in $(seq 15); do curl -fs "$URL"; done | grep -o 'from greet-[0-9]*' | sort -u | wc -l)
-check "published port answers from all 3 replicas (saw $seen)" [ "$seen" = 3 ]
+# `ps` asks the agents; the controller polls them once a second, so a replica joins the port up to a second later.
+check "published port answers from all 3 replicas" wait_until 5 all_answer
 
 echo "== node loss: kill -9 agent 2 and its replicas"
 victims=$(replica_pids 2)
