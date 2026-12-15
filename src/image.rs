@@ -26,9 +26,14 @@ pub fn data_dir() -> PathBuf {
         .join("fastcon")
 }
 
+/// Where an image reference is unpacked: `config.json` and `rootfs/`.
+pub fn dir(reference: &str) -> PathBuf {
+    data_dir().join("images").join(reference.replace(['/', ':', '@'], "_"))
+}
+
 /// Use the local copy if present, else pull.
 pub fn get(reference: &str, force_pull: bool) -> Result<Image> {
-    let dir = data_dir().join("images").join(reference.replace(['/', ':', '@'], "_"));
+    let dir = dir(reference);
     if force_pull || !dir.join("config.json").exists() {
         pull_in_userns(reference, &dir)?;
     }
