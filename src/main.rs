@@ -15,6 +15,8 @@ mod k8s;
 #[cfg(target_os = "linux")]
 mod dev;
 #[cfg(target_os = "linux")]
+mod mcp;
+#[cfg(target_os = "linux")]
 mod orch;
 mod win_native;
 
@@ -169,6 +171,8 @@ enum Cmd {
         #[arg(long, hide = true)]
         launch: Option<String>,
     },
+    /// Serve fastcon's commands as Model Context Protocol tools over stdio, for Claude and other MCP clients. Linux only.
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -328,6 +332,12 @@ fn main() -> Result<()> {
             return cri::main(listen, launch);
             #[cfg(not(target_os = "linux"))]
             bail!("cri is Linux only ({listen:?}, {launch:?})");
+        }
+        Cmd::Mcp => {
+            #[cfg(target_os = "linux")]
+            return mcp::serve();
+            #[cfg(not(target_os = "linux"))]
+            bail!("mcp is Linux only for now");
         }
         Cmd::Exec { service, cmd } => {
             #[cfg(target_os = "linux")]
