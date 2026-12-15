@@ -64,6 +64,7 @@ mod imp {
     use windows_sys::Win32::Security::Authorization::*;
     use windows_sys::Win32::Security::Isolation::*;
     use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::System::Threading::*;
 
@@ -100,6 +101,12 @@ mod imp {
                 bail!("CreateAppContainerProfile: 0x{hr:08x}");
             }
             let result = run_in(spec, sid);
+            // shortcut: this also cuts off another running container with the same name, and a killed forge skips it; upgrade to a per-run profile.
+            for dir in std::iter::once(&spec.root).chain(spec.volumes.iter().map(|v| &v.host)) {
+                if let Err(e) = set_access(dir, sid, REVOKE_ACCESS, 0) {
+                    eprintln!("warning: container {:?} keeps its access to {}: {e:#}", spec.name, dir.display());
+                }
+            }
             FreeSid(sid);
             result
         }
@@ -119,9 +126,9 @@ mod imp {
                 let Some((k, v)) = e.split_once('=').filter(|(k, _)| !k.is_empty()) else { bail!("env {e:?}: want KEY=VALUE") };
                 std::env::set_var(k, v);
             }
-            grant_folder(&spec.root, sid, GENERIC_ALL)?;
+            set_access(&spec.root, sid, SET_ACCESS, GENERIC_ALL)?;
             for v in &spec.volumes {
-                grant_folder(&v.host, sid, if v.ro { GENERIC_READ | GENERIC_EXECUTE } else { GENERIC_ALL })?;
+                set_access(&v.host, sid, SET_ACCESS, if v.ro { GENERIC_READ | GENERIC_EXECUTE } else { GENERIC_ALL })?;
             }
 
             // No capabilities: no network, no user libraries, nothing but what ACLs grant.
@@ -187,6 +194,8 @@ mod imp {
                 bail!("job object: {e}");
             }
 
+            // Ctrl-C ends the container, not forge, which still has to remove the folder access. Set only now: children inherit it.
+            SetConsoleCtrlHandler(None, 1);
             ResumeThread(thread.0);
             WaitForSingleObject(process.0, INFINITE);
             let mut code = 0u32;
@@ -195,8 +204,8 @@ mod imp {
         }
     }
 
-    /// Add an inheritable ACE (persistent: the folder keeps it after the run) for the AppContainer SID on the root folder.
-    unsafe fn grant_folder(root: &std::path::Path, sid: PSID, access: u32) -> Result<()> {
+    /// Replace (SET_ACCESS) or remove (REVOKE_ACCESS) the AppContainer SID's inheritable ACE on a folder.
+    unsafe fn set_access(root: &std::path::Path, sid: PSID, mode: ACCESS_MODE, access: u32) -> Result<()> {
         unsafe {
             let path = wide(root);
             let mut old: *mut ACL = null_mut();
@@ -207,7 +216,7 @@ mod imp {
             }
             let ea = EXPLICIT_ACCESS_W {
                 grfAccessPermissions: access,
-                grfAccessMode: SET_ACCESS, // not GRANT_ACCESS: that keeps an earlier run's write access when the folder is now `:ro`
+                grfAccessMode: mode, // never GRANT_ACCESS: that keeps a killed run's write access when the folder is now `:ro`
                 grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
                 Trustee: TRUSTEE_W {
                     pMultipleTrustee: null_mut(),
