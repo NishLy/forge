@@ -2,6 +2,16 @@
 //! (kill-on-close, so the container never outlives forge: no daemon).
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::path::Path;
+
+/// `canonicalize` returns `\\?\C:\dir` on Windows; cmd.exe rejects that as a working directory and runs in C:\Windows.
+fn plain_path(p: &Path) -> &Path {
+    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(s) if s.as_bytes().get(1) == Some(&b':') => Path::new(s),
+        _ => p,
+    }
+}
+
 /// Quote one argument per the MSVC CommandLineToArgvW rules.
 fn quote_arg(arg: &str, out: &mut String) {
     if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
@@ -104,6 +114,11 @@ mod imp {
             if spec.net.is_some() {
                 bail!("--net is not supported for Windows-native containers");
             }
+            // Set on forge itself, not passed as a block: CreateProcessW then still points TEMP at the AppContainer's own folder.
+            for e in &spec.env {
+                let Some((k, v)) = e.split_once('=').filter(|(k, _)| !k.is_empty()) else { bail!("env {e:?}: want KEY=VALUE") };
+                std::env::set_var(k, v);
+            }
             grant_folder(&spec.root, sid, GENERIC_ALL)?;
             for v in &spec.volumes {
                 grant_folder(&v.host, sid, if v.ro { GENERIC_READ | GENERIC_EXECUTE } else { GENERIC_ALL })?;
@@ -135,7 +150,7 @@ mod imp {
             si.lpAttributeList = list;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut cmdline = wide(super::command_line(&spec.cmd));
-            let cwd = wide(&spec.root);
+            let cwd = wide(super::plain_path(&spec.root));
             let created = CreateProcessW(
                 null(),
                 cmdline.as_mut_ptr(),
@@ -192,7 +207,7 @@ mod imp {
             }
             let ea = EXPLICIT_ACCESS_W {
                 grfAccessPermissions: access,
-                grfAccessMode: GRANT_ACCESS,
+                grfAccessMode: SET_ACCESS, // not GRANT_ACCESS: that keeps an earlier run's write access when the folder is now `:ro`
                 grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
                 Trustee: TRUSTEE_W {
                     pMultipleTrustee: null_mut(),
@@ -220,6 +235,13 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_path_strips_only_drive_prefixes() {
+        for (p, want) in [(r"\\?\C:\a b", r"C:\a b"), (r"\\?\UNC\srv\share", r"\\?\UNC\srv\share"), (r"C:\a", r"C:\a"), ("/a", "/a")] {
+            assert_eq!(super::plain_path(p.as_ref()), std::path::Path::new(want));
+        }
+    }
+
     #[test]
     fn quoting_round_trips_msvc_rules() {
         let args: Vec<String> = ["cmd", "/c", "a b", r#"say "hi""#, r"C:\my dir\", ""].map(String::from).into();

@@ -355,7 +355,8 @@ fn main() -> Result<()> {
         name,
         root: PathBuf::new(),
         cmd,
-        env: vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(), "HOME=/root".into()],
+        // Windows containers inherit forge's environment instead.
+        env: if cfg!(windows) { vec![] } else { vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(), "HOME=/root".into()] },
         workdir: "/".into(),
         user: String::new(),
         volumes,
