@@ -26,6 +26,9 @@ import (
 	"time"
 )
 
+// modes only some platforms have: see windows.go.
+var modes = map[string]func(args []string){}
+
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: benchtool time|serve|http|echo|rtt ...")
@@ -63,7 +66,11 @@ func main() {
 		fs.Parse(os.Args[2:])
 		rtt(*addr, *n, *warm)
 	default:
-		die(fmt.Errorf("unknown mode %q", os.Args[1]))
+		f, ok := modes[os.Args[1]]
+		if !ok {
+			die(fmt.Errorf("unknown mode %q", os.Args[1]))
+		}
+		f(os.Args[2:])
 	}
 }
 
