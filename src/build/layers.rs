@@ -115,6 +115,9 @@ fn digest<S: AsRef<str>>(fields: impl IntoIterator<Item = S>) -> String {
 
 /// Builds `root`'s Dockerfile; gives the image's reference and an id that changes when its content does.
 pub fn build(root: &Path, opts: &Options) -> Result<(String, String)> {
+    if let Some(t) = opts.tag.as_ref().filter(|t| !valid_name(t)) {
+        bail!("--tag {t:?}: want a name such as myapp or ghcr.io/me/app:v1");
+    }
     let dir = layers_dir();
     fs::create_dir_all(dir.join("empty"))?;
     fs::create_dir_all(dir.join("caches"))?;
@@ -166,6 +169,8 @@ impl Builder<'_> {
         let mut config = state.config();
         let id = digest(["image", &state.id, &config.to_string()]);
         config["forge_build"] = json!(id);
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
+        config["created"] = json!(image::rfc3339(now)); // not in the id: the same content is the same image
         let prefix = default_name(self.root);
         let name = self.opts.tag.clone().unwrap_or_else(|| format!("{prefix}:{}", &id[..12]));
         let dest = image::dir(&name);
@@ -631,6 +636,11 @@ fn absolute(workdir: &str, path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
+/// The name becomes a directory's, so it must not be one like `..`.
+fn valid_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.ends_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-/:".contains(c))
+}
+
 fn short(label: &str) -> String {
     let one_line = label.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() > 100 { format!("{}…", one_line.chars().take(99).collect::<String>()) } else { one_line }
@@ -729,6 +739,12 @@ mod tests {
         assert!(pairs("A=1 B", &var).is_err());
         assert_eq!(command("[\"a\", \"b\"]"), ["a", "b"]);
         assert_eq!(command("[ -f x ] && y"), ["/bin/sh", "-c", "[ -f x ] && y"]);
+    }
+
+    #[test]
+    fn checks_image_names() {
+        assert!(["a", "my-app", "ghcr.io/me/app:v1.2", "localhost:5000/x"].into_iter().all(valid_name));
+        assert!(!["", "..", "../x", "-t", "a b", "a@sha256:1", "a/"].into_iter().any(valid_name));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 export const ICONS = {
   back: 'M19 12H5M11 6l-6 6 6 6',
+  build: 'M4 20l8.5-8.5M10 7l3-3h3l5 5-2 2-1.5-1.5L14 13z',
   box: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9',
   chart: 'M4 4v16h16M8 16v-4M12 16V8M16 16v-6',
   close: 'M6 6l12 12M18 6L6 18',

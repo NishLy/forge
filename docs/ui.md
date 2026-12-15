@@ -30,7 +30,7 @@ binaries together is the safe choice.
 |---|---|
 | Containers | Start and stop projects and single services, set replica counts, restart a container, open a published port in the browser, add a `forge.toml`. |
 | A container | Logs, Exec (a real terminal), Files (browse, edit, import, export, delete), Stats, Volumes. |
-| Images | Pull, run, delete. |
+| Images | Pull, build from a Dockerfile, run, delete. |
 | Volumes | Browse and edit files, delete. |
 | Docker Hub | Search, pull, run. |
 | Settings | Theme, text size, versions. |
@@ -41,6 +41,9 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
 
 - **Run** writes a small `forge.toml` for the image (`forge create`) and starts it. **Delete** stops it and
   removes that file; its image and volumes stay.
+- **Build…** runs `forge build` on a folder with a Dockerfile and gives the image the name you choose. Steps that
+  didn't change are reused. The step it is at shows on the page and all output is in the Console. An image that
+  a running container uses can't be replaced: stop the container first. A build can't be cancelled from the app.
 - forge keeps replicas running. An image whose command ends, such as `hello-world`, is started again and
   again until you stop it. The log says "finished" for a normal end and "crashed" for any other.
 - A service's replica count set here lasts until the project stops; then the file's count applies again.

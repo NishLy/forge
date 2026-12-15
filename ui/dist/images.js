@@ -1,9 +1,11 @@
-// Local images, Docker Hub search, pulling and running.
+// Local images, Docker Hub search, pulling, building and running.
 
 import { bytes, plain, words } from './lib.js'
-import { ask, button, empty, fail, h, invoke, redraw, run, table } from './ui.js'
+import { ask, button, empty, fail, h, invoke, pickFile, redraw, run, table } from './ui.js'
 
 const pulls = new Map() // image -> forge's last progress line
+const builds = new Map() // image -> the build's last line
+let lastBuild = { dir: '', image: '', args: '' } // what the build form starts with
 let images = null
 let found = { term: '', rows: null, busy: false }
 let current = null // the view on screen, if it is one of ours
@@ -31,7 +33,23 @@ async function pull(image) {
   load()
 }
 
-const progress = () => [...pulls].map(([image, line]) => h('p', { role: 'status' }, h('strong', {}, `Pulling ${image} `), h('span', { class: 'muted' }, line)))
+async function build({ dir, image, args, fresh }) {
+  builds.set(image, 'Starting…')
+  current?.draw()
+  try {
+    await run(`build ${image}`, 'build', { dir, image, args, fresh }, line => { if (builds.has(image)) { builds.set(image, line); current?.draw() } })
+  } catch (e) {
+    fail(`Cannot build ${image}`, e)
+  }
+  builds.delete(image)
+  load()
+}
+
+const status = (what, jobs) => [...jobs].map(([image, line]) => h('p', { class: 'job', role: 'status' }, h('strong', {}, `${what} ${image} `), h('span', { class: 'muted' }, line)))
+const progress = () => [...status('Building', builds), ...status('Pulling', pulls)]
+
+const field = (control, label, hint) => h('p', {}, h('label', { for: control.id }, label), control, h('small', { class: 'muted' }, hint))
+const lines = text => text.split('\n').map(l => l.trim()).filter(Boolean)
 
 export function imagesView(app) {
   const list = h('div', { class: 'stack' })
@@ -40,7 +58,7 @@ export function imagesView(app) {
   const deleting = new Set()
 
   async function remove(i) {
-    if (!(await ask(`Delete ${i.name}?`, 'The image is removed from this computer. You can pull it again.', 'Delete'))) return
+    if (!(await ask(`Delete ${i.name}?`, 'The image is removed from this computer. You can pull or build it again.', 'Delete'))) return
     deleting.add(i.id)
     draw()
     try {
@@ -53,9 +71,9 @@ export function imagesView(app) {
   }
 
   function draw() {
-    redraw(list, [images, [...pulls], [...deleting]], () => [
+    redraw(list, [images, [...builds], [...pulls], [...deleting]], () => [
       ...progress(),
-      !images ? empty('Loading…') : !images.length ? empty('No images yet. Pull one above, or search Docker Hub.', 'layers')
+      !images ? empty('Loading…') : !images.length ? empty('No images yet. Pull one above, build one from a Dockerfile, or search Docker Hub.', 'layers')
         : table(['Name', 'Status', 'Size', 'Created', ''], images.map(i => h('tr', {},
           h('td', { class: 'wrap' }, i.name), h('td', {}, i.in_use ? 'In use' : 'Unused'), h('td', {}, bytes(i.size)),
           h('td', {}, i.created ? new Date(i.created).toLocaleDateString() : ''),
@@ -64,7 +82,7 @@ export function imagesView(app) {
             button('trash', 'Delete', { 'data-key': `delete ${i.id}`, 'aria-label': `Delete ${i.name}`, disabled: i.in_use || deleting.has(i.id), title: i.in_use ? 'Stop its containers first' : null, onclick: () => remove(i) }))))),
     ])
   }
-  const view = { el: h('div', { class: 'page' }, h('h2', {}, 'Images'), form, list), draw, close: () => { current = null } }
+  const view = { el: h('div', { class: 'page' }, h('div', { class: 'bar' }, h('h2', { class: 'grow' }, 'Images'), button('build', 'Build…', { onclick: buildDialog })), form, list), draw, close: () => { current = null } }
   current = view
   load()
   return view
@@ -91,7 +109,7 @@ export function hubView(app) {
 
   function draw() {
     const have = new Set((images ?? []).map(i => i.name.replace(/:latest$/, '')))
-    redraw(list, [found, [...pulls], [...have]], () => [
+    redraw(list, [found, [...builds], [...pulls], [...have]], () => [
       ...progress(),
       found.busy ? empty('Searching…') : !found.rows ? empty('Find an image to pull and run.', 'cloud')
         : !found.rows.length ? empty(`Nothing on Docker Hub matches “${found.term}”.`, 'search')
@@ -109,10 +127,57 @@ export function hubView(app) {
   return view
 }
 
+function buildDialog() {
+  const dir = h('input', { id: 'build-dir', required: true, pattern: '/.*', title: 'A full path, starting with /', placeholder: '/home/me/app', spellcheck: 'false' })
+  const image = h('input', { id: 'build-image', required: true, pattern: '[A-Za-z0-9]([A-Za-z0-9._\\-\\/:]*[A-Za-z0-9])?', title: 'Such as myapp or ghcr.io/me/app:v1', placeholder: 'myapp', spellcheck: 'false' })
+  const args = h('textarea', { id: 'build-args', rows: 2, placeholder: 'VERSION=1.2', spellcheck: 'false' })
+  const fresh = h('input', { id: 'build-fresh', type: 'checkbox' })
+  dir.value = lastBuild.dir
+  image.value = lastBuild.image
+  args.value = lastBuild.args
+  // The folder's name is the image's, until the user gives another.
+  const suggest = () => (dir.value.replace(/\/+$/, '').split('/').at(-1) ?? '').toLowerCase().replace(/[^a-z0-9._-]/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
+  let suggested = suggest()
+  const named = () => {
+    if (!image.value || image.value === suggested) image.value = suggest()
+    suggested = suggest()
+  }
+  dir.oninput = named
+  async function choose() {
+    try {
+      const picked = await pickFile({ title: 'Folder with a Dockerfile', directory: true, defaultPath: dir.value || undefined })
+      if (picked) { dir.value = picked; named() }
+    } catch (e) {
+      fail('Cannot open the folder picker', e)
+    }
+  }
+  const error = h('p', { class: 'notice', role: 'alert', hidden: true })
+  const box = h('dialog', { 'aria-labelledby': 'build-title', onclose: () => box.remove() },
+    h('form', { onsubmit: e => {
+      e.preventDefault()
+      const name = image.value.trim()
+      error.hidden = !builds.has(name)
+      error.textContent = `${name} is being built already.`
+      if (!error.hidden) return
+      lastBuild = { dir: dir.value, image: name, args: args.value }
+      box.close()
+      build({ ...lastBuild, args: lines(args.value), fresh: fresh.checked })
+    } },
+    h('h2', { id: 'build-title' }, 'Build an image'),
+    h('p', {}, h('label', { for: 'build-dir' }, 'Folder'), h('span', { class: 'bar' }, dir, button('folder', 'Choose…', { type: 'button', onclick: choose })), h('small', { class: 'muted' }, 'It holds the Dockerfile and the files it copies.')),
+    field(image, 'Image name', 'An image with this name is replaced.'),
+    field(args, 'Build arguments', "One per line, for the Dockerfile's ARG."),
+    h('p', {}, h('label', { class: 'check' }, fresh, 'Build without the cache'), h('small', { class: 'muted' }, 'Runs every step again, for example to get newer packages.')),
+    error,
+    h('div', { class: 'bar end' }, button('close', 'Cancel', { type: 'button', onclick: () => box.close() }), button('build', 'Build', { class: 'primary' }))))
+  document.body.append(box)
+  box.showModal()
+}
+
 function runDialog(app, image) {
-  const lines = id => box.querySelector(`#run-${id}`).value.split('\n').map(l => l.trim()).filter(Boolean)
-  const field = (id, label, hint, control) => h('p', {}, h('label', { for: `run-${id}` }, label), control, h('small', { class: 'muted' }, hint))
   const area = (id, placeholder) => h('textarea', { id: `run-${id}`, rows: 2, placeholder, spellcheck: 'false' })
+  const ports = area('ports', '127.0.0.1:8080:80'), volumes = area('volumes', 'data:/data'), env = area('env', 'KEY=value')
+  const cmd = h('input', { id: 'run-cmd', spellcheck: 'false' })
   const error = h('p', { class: 'notice', role: 'alert', hidden: true })
   const go = button('play', 'Run', { class: 'primary' })
   const name = h('input', { id: 'run-name', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9\\-]*', title: 'Letters, digits and -' })
@@ -124,7 +189,7 @@ function runDialog(app, image) {
       go.disabled = true
       try {
         const file = await run(`create ${name.value} from ${image}`, 'create', {
-          name: name.value, image, ports: lines('ports'), volumes: lines('volumes'), env: lines('env'), cmd: words(box.querySelector('#run-cmd').value),
+          name: name.value, image, ports: lines(ports.value), volumes: lines(volumes.value), env: lines(env.value), cmd: words(cmd.value),
         })
         box.close()
         app.go('containers')
@@ -138,11 +203,11 @@ function runDialog(app, image) {
       }
     } },
     h('h2', { id: 'run-title' }, `Run ${image}`),
-    field('name', 'Name', 'Letters, digits and -.', name),
-    field('ports', 'Ports', 'One per line: host port:container port. Add 127.0.0.1: in front to keep it on this computer.', area('ports', '127.0.0.1:8080:80')),
-    field('volumes', 'Volumes', 'One per line: volume name or host path, then the path in the container.', area('volumes', 'data:/data')),
-    field('env', 'Environment', 'One per line.', area('env', 'KEY=value')),
-    field('cmd', 'Command', "Leave empty for the image's own.", h('input', { id: 'run-cmd', spellcheck: 'false' })),
+    field(name, 'Name', 'Letters, digits and -.'),
+    field(ports, 'Ports', 'One per line: host port:container port. Add 127.0.0.1: in front to keep it on this computer.'),
+    field(volumes, 'Volumes', 'One per line: volume name or host path, then the path in the container.'),
+    field(env, 'Environment', 'One per line.'),
+    field(cmd, 'Command', "Leave empty for the image's own."),
     error,
     h('div', { class: 'bar end' }, button('close', 'Cancel', { type: 'button', onclick: () => box.close() }), go)))
   document.body.append(box)

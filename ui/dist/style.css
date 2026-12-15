@@ -132,6 +132,9 @@ dialog form { display: flex; flex-direction: column; gap: 12px; }
 dialog label { display: block; font-weight: 600; margin-bottom: 3px; }
 dialog textarea { resize: vertical; font-family: ui-monospace, monospace; font-size: 12px; }
 dialog small { display: block; }
+dialog label.check { display: flex; align-items: center; gap: 8px; margin: 0; }
+.check input { width: auto; accent-color: var(--accent); }
+.job { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .settings { gap: 22px; overflow: auto; }
 .settings section { display: flex; flex-direction: column; gap: 10px; }

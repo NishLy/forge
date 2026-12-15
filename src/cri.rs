@@ -197,22 +197,6 @@ fn new_id() -> String {
     format!("{:016x}{:08x}{:08x}", now(), std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
-/// RFC 3339 UTC with nanoseconds, as CRI log lines want; civil date from days after Howard Hinnant.
-fn rfc3339(ns: i64) -> String {
-    let (secs, nanos) = (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
-    let (days, sod) = (secs.div_euclid(86400), secs.rem_euclid(86400));
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{nanos:09}Z", sod / 3600, sod % 3600 / 60, sod % 60)
-}
-
 /// Copy a container stream into its log, one `<time> <stream> F <line>` record per line.
 // shortcut: lines are never split into `P` records, so one huge line is buffered whole; cap at 16 KiB if that bites.
 async fn copy_log(r: Option<impl AsyncRead + Unpin>, stream: &str, log: Option<Arc<fs::File>>) {
@@ -221,7 +205,7 @@ async fn copy_log(r: Option<impl AsyncRead + Unpin>, stream: &str, log: Option<A
     let mut line = Vec::new();
     while r.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
         if let Some(f) = &log {
-            let mut rec = format!("{} {stream} F ", rfc3339(now())).into_bytes();
+            let mut rec = format!("{} {stream} F ", image::rfc3339(now())).into_bytes();
             rec.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(&line));
             rec.push(b'\n');
             let _ = (&**f).write_all(&rec); // O_APPEND: one write per record keeps the two streams' lines whole
@@ -652,15 +636,5 @@ impl ImageService for Cri {
             }],
             ..Default::default()
         }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn formats_cri_log_times() {
-        assert_eq!(super::rfc3339(0), "1970-01-01T00:00:00.000000000Z");
-        assert_eq!(super::rfc3339(1_475_713_029_669_794_202), "2016-10-06T00:17:09.669794202Z");
-        assert_eq!(super::rfc3339(951_782_400_000_000_007), "2000-02-29T00:00:00.000000007Z");
     }
 }

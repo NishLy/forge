@@ -27,7 +27,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(term::Terminals::default())
         .invoke_handler(tauri::generate_handler![
-            about, ps, up, down, scale, restart, create, remove, logs, stats, images, pull, rmi, search, volumes, volume_rm,
+            about, ps, up, down, scale, restart, create, remove, logs, stats, images, build, pull, rmi, search, volumes, volume_rm,
             open_port, files, file_read, file_write, file_delete, file_export, file_import,
             term::term_open, term::term_write, term::term_resize, term::term_close
         ])
@@ -116,6 +116,54 @@ async fn stats() -> Reply {
 #[tauri::command]
 async fn images() -> Reply {
     forge(["images"]).await
+}
+
+/// `forge build` of a Dockerfile's folder. Everything it prints goes to the console, with its steps' output.
+#[tauri::command]
+async fn build(dir: PathBuf, image: String, args: Vec<String>, fresh: bool, console: Channel<String>) -> Reply {
+    if !dir.is_absolute() {
+        return Err("Give the folder's full path, starting with /.".into());
+    }
+    let mut a = vec!["build".to_string(), arg("tag", &image)];
+    a.extend(args.iter().map(|v| arg("build-arg", v)));
+    a.extend(fresh.then(|| "--no-cache".into()));
+    blocking(move || {
+        // One pipe for both, so a step's output stays in order.
+        let (read, write) = std::io::pipe().map_err(|e| e.to_string())?;
+        let mut cmd = command();
+        cmd.args(a).arg("--").arg(dir).stdin(Stdio::null()).stdout(write.try_clone().map_err(|e| e.to_string())?).stderr(write);
+        let mut child = cmd.spawn().map_err(not_started)?;
+        drop(cmd); // our ends of the pipe: reading would never finish
+        let mut send = |line| drop(console.send(line));
+        let error = read_build(BufReader::new(read), &mut send);
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if status.success() {
+            error.into_iter().for_each(send); // it was a step's after all
+            return Ok(String::new());
+        }
+        reply("build", Output { status, stdout: vec![], stderr: error.join("\n").into_bytes() })
+    })
+    .await
+}
+
+/// Passes lines on, except the last error and what follows it. A step may print lines like that too, so only
+/// when the output ends is it known which one is the build's own.
+fn read_build(out: impl BufRead, mut send: impl FnMut(String)) -> Vec<String> {
+    let mut error: Vec<String> = vec![];
+    for line in out.split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line).into_owned();
+        if line.starts_with("Error: ") {
+            error.drain(..).for_each(&mut send);
+            error.push(line);
+        } else if error.is_empty() || error.len() >= 20 {
+            // forge's own error is short; this was a step's.
+            error.drain(..).for_each(&mut send);
+            send(line);
+        } else {
+            error.push(line);
+        }
+    }
+    error
 }
 
 #[tauri::command]
@@ -315,4 +363,19 @@ fn reply(name: &str, out: Output) -> Reply {
     let err = String::from_utf8_lossy(&out.stderr);
     let err = err.trim().trim_start_matches("Error: ").to_string();
     Err(if err.is_empty() { format!("forge {name} failed: {}", out.status) } else { err })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tells_the_builds_error_from_a_steps() {
+        let read = |text: &str| {
+            let mut sent = vec![];
+            let error = super::read_build(text.as_bytes(), |l| sent.push(l));
+            (sent.join("|"), error.join("\n"))
+        };
+        assert_eq!(read("a\nError: npm\nb\nError: line 2\n\nCaused by:\n  x\n"), ("a|Error: npm|b".into(), "Error: line 2\n\nCaused by:\n  x".into()));
+        let many = format!("Error: tsc\n{}", "line\n".repeat(30));
+        assert_eq!(read(&many), (format!("Error: tsc{}", "|line".repeat(30)), String::new()));
+    }
 }
