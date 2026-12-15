@@ -10,16 +10,12 @@
 <script src="main.js" type="module"></script>
 
 <nav aria-label="Main">
-  <h1>Forge</h1>
+  <h1><img src="logo.svg" alt="">Forge</h1>
   <button data-view="containers" data-icon="box">Containers</button>
   <button data-view="images" data-icon="layers">Images</button>
   <button data-view="volumes" data-icon="disk">Volumes</button>
   <button data-view="hub" data-icon="cloud">Docker Hub</button>
-  <div class="themes" role="group" aria-label="Theme">
-    <button data-theme-choice="light" data-icon="light">Light</button>
-    <button data-theme-choice="dark" data-icon="dark">Dark</button>
-    <button data-theme-choice="" data-icon="system" title="Follow the desktop's setting">System</button>
-  </div>
+  <button data-view="settings" data-icon="settings">Settings</button>
 </nav>
 <main>
   <p id="ps-error" class="notice" role="alert" hidden></p>

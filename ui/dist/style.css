@@ -14,12 +14,16 @@
   color: light-dark(#1b1d21, #e8eaed);
   font: 14px/1.45 system-ui, sans-serif;
 }
+:root { --text: 12px; }
+:root[data-text="16"] { --text: 15px; }
+:root[data-text="19"] { --text: 18px; }
 :root[data-theme=light] { color-scheme: light; }
 :root[data-theme=dark] { color-scheme: dark; }
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }
 body { display: grid; grid-template-columns: 184px minmax(0, 1fr); height: 100vh; }
-h1 { font-size: 16px; padding: 4px 10px 10px; }
+h1 { display: flex; align-items: center; gap: 9px; font-size: 16px; padding: 0 6px 12px; }
+h1 img { width: 28px; height: 28px; }
 h2 { font-size: 18px; overflow-wrap: anywhere; }
 h3 { font-size: 13px; font-weight: 600; color: var(--muted); }
 button, input, textarea { font: inherit; }
@@ -51,9 +55,8 @@ input, textarea { width: 100%; padding: 6px 9px; border: 1px solid var(--line); 
 body > nav { display: flex; flex-direction: column; gap: 4px; padding: 14px 10px; background: var(--side); border-right: 1px solid var(--line); }
 body > nav button { border: 0; background: none; justify-content: start; gap: 10px; padding: 8px 10px; }
 body > nav button:hover { background: light-dark(#e5e7eb, #2b2e32); }
-body > nav button[aria-current], body > nav button[aria-pressed=true] { background: var(--pick); font-weight: 600; }
-.themes { display: flex; margin-top: auto; padding: 3px; border: 1px solid var(--line); border-radius: 8px; }
-body > nav .themes button { flex: 1; flex-direction: column; justify-content: center; gap: 2px; padding: 5px 0; font-size: 11px; }
+body > nav button[aria-current] { background: var(--pick); font-weight: 600; }
+body > nav [data-view=settings] { margin-top: auto; }
 
 main { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; min-height: 0; }
 #notices { display: flex; flex-direction: column; gap: 6px; }
@@ -87,13 +90,13 @@ header p { font-size: 12px; overflow-wrap: anywhere; }
 .tabs button[aria-current] { border-bottom-color: var(--link); font-weight: 600; }
 .body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .body > * { flex: 1; min-height: 0; }
-.log { padding: 8px 10px; font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.log { padding: 8px 10px; font: var(--text)/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .exec { display: flex; flex-direction: column; gap: 8px; }
 .exec > button { align-self: start; }
 .screen { flex: 1; min-height: 0; background: #17181a; border: 1px solid var(--line); border-radius: 8px; padding: 8px; overflow: hidden; }
 .crumbs { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .crumbs .link { margin: 0; }
-.files textarea { flex: 1; resize: none; font: 12px/1.5 ui-monospace, monospace; }
+.files textarea { flex: 1; resize: none; font: var(--text)/1.5 ui-monospace, monospace; }
 
 .stats { overflow: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; align-content: start; }
 .stats details { grid-column: 1 / -1; }
@@ -118,3 +121,14 @@ dialog form { display: flex; flex-direction: column; gap: 12px; }
 dialog label { display: block; font-weight: 600; margin-bottom: 3px; }
 dialog textarea { resize: vertical; font-family: ui-monospace, monospace; font-size: 12px; }
 dialog small { display: block; }
+
+.settings { gap: 22px; overflow: auto; }
+.settings section { display: flex; flex-direction: column; gap: 10px; max-width: 720px; }
+.setting { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; }
+.setting .grow { min-width: 200px; }
+.choices { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 8px; background: var(--side); }
+.choices button { border-color: transparent; background: none; }
+.choices button[aria-pressed=true] { background: var(--pick); font-weight: 600; }
+.about { display: grid; grid-template-columns: auto 1fr; gap: 6px 20px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; }
+.about dt { color: var(--muted); }
+.about dd { overflow-wrap: anywhere; user-select: text; }

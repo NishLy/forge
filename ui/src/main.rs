@@ -2,7 +2,7 @@ use std::{
     env,
     fs::File,
     io::{BufRead, BufReader, ErrorKind, Read},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output, Stdio},
 };
 use tauri::{async_runtime::spawn_blocking, ipc::Channel};
@@ -19,12 +19,25 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(term::Terminals::default())
         .invoke_handler(tauri::generate_handler![
-            ps, up, down, scale, restart, create, remove, logs, stats, images, pull, rmi, search, volumes, volume_rm,
+            about, ps, up, down, scale, restart, create, remove, logs, stats, images, pull, rmi, search, volumes, volume_rm,
             open_port, files, file_read, file_write, file_delete, file_export, file_import,
             term::term_open, term::term_write, term::term_resize, term::term_close
         ])
         .run(tauri::generate_context!())
         .expect("cannot start the window");
+}
+
+#[derive(serde::Serialize)]
+struct About {
+    app: &'static str,
+    forge: String,
+    path: PathBuf,
+}
+
+#[tauri::command]
+async fn about() -> Result<About, String> {
+    let version = forge(["--version"]).await?;
+    Ok(About { app: env!("CARGO_PKG_VERSION"), forge: version.trim().trim_start_matches("forge ").into(), path: forge_path() })
 }
 
 #[tauri::command]
@@ -247,9 +260,13 @@ fn arg(name: &str, value: &str) -> String {
 }
 
 /// The forge next to this app, else the one on PATH.
-fn command() -> Command {
+fn forge_path() -> PathBuf {
     let next = env::current_exe().map(|e| e.with_file_name("forge")).ok().filter(|f| f.is_file());
-    Command::new(next.as_deref().unwrap_or(Path::new("forge")))
+    next.or_else(|| env::split_paths(&env::var_os("PATH")?).map(|d| d.join("forge")).find(|f| f.is_file())).unwrap_or_else(|| "forge".into())
+}
+
+fn command() -> Command {
+    Command::new(forge_path())
 }
 
 fn not_started(e: std::io::Error) -> String {

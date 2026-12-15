@@ -5,6 +5,7 @@ import { MAX_SAMPLES } from './chart.js'
 import { detail } from './detail.js'
 import { hubView, imagesView } from './images.js'
 import { $, ask, button, empty, fail, h, icon, invoke, pickFile, poll, redraw, table } from './ui.js'
+import { settingsView } from './settings.js'
 import { volumesView } from './volumes.js'
 
 let known = [], loaded = false
@@ -66,6 +67,7 @@ const views = {
   images: () => imagesView(app),
   volumes: open => volumesView(app, open),
   hub: () => hubView(app),
+  settings: settingsView,
 }
 let view = null
 const draw = () => view?.draw?.()
@@ -183,21 +185,7 @@ function containersView() {
   }
 }
 
-function setTheme(theme) {
-  if (theme) {
-    localStorage.setItem('theme', theme)
-    document.documentElement.dataset.theme = theme
-  } else {
-    localStorage.removeItem('theme')
-    delete document.documentElement.dataset.theme
-  }
-  for (const b of themeButtons) b.setAttribute('aria-pressed', b.dataset.themeChoice === theme)
-}
-
 for (const b of document.querySelectorAll('[data-icon]')) b.prepend(icon(b.dataset.icon))
-const themeButtons = document.querySelectorAll('[data-theme-choice]')
-for (const b of themeButtons) b.onclick = () => setTheme(b.dataset.themeChoice)
-setTheme(document.documentElement.dataset.theme ?? '')
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => app.go(b.dataset.view)
 app.go('containers')
 refresh()

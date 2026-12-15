@@ -21,9 +21,11 @@ export const ICONS = {
   restart: 'M20 12a8 8 0 1 1-2.5-5.8M20 3v5h-5',
   save: 'M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6',
   search: 'M4 11a7 7 0 1 0 14 0 7 7 0 1 0-14 0M16 16l5 5',
+  settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M13 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
   stop: 'M6 6h12v12H6z',
   system: 'M3 5h18v11H3zM8 20h8M12 16v4',
   terminal: 'M5 7l5 5-5 5M12 18h7',
+  text: 'M5 19L11 5h2l6 14M7.5 14h9',
   trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5',
   upload: 'M12 15V4M7 9l5-5 5 5M5 20h14',
 }

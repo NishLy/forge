@@ -3,6 +3,7 @@
 import { bytes, mount, plain } from './lib.js'
 import { chart } from './chart.js'
 import { fileBrowser } from './files.js'
+import { textSize } from './settings.js'
 import { button, empty, fail, h, invoke, Channel, redraw, table } from './ui.js'
 
 const TABS = { Logs: 'logs', Exec: 'terminal', Files: 'folder', Stats: 'chart', Volumes: 'disk' } // and their icons
@@ -84,7 +85,7 @@ function logPanel(file, replica) {
 function execPanel(file, replica) {
   const screen = h('div', { class: 'screen' })
   const again = button('terminal', 'Start a new shell', { hidden: true, onclick: () => start() })
-  const term = new window.Terminal({ fontSize: 13, cursorBlink: true, theme: { background: '#17181a' } })
+  const term = new window.Terminal({ fontSize: textSize(), cursorBlink: true, theme: { background: '#17181a' } })
   const fit = new window.FitAddon.FitAddon()
   term.loadAddon(fit)
   // Ctrl+Shift+C and V stay with the browser, which copies and pastes.
