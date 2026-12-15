@@ -7,7 +7,7 @@ mod watch;
 
 pub use exec::{enter, exec};
 
-use crate::config::{Config, Service};
+use crate::config::Config;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -41,6 +41,8 @@ struct Dev<'a> {
     policies: BTreeMap<String, crate::orch::Policy>,
     order: Vec<&'a str>,
     running: BTreeMap<&'a str, Child>,
+    /// What each `build` service's last build gave `forge run` to start.
+    built: BTreeMap<String, String>,
     width: usize,
     only: Option<&'a str>,
     debug: Option<&'a str>,
@@ -66,6 +68,7 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
         net,
         policies,
         running: BTreeMap::new(),
+        built: BTreeMap::new(),
         width: cfg.services.keys().map(|k| k.len()).max().unwrap_or(0),
         only,
         debug,
@@ -121,7 +124,7 @@ fn restart_set<'a>(cfg: &Config, order: &[&'a str], changed: &BTreeSet<String>) 
 impl<'a> Dev<'a> {
     /// Pull images and run builds up front, so start-up time doesn't eat into health checks.
     fn prepare(&mut self) -> Result<()> {
-        for &n in &self.order {
+        for n in self.order.clone() {
             let svc = &self.cfg.services[n];
             match &svc.image {
                 Some(img) if !self.base.join(img).is_dir() => drop(crate::image::get(img, false)?),
@@ -132,10 +135,11 @@ impl<'a> Dev<'a> {
     }
 
     /// Incremental `forge build` of the service's dir; unchanged sources are cache hits.
-    fn build(&self, name: &str) -> Result<()> {
+    fn build(&mut self, name: &str) -> Result<()> {
         let Some(dir) = &self.cfg.services[name].build else { return Ok(()) };
         eprintln!("forge dev: building {name}");
-        crate::build::service(&self.base.join(dir)).with_context(|| format!("build {name}"))?;
+        let (target, _) = crate::build::service(&self.base.join(dir)).with_context(|| format!("build {name}"))?;
+        self.built.insert(name.into(), target);
         Ok(())
     }
 
@@ -149,14 +153,6 @@ impl<'a> Dev<'a> {
             }
         }
         Ok(roots)
-    }
-
-    fn target(&self, svc: &Service) -> String {
-        match (&svc.image, &svc.build) {
-            (Some(img), _) => img.clone(),
-            (None, Some(b)) => Path::new(b).join("rootfs").display().to_string(),
-            (None, None) => unreachable!("Config::parse requires image or build"),
-        }
     }
 
     // shortcut: one container per service, `replicas` is ignored in dev; Phase 4 runs replicas.
@@ -174,7 +170,7 @@ impl<'a> Dev<'a> {
         for (k, v) in &svc.env {
             cmd.arg("-e").arg(format!("{k}={v}"));
         }
-        cmd.arg(self.target(svc)).arg("--").args(&svc.cmd);
+        cmd.arg(svc.image.as_ref().unwrap_or_else(|| &self.built[name])).arg("--").args(&svc.cmd);
         let attached = self.debug == Some(name);
         if !attached {
             // Own process group: Ctrl-C reaches only us, and we stop services in reverse order.

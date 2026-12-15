@@ -109,11 +109,21 @@ impl Net {
         Ok(net)
     }
 
+    /// What a container's `net` names to join.
+    pub fn holder(&self) -> u32 {
+        self.holder.id()
+    }
+
+    /// Files to mount read-only in a container on the network, and where.
+    pub fn files(&self) -> [(&PathBuf, &'static str); 2] {
+        [(&self.hosts, "/etc/hosts"), (&self.resolv, "/etc/resolv.conf")]
+    }
+
     /// `run` arguments that put a container on the network at `addr`.
     pub fn args(&self, addr: Ipv4Addr) -> Vec<String> {
-        let mount = |f: &PathBuf, at| format!("{}:{at}:ro", f.display());
-        let id = self.holder.id().to_string();
-        vec!["--net".into(), id, "--ip".into(), addr.to_string(), "-v".into(), mount(&self.hosts, "/etc/hosts"), "-v".into(), mount(&self.resolv, "/etc/resolv.conf")]
+        let mut args = vec!["--net".into(), self.holder().to_string(), "--ip".into(), addr.to_string()];
+        args.extend(self.files().iter().flat_map(|(f, at)| ["-v".into(), format!("{}:{at}:ro", f.display())]));
+        args
     }
 
     /// Bring hosts file, firewall and relays in line with the containers now on the network.

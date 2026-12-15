@@ -15,8 +15,9 @@ them all in reverse start order.
   everything that depends on it are restarted. Other services keep running. If the build fails, the old
   version keeps running.
 - **Builds.** A `build` service's dir is built with `forge build` (steps from its
-  `forge.build.toml`, or a detected Cargo/npm/Python/Go project). The build must produce a
-  `rootfs` directory there, which becomes the container's root. Unchanged sources are cache hits.
+  `forge.build.toml`, else its `Dockerfile`, else a detected Cargo/npm/Python/Go project). A Dockerfile
+  gives the image to run; steps must produce a `rootfs` directory there, which becomes the container's
+  root. Unchanged sources are cache hits.
 - `replicas` is ignored: dev runs one container per service.
 
 ## Getting a shell or a debugger

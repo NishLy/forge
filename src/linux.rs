@@ -82,7 +82,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
         }
     };
     // shortcut: a SIGKILLed forge leaves its scratch dir behind; add a `forge prune` when that bites.
-    if let Some(s) = &spec.scratch {
+    if let Some(s) = spec.scratch.as_ref().filter(|_| !spec.keep_scratch) {
         rm_rf(s);
     }
     code
@@ -286,19 +286,7 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
     mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None::<&str>)
         .map_err(|e| anyhow::anyhow!("make / private: {e}{}", userns_hint()))?;
     let root = match &spec.scratch {
-        Some(s) => {
-            let merged = s.join("merged");
-            // shortcut: lowerdir paths containing ',' or ':' break the option string; data dirs don't have them.
-            let opts = format!(
-                "lowerdir={},upperdir={},workdir={},userxattr",
-                spec.root.display(),
-                s.join("upper").display(),
-                s.join("work").display()
-            );
-            mount(Some("overlay"), &merged, Some("overlay"), MsFlags::empty(), Some(opts.as_str()))
-                .context("mount overlay (needs Linux 5.11+)")?;
-            merged
-        }
+        Some(s) => mount_overlay(&spec.root.display().to_string(), s)?,
         None => {
             mount(Some(&spec.root), &spec.root, None::<&str>, MsFlags::MS_BIND | MsFlags::MS_REC, None::<&str>)
                 .context("bind rootfs")?;
@@ -357,6 +345,11 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
                 nix::unistd::setgid(gid).with_context(|| format!("user {}: setgid {gid}", spec.user))?;
                 nix::unistd::setuid(uid).with_context(|| format!("user {}: setuid {uid} (needs a /etc/subuid range)", spec.user))?;
             }
+            // Like docker: images rarely set HOME, and tools such as go and npm need it.
+            if std::env::var_os("HOME").is_none() {
+                let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+                unsafe { std::env::set_var("HOME", home(&passwd, getuid().as_raw())) };
+            }
             let err = execvp(&argv[0], &argv).unwrap_err();
             bail!("exec {}: {err}", spec.cmd[0])
         }
@@ -377,17 +370,34 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
     }
 }
 
+/// `lower` (one directory, or several with the topmost first and `:` between) under `scratch`'s writable upper/.
+pub fn mount_overlay(lower: &str, scratch: &Path) -> Result<PathBuf> {
+    let merged = scratch.join("merged");
+    // shortcut: lowerdir paths containing ',' or ':' break the option string; data dirs don't have them.
+    let opts = format!("lowerdir={lower},upperdir={},workdir={},userxattr", scratch.join("upper").display(), scratch.join("work").display());
+    if opts.len() >= 4096 {
+        bail!("too many layers: the kernel takes one page of mount options");
+    }
+    mount(Some("overlay"), &merged, Some("overlay"), MsFlags::empty(), Some(opts.as_str())).context("mount overlay (needs Linux 5.11+)")?;
+    Ok(merged)
+}
+
 /// Image `User` → ids, read from the container's own /etc/passwd and /etc/group (we've pivoted already).
 fn resolve_user(spec: &str) -> Result<(nix::unistd::Uid, nix::unistd::Gid)> {
+    let read = |f| fs::read_to_string(f).unwrap_or_default();
+    let (uid, gid) = user_ids(spec, &read("/etc/passwd"), &read("/etc/group"))?;
+    Ok((nix::unistd::Uid::from_raw(uid), nix::unistd::Gid::from_raw(gid)))
+}
+
+/// `name-or-uid[:group-or-gid]` → (uid, gid), with the text of passwd and group files.
+pub fn user_ids(spec: &str, passwd: &str, groups: &str) -> Result<(u32, u32)> {
     let (user, group) = spec.split_once(':').map_or((spec, None), |(u, g)| (u, Some(g)));
-    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let groups = fs::read_to_string("/etc/group").unwrap_or_default();
-    let (uid, primary) = lookup_user(&passwd, user).with_context(|| format!("user {user} not in the image's /etc/passwd"))?;
+    let (uid, primary) = lookup_user(passwd, user).with_context(|| format!("user {user} not in the image's /etc/passwd"))?;
     let gid = match group {
-        Some(g) => lookup_id(&groups, g, 2).with_context(|| format!("group {g} not in the image's /etc/group"))?,
+        Some(g) => lookup_id(groups, g, 2).with_context(|| format!("group {g} not in the image's /etc/group"))?,
         None => primary,
     };
-    Ok((nix::unistd::Uid::from_raw(uid), nix::unistd::Gid::from_raw(gid)))
+    Ok((uid, gid))
 }
 
 /// (uid, primary gid) for a name or number; an unknown number is allowed, with gid = uid like docker.
@@ -397,6 +407,11 @@ fn lookup_user(passwd: &str, user: &str) -> Option<(u32, u32)> {
         Some(f) => Some((f[2].parse().ok()?, f[3].parse().ok()?)),
         None => user.parse().ok().map(|id| (id, id)),
     }
+}
+
+fn home(passwd: &str, uid: u32) -> &str {
+    let entry = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 5 && f[2].parse() == Ok(uid));
+    entry.map(|f| f[5]).filter(|h| !h.is_empty()).unwrap_or(if uid == 0 { "/root" } else { "/" })
 }
 
 /// Numeric id of a name or number in a passwd/group-style file (`field` = column of the id).
@@ -450,7 +465,7 @@ fn remount_ro(target: &Path) -> Result<()> {
 }
 
 /// remove_dir_all, but first make dirs writable: overlayfs leaves a 0000 `work/work`.
-fn rm_rf(p: &Path) {
+pub fn rm_rf(p: &Path) {
     use std::os::unix::fs::PermissionsExt;
     fn open_up(p: &Path) {
         if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {

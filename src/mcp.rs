@@ -58,8 +58,9 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "forge_build",
-        description: "Incrementally build a project directory (steps from its forge.build.toml, or detected Cargo/npm/Python/Go). \
-                      Build steps run on the host, as the project's own build commands do. Unchanged steps are cache hits.",
+        description: "Incrementally build a project directory (steps from its forge.build.toml, else its Dockerfile, else detected Cargo/npm/Python/Go). \
+                      Steps run on the host, as the project's own build commands do; a Dockerfile's run in containers and \
+                      give a local image, named on the last line. Unchanged steps are cache hits.",
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
             "dir": {"type": "string", "description": "Project directory (default: the server's working directory)."},
             "jobs": {"type": "integer", "minimum": 1, "maximum": 1024, "description": "Steps to run at once (default: CPU count)."},

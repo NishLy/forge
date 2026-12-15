@@ -15,10 +15,19 @@
 //! deps = ["gen"]
 //! env = { CC = "cc" }
 //! ```
+//!
+//! A directory with a `Dockerfile` and no `forge.build.toml` is built from that instead, into a local image
+//! (`dockerfile` reads it, `layers` caches its steps, `step` runs one). Linux only.
 
 mod adapters;
 mod cache;
 mod dag;
+#[cfg(target_os = "linux")]
+mod dockerfile;
+#[cfg(target_os = "linux")]
+mod layers;
+#[cfg(target_os = "linux")]
+pub mod step;
 mod remote;
 mod server;
 
@@ -86,7 +95,7 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Step>> {
         steps.extend(parsed.build);
     }
     if steps.is_empty() {
-        bail!("{}: no build steps (add forge.build.toml, or a Cargo.toml/package.json/pyproject.toml/requirements.txt/go.mod)", root.display());
+        bail!("{}: no build steps (add a Dockerfile, forge.build.toml, or a Cargo.toml/package.json/pyproject.toml/requirements.txt/go.mod)", root.display());
     }
     Ok(steps)
 }
@@ -102,10 +111,27 @@ fn cache_dir() -> PathBuf {
         .join("cache");
 }
 
-/// The `forge build` command.
+/// Is `root` built from its Dockerfile? `forge.build.toml` goes first, detected languages after.
+fn uses_dockerfile(root: &Path) -> bool {
+    !root.join("forge.build.toml").is_file() && root.join("Dockerfile").is_file()
+}
+
+/// The `forge build` command. `tag`, `no_cache` and `build_args` are for a Dockerfile, the others for steps.
 /// `remote_exec` is also the remote cache, since the worker stores its results there.
-pub fn run(dir: &Path, jobs: Option<usize>, remote_cache: Option<String>, remote_exec: Option<String>) -> Result<()> {
+pub fn run(dir: &Path, jobs: Option<usize>, remote_cache: Option<String>, remote_exec: Option<String>, tag: Option<String>, no_cache: bool, build_args: Vec<String>) -> Result<()> {
     let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
+    if uses_dockerfile(&root) {
+        if jobs.is_some() || remote_cache.is_some() || remote_exec.is_some() {
+            bail!("--jobs, --remote-cache and --remote-exec don't work with a Dockerfile");
+        }
+        #[cfg(target_os = "linux")]
+        return layers::build(&root, &layers::Options { tag, no_cache, args: build_args }).map(|(image, _)| println!("image {image}"));
+        #[cfg(not(target_os = "linux"))]
+        bail!("building a Dockerfile is Linux only for now");
+    }
+    if tag.is_some() || no_cache || !build_args.is_empty() {
+        bail!("--tag, --no-cache and --build-arg are for a Dockerfile, which {} is not built from", root.display());
+    }
     let steps = load(&root)?;
     let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()));
     let exec = remote_exec.is_some();
@@ -118,12 +144,16 @@ pub fn run(dir: &Path, jobs: Option<usize>, remote_cache: Option<String>, remote
     Ok(())
 }
 
-/// Build a `forge.toml` service's `build` dir. It must produce a `rootfs` dir, the container's root.
-/// The digest changes whenever any step's cache key does, so callers can tell a new build from the last one.
+/// Build a `forge.toml` service's `build` dir: what `forge run` takes as its target, and a digest.
+/// That is the image its Dockerfile makes, or the `rootfs` dir its steps must produce. The digest changes whenever any step's cache key does, so callers can tell a new build from the last one.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // callers (dev, up) are Linux-only
-pub fn service(dir: &Path) -> Result<(PathBuf, String)> {
+pub fn service(dir: &Path) -> Result<(String, String)> {
     use sha2::{Digest, Sha256};
     let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
+    #[cfg(target_os = "linux")]
+    if uses_dockerfile(&root) {
+        return layers::build(&root, &layers::Options::default());
+    }
     let steps = load(&root)?;
     let jobs = thread::available_parallelism().map_or(1, |n| n.get());
     let (_, keys) = build_keyed(&root, &steps, &Opts { jobs, remote: None, exec: false, cache_dir: cache_dir() })?;
@@ -135,7 +165,21 @@ pub fn service(dir: &Path) -> Result<(PathBuf, String)> {
     for (name, key) in &keys {
         h.update(format!("{name}={key}\n"));
     }
-    Ok((rootfs, h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
+    Ok((rootfs.display().to_string(), h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
+}
+
+/// `forge cache prune`: the build cache, all of it.
+#[cfg(target_os = "linux")]
+pub fn prune() -> Result<()> {
+    let Some(layers) = layers::clean(None)? else { bail!("a build is running; try again when it is done") };
+    let steps = cache_dir();
+    let mut freed = layers;
+    if steps.exists() {
+        freed += crate::image::list::disk_usage(&steps);
+        std::fs::remove_dir_all(&steps)?;
+    }
+    println!("removed {:.1} MB of build cache (built images keep the files they use)", freed as f64 / 1e6);
+    Ok(())
 }
 
 /// Run every step whose key is not cached, up to `jobs` at once; stop launching on the first failure.

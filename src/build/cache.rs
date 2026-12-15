@@ -79,7 +79,7 @@ fn has_wild(s: &str) -> bool {
     s.contains(['*', '?'])
 }
 
-fn glob_match(p: &[&str], s: &[&str]) -> bool {
+pub fn glob_match(p: &[&str], s: &[&str]) -> bool {
     match p.split_first() {
         None => s.is_empty(),
         Some((&"**", rest)) => (0..=s.len()).any(|i| glob_match(rest, &s[i..])),

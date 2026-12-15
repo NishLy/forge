@@ -60,17 +60,21 @@ pub fn remove(reference: &str) -> Result<()> {
 
 /// Delete files owned by subuids, which takes root of the user namespace.
 pub fn remove_tree(path: &Path) -> Result<()> {
-    let ok = std::process::Command::new(std::env::current_exe()?).args(["unshare", "--", "rm", "-rf", "--"]).arg(path).status()?.success();
+    remove_trees(&[path.into()])
+}
+
+pub fn remove_trees(paths: &[PathBuf]) -> Result<()> {
+    let ok = std::process::Command::new(std::env::current_exe()?).args(["unshare", "--", "rm", "-rf", "--"]).args(paths).status()?.success();
     if !ok {
-        bail!("could not delete {}", path.display());
+        bail!("could not delete {}", paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     }
     Ok(())
 }
 
-/// Is this image the lower layer of a live container's overlay?
-fn in_use(dir: &Path) -> bool {
+/// Is this image the lowest layer of a live container's (or build step's) overlay?
+pub fn in_use(dir: &Path) -> bool {
     // mountinfo writes spaces as \040.
-    let lower = format!("lowerdir={},", dir.join("rootfs").display().to_string().replace(' ', "\\040"));
+    let lower = format!("{},", dir.join("rootfs").display().to_string().replace(' ', "\\040"));
     let procs = fs::read_dir("/proc").into_iter().flatten().flatten();
     procs.filter_map(|p| fs::read_to_string(p.path().join("mountinfo")).ok()).any(|m| m.contains(&lower))
 }

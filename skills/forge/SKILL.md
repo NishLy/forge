@@ -27,7 +27,9 @@ If `forge_*` tools are available (`forge mcp`), use them instead of the shell:
 |---|---|
 | `forge run [--name N] [-v HOST:CTR[:ro]] [-p [IP:]HOST:CTR] [-e K=V] IMAGE\|ROOTFS -- cmd...` | Run one container in the foreground. Pulls the image if it isn't cached. The cmd replaces the image CMD and keeps the ENTRYPOINT. Exit code = the command's. |
 | `forge pull IMAGE` | Download or refresh an image (`alpine`, `redis:alpine`, `ghcr.io/org/app:tag`). |
-| `forge build [DIR] [-j N] [--remote-cache URL]` | Incremental, content-addressed build (Cargo/npm/Python/Go detected, or `forge.build.toml` steps). |
+| `forge build [DIR] [-j N] [--remote-cache URL]` | Incremental, content-addressed build: `forge.build.toml` steps, else the `Dockerfile`, else detected Cargo/npm/Python/Go. |
+| `forge build [DIR] [-t NAME] [--build-arg K=V] [--no-cache]` | With a Dockerfile: makes a local image that `forge run NAME` and `forge.toml` take. The last line is `image NAME`. |
+| `forge cache prune` | Delete the build cache: steps, Dockerfile layers, compiler caches. Images and containers stay. |
 | `forge dev [-f FILE] [--only SVC] [--debug SVC]` | Run all services in the foreground, merged logs, hot reload on file changes. |
 | `forge exec SVC -- cmd...` | Run a command inside a service started by `forge dev`. |
 | `forge exec -f FILE REPLICA -- cmd...` | The same in a replica started by `forge up`, e.g. `api-1`. |
@@ -59,7 +61,7 @@ health = { cmd = ["redis-cli", "ping"], interval_secs = 1, retries = 5 }
 internet = false                            # project network only
 
 [services.api]
-build = "./api"                             # `forge build` must produce ./api/rootfs
+build = "./api"                             # a Dockerfile, or steps that produce ./api/rootfs
 cmd = ["/api"]
 ports = ["127.0.0.1:8080:8080"]
 env = { DB = "db:6379" }                    # services reach each other by name
@@ -108,6 +110,11 @@ allow-lists outside destinations.
 **Build caching.** `forge build DIR` hashes each step's inputs and restores the outputs of unchanged
 steps from the cache. `--remote-cache http://host:port` shares that cache (bazel-remote layout). A
 `forge.build.toml` adds steps or overrides detected ones (see the reference).
+
+**Dockerfiles.** Each step is a cached layer, run in a container; stages the last one doesn't need are
+skipped. Go's compile cache and Go, Cargo, npm and pip downloads are kept between builds without asking;
+for others, and for Cargo's `target`, use `RUN --mount=type=cache,target=…`. Unsupported instructions and
+flags fail the build; the reference lists what works.
 
 ## Troubleshooting (details in reference.md)
 

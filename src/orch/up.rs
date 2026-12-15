@@ -258,8 +258,8 @@ impl Ctl {
         let (target, build) = match (&s.image, &s.build) {
             (Some(img), _) => (img.clone(), None),
             (None, Some(dir)) => {
-                let (rootfs, digest) = crate::build::service(&self.dir.join(dir)).with_context(|| format!("build {name}"))?;
-                (rootfs.display().to_string(), Some(digest))
+                let (target, digest) = crate::build::service(&self.dir.join(dir)).with_context(|| format!("build {name}"))?;
+                (target, Some(digest))
             }
             (None, None) => unreachable!("Config::parse requires image or build"),
         };

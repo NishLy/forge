@@ -80,7 +80,8 @@ enum Cmd {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Incrementally build a project (steps from forge.build.toml or detected Cargo/npm/Python/Go files).
+    /// Incrementally build a project: steps from forge.build.toml, else its Dockerfile (Linux only), else
+    /// detected Cargo/npm/Python/Go files. A Dockerfile gives a local image that `forge run` takes.
     Build {
         #[arg(default_value = ".")]
         dir: PathBuf,
@@ -94,8 +95,20 @@ enum Cmd {
         /// Run uncached steps on a `forge cache serve --exec` worker at URL, which is also the remote cache. Linux only for now.
         #[arg(long, conflicts_with = "remote_cache")]
         remote_exec: Option<String>,
+        /// Dockerfile: name the image, e.g. myapp or ghcr.io/me/app:v1 (default: a name made from the directory's).
+        #[arg(short, long)]
+        tag: Option<String>,
+        /// Dockerfile: run every step again, with empty compiler caches.
+        #[arg(long)]
+        no_cache: bool,
+        /// Dockerfile: set an ARG, as NAME=VALUE. Repeatable.
+        #[arg(long = "build-arg")]
+        build_args: Vec<String>,
     },
-    /// The shared build cache server.
+    /// One Dockerfile step, read from stdin (internal, for `build`).
+    #[command(hide = true)]
+    BuildStep,
+    /// The build cache: serve a shared one, or delete this machine's.
     Cache {
         #[command(subcommand)]
         cmd: CacheCmd,
@@ -284,6 +297,8 @@ struct ClusterArgs {
 
 #[derive(Subcommand)]
 enum CacheCmd {
+    /// Delete cached build steps, Dockerfile layers and compiler caches. Images and containers stay. Linux only.
+    Prune,
     /// Serve a build cache over HTTP in the bazel-remote layout, for `forge build --remote-cache`.
     Serve {
         /// Address to listen on, e.g. 0.0.0.0:9090.
@@ -324,6 +339,8 @@ pub struct RunSpec {
     pub net: Option<(u32, Option<std::net::Ipv4Addr>)>,
     /// Images run on a throwaway overlay here (upper/work/merged), so the cached image stays clean.
     pub scratch: Option<PathBuf>,
+    /// Leave it there afterwards: `forge build` makes its upper directory a layer.
+    pub keep_scratch: bool,
 }
 
 fn parse_volume(s: &str) -> Result<Volume> {
@@ -463,7 +480,21 @@ fn main() -> Result<()> {
             bail!("unshare is Linux only ({cmd:?})");
         }
         Cmd::K8s { cmd } => return k8s::run(cmd),
-        Cmd::Build { dir, jobs, remote_cache, remote_exec } => return build::run(&dir, jobs, remote_cache, remote_exec),
+        Cmd::Build { dir, jobs, remote_cache, remote_exec, tag, no_cache, build_args } => {
+            return build::run(&dir, jobs, remote_cache, remote_exec, tag, no_cache, build_args);
+        }
+        Cmd::BuildStep => {
+            #[cfg(target_os = "linux")]
+            return build::step::main();
+            #[cfg(not(target_os = "linux"))]
+            bail!("build-step is Linux only");
+        }
+        Cmd::Cache { cmd: CacheCmd::Prune } => {
+            #[cfg(target_os = "linux")]
+            return build::prune();
+            #[cfg(not(target_os = "linux"))]
+            bail!("cache prune is Linux only for now");
+        }
         Cmd::Cache { cmd: CacheCmd::Serve { listen, dir, token_file, max_size_mb, exec } } => {
             return build::serve(&listen, &dir, token_file.as_deref(), max_size_mb, exec);
         }
@@ -526,6 +557,7 @@ fn main() -> Result<()> {
         ports,
         net,
         scratch: None,
+        keep_scratch: false,
     };
     if Path::new(&target).is_dir() {
         spec.root = std::fs::canonicalize(&target)?;

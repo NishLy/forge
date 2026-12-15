@@ -355,7 +355,7 @@ fn fetch(reg: &Registry, digest: &str, out: &mut File) -> Result<()> {
 }
 
 /// This machine's architecture as OCI names it.
-fn oci_arch() -> &'static str {
+pub fn oci_arch() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",

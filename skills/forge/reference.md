@@ -7,7 +7,7 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `image` | string | — | An OCI image reference, or a local rootfs directory. Set exactly one of `image` and `build`. |
-| `build` | string | — | A directory built with `forge build`. The build must produce `DIR/rootfs`, which becomes the container's root. |
+| `build` | string | — | A directory built with `forge build`. A `Dockerfile` there gives the image to run; its `CMD`, `ENV`, `USER` etc. apply, with `cmd` and `env` here on top. Steps must produce `DIR/rootfs`, which becomes the container's root. |
 | `cmd` | [string] | image CMD | Replaces the image's CMD. The ENTRYPOINT is kept. |
 | `ports` | [string] | [] | `[IP:]HOST_PORT:CONTAINER_PORT` (TCP). A bare host port listens on all interfaces. In `up`, the controller owns the host port and balances it over the healthy replicas. |
 | `volumes` | [string] | [] | `SRC:/ctr/path[:ro]`. If SRC has no `/` and isn't `.` or `..`, it is a named volume (letters, digits, `._-`). Otherwise it is a host path, relative to the forge.toml directory. |
@@ -70,19 +70,41 @@ env = { CGO_ENABLED = "0" }
 The local cache is in `$XDG_DATA_HOME/forge/cache`. `--remote-cache URL` reads from and writes to a
 shared HTTP cache in the bazel-remote layout.
 
+## Dockerfile
+
+`forge build DIR` uses, in this order: `DIR/forge.build.toml`, `DIR/Dockerfile`, detected languages.
+The image is named with `-t`, else `localhost/<dir>-<hash>:<id>` (the two newest of those are kept).
+
+Supported: `FROM` (`AS`, `scratch`, an earlier stage, `--platform` of this machine), `RUN`
+(`--mount=type=cache` with `target`, `id`, `sharing`), `COPY` (`--from`, `--chown`, `--chmod` octal,
+`--link`), `ADD` of local files that aren't archives, `ENV`, `ARG`, `WORKDIR`, `USER`, `CMD`,
+`ENTRYPOINT`, `EXPOSE`, `LABEL`, and `.dockerignore`. Anything else stops the build with an error:
+`VOLUME`, `HEALTHCHECK`, `SHELL`, `STOPSIGNAL`, `ONBUILD`, heredocs, bind and secret mounts, `ADD` of a
+URL or archive.
+
+- A step runs again when it, a step before it, or a file it copies changed, or the base image was
+  pulled anew (`forge pull`). File times don't count, contents and modes do.
+- `RUN` has internet over TCP and DNS, and starts with umask 022.
+- Every `RUN` gets `GOCACHE`, `npm_config_cache` and `PIP_CACHE_DIR` in a kept directory outside the
+  image, unless the Dockerfile sets them. As root it also keeps Go's module downloads (if `GOPATH` or
+  `GOMODCACHE` is set) and Cargo's registry (if `CARGO_HOME` is).
+- After a build, the least recently used layers and compiler caches go until they take at most 5 GB, or
+  `FORGE_BUILD_CACHE_GB`. Images don't count; delete them with `forge rmi`.
+
 ## Where things live (`$XDG_DATA_HOME/forge`)
 
 | Path | Contents |
 |---|---|
-| `images/<ref>/` | Pulled images: a rootfs and config.json. |
+| `images/<ref>/` | Pulled and built images: a rootfs and config.json. |
 | `containers/<name>-<pid>/` | The overlay of a running image container, removed when it exits. |
 | `volumes/<project>/<name>/` | Named volumes. |
 | `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `up.log` holds the log of a project started with `up -d` or `forge_up`, read by `logs`, and `logs/<replica>.log` each replica's own output (when `up` doesn't run in a terminal). `scale.json` holds `forge scale` counts. `down` removes them all. |
 | `apps/<name>/forge.toml` | A project made by `forge create`; `forge rm` deletes it. |
 | `dev/<svc>.pid` | The pid of a `dev` service, used by `exec`. |
-| `cache/` | The build cache. |
+| `cache/` | The build cache of `forge.build.toml` and detected steps. |
+| `layers/` | Dockerfile layers, and in `caches/` the compiler caches. |
 
-Files under `images`, `containers` and `volumes` can belong to subuids. Delete them with
+Files under `images`, `layers`, `containers` and `volumes` can belong to subuids. Delete them with
 `forge unshare -- rm -rf PATH`.
 
 ## Troubleshooting

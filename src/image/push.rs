@@ -16,6 +16,7 @@ pub struct ImageConfig {
     pub entrypoint: Vec<String>,
     pub cmd: Vec<String>,
     pub workdir: String,
+    pub user: String,
 }
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -66,7 +67,18 @@ pub fn service_image(file: &Path, name: &str) -> Result<(std::path::PathBuf, Ima
     let svc = config.services.get(name).with_context(|| format!("no service {name} in {}", file.display()))?;
     let base = file.parent().unwrap_or(Path::new(""));
     let rootfs = match (&svc.build, &svc.image) {
-        (Some(dir), _) => crate::build::service(&base.join(dir)).with_context(|| format!("build {name}"))?.0,
+        (Some(dir), _) => {
+            let target = crate::build::service(&base.join(dir)).with_context(|| format!("build {name}"))?.0;
+            if !Path::new(&target).is_dir() {
+                // A Dockerfile's image brings its own settings; the service's go on top, as `forge run` does it.
+                let img = super::get(&target, false)?;
+                let env = img.env.into_iter().filter(|e| !e.split_once('=').is_some_and(|(k, _)| svc.env.contains_key(k)));
+                let env = env.chain(svc.env.iter().map(|(k, v)| format!("{k}={v}"))).collect();
+                let cmd = if svc.cmd.is_empty() { img.cmd } else { svc.cmd.clone() };
+                return Ok((img.rootfs, ImageConfig { env, entrypoint: img.entrypoint, cmd, workdir: img.workdir, user: img.user }));
+            }
+            target.into()
+        }
         (None, Some(img)) if base.join(img).is_dir() => base.join(img),
         (None, img) => bail!("service {name} uses image {}: it's already in a registry", img.as_deref().unwrap_or("")),
     };
@@ -174,7 +186,7 @@ fn config_json(cfg: &ImageConfig, diff_id: &str) -> Vec<u8> {
     let config = json!({
         "architecture": oci_arch(),
         "os": "linux",
-        "config": {"Env": cfg.env, "Entrypoint": cfg.entrypoint, "Cmd": cfg.cmd, "WorkingDir": cfg.workdir},
+        "config": {"Env": cfg.env, "Entrypoint": cfg.entrypoint, "Cmd": cfg.cmd, "WorkingDir": cfg.workdir, "User": cfg.user},
         "rootfs": {"type": "layers", "diff_ids": [diff_id]},
     });
     serde_json::to_vec(&config).expect("JSON values serialize")

@@ -135,6 +135,7 @@ fn launch(json: &str) -> Result<i32> {
         ports: vec![],
         net: Some((l.holder, None)),
         scratch: Some(l.scratch),
+        keep_scratch: false,
     };
     if spec.cmd.is_empty() {
         bail!("no command given and the image has none");

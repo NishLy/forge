@@ -1,0 +1,61 @@
+//! Builds a Dockerfile from a local base image, without the internet.
+//! Needs a rootfs with a shell, e.g. alpine's: FORGE_TEST_ROOTFS=/path/to/alpine cargo test. Skipped when unset.
+#![cfg(target_os = "linux")]
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn forge(data: &Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_forge")).args(args).env("XDG_DATA_HOME", data).output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
+}
+
+#[test]
+fn reuses_layers_and_skips_unneeded_stages() {
+    let Ok(rootfs) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    let tmp = std::env::temp_dir().join(format!("forge-dockerfile-{}", std::process::id()));
+    let (proj, data) = (tmp.join("proj"), tmp.join("data"));
+    let base = data.join("forge/images/base");
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir_all(proj.join("src")).unwrap();
+    assert!(Command::new("cp").args(["-a", &rootfs]).arg(base.join("rootfs")).status().unwrap().success());
+    fs::write(base.join("config.json"), r#"{"config": {"Cmd": ["base-cmd"]}}"#).unwrap();
+    fs::write(proj.join(".dockerignore"), "**/*.log\n").unwrap();
+    fs::write(proj.join("src/in"), "one").unwrap();
+    fs::write(
+        proj.join("Dockerfile"),
+        "FROM base AS build\nRUN echo tool > /tool\nCOPY src /src\n\
+         RUN --mount=type=cache,target=/keep cat /tool /src/in > /out; cat /keep/last >> /out; cp /src/in /keep/last; rm /tool\n\
+         FROM base AS broken\nRUN exit 1\n\
+         FROM base\nCOPY --from=build /out /out\nENTRYPOINT [\"cat\"]\nCMD [\"/out\"]\n",
+    )
+    .unwrap();
+    let build = |extra: &[&str]| forge(&data, &[&["build", "-t", "app", proj.to_str().unwrap()], extra].concat());
+
+    let (ok, out) = build(&[]);
+    assert!(ok && out.contains("4 steps: 4 built, 0 cached"), "{out}");
+    assert_eq!(forge(&data, &["run", "app"]), (true, "tool\none".into()));
+
+    fs::write(proj.join("src/x.log"), "ignored").unwrap();
+    let (_, out) = build(&[]);
+    assert!(out.contains("4 steps: 0 built, 4 cached"), "{out}");
+
+    // Only what follows the changed COPY runs again, and it finds what the last run left in the cache mount.
+    fs::write(proj.join("src/in"), "two").unwrap();
+    let (_, out) = build(&[]);
+    assert!(out.contains("4 steps: 3 built, 1 cached"), "{out}");
+    assert_eq!(forge(&data, &["run", "app"]).1, "tool\ntwoone");
+
+    let (_, out) = build(&["--no-cache"]);
+    assert!(out.contains("4 steps: 4 built, 0 cached"), "{out}");
+    assert!(forge(&data, &["run", "app"]).1.starts_with("tool\ntwo") && !forge(&data, &["run", "app"]).1.contains("twotwo"));
+
+    let (ok, out) = forge(&data, &["cache", "prune"]);
+    assert!(ok, "{out}");
+    assert!(forge(&data, &["run", "app"]).0, "the image outlives the cache");
+
+    fs::write(proj.join("Dockerfile"), "FROM base\nRUN exit 3\n").unwrap();
+    let (ok, out) = build(&[]);
+    assert!(!ok && out.contains("line 2") && out.contains("exit status: 3"), "{out}");
+    assert!(forge(&data, &["unshare", "--", "rm", "-rf", tmp.to_str().unwrap()]).0);
+}
