@@ -1,0 +1,230 @@
+# fastcon vs Docker: benchmark
+
+These are measurements of fastcon and Docker on one developer machine, using the same images and the
+same workloads on both sides. fastcon is rootless and daemonless: every container is a child of the
+command that started it. Docker runs a root daemon (dockerd, plus containerd and a shim per container).
+Rootless Docker is not installed on this machine, so it was not measured, and neither was podman.
+
+## How to run it
+
+```sh
+cargo build --release
+FASTCON=target/release/fastcon bench/run.sh            # all: start pull mem http updown c2c build fs
+FASTCON=target/release/fastcon bench/run.sh start mem  # some
+bench/summary.sh                                       # markdown table from bench/results/*.jsonl
+bench/run.sh clean                                     # scratch dir, fastcon-bench-api image, images it pulled
+```
+
+Each benchmark appends one JSON line per measurement to `bench/results/<bench>.jsonl`. Results are
+gitignored. Each line records the 1-minute load average and, for timed runs, every sample in run order.
+
+`N` is the number of runs for start latency (default 30, plus 3 warmup runs). `R` is the number of
+repeats of the slow benchmarks (default 5). `PULL_R` is the number of cold pulls (default 3).
+
+The measuring side is `bench/tool`, one static Go binary. It is mounted read-only into alpine
+containers on both runtimes, so the HTTP server, the echo server and the RTT client are identical code.
+
+fastcon's images, containers and build cache go to `BENCH_HOME` (default `~/.cache/fastcon-bench`),
+never the user's own store. This directory can't live in this worktree: the worktree is on an ntfs3
+mount, and fastcon's overlay fails there (`create …/merged/dev/null: Operation not permitted`). Docker
+objects are all named or labelled `fastcon-bench`, and cleanup removes only those.
+
+## Machine and method
+
+| | |
+|---|---|
+| CPU | AMD Ryzen 5 6600H, 6 cores / 12 threads, `performance` governor |
+| RAM | 14 GiB (15 GiB swap, mostly used by other work) |
+| OS | Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic, cgroup v2 |
+| Disk | NVMe, ext4 for `/var/lib/docker` and for fastcon's data dir |
+| Docker | 29.1.3, containerd snapshotter (overlayfs), runc. Compose 2.40.3. No buildx, so `docker build` uses the legacy builder |
+| fastcon | commit `4081713`, `cargo build --release` |
+| Go | 1.26.8 on the host; `golang:1.26-alpine` in the Dockerfile |
+| Date | 2026-12-15 |
+
+Other work was running on the machine: five worktrees compiling Rust, another session's fastcon
+cluster test, and 4 unrelated Docker containers. Each benchmark began only when the 1-minute load
+average was below 3:
+
+| bench | load before | bench | load before |
+|---|---|---|---|
+| start | 1.75 | updown | 1.79 |
+| pull | 2.93 | c2c | 1.77 |
+| mem | 1.60 | build | 1.67 |
+| http | 1.84 | fs | **5.16** (taken under load) |
+
+A first full run had updown, c2c, build and fs under load 4–9. Those four were re-run at the loads
+shown above. The earlier numbers pointed the same way, except that Docker's up and down were slower
+under load (3.1 s / 1.2 s).
+
+## Results
+
+Median of the runs; p95 or p99 where stated.
+
+| # | Benchmark | fastcon | Docker | Ratio |
+|---|---|---|---|---|
+| 1 | Start `run alpine -- /bin/true`, p50 / p95 (n=30) | **10.0 / 11.5 ms** | 303.7 / 315.9 ms | 30× faster |
+| 1 | Time to first output of `echo hi`, p50 / p95 (n=30) | **7.6 / 8.1 ms** | 173.1 / 289.8 ms | 23× faster |
+| 2 | Cold pull `alpine:3.20`, p50 (n=3) | **5.2 s** | 8.4 s | network-bound |
+| 2 | Cold pull `redis:7.2-alpine3.20`, p50 (n=3) | 15.4 s | **14.8 s** (spread 11.0–21.7 s) | network-bound |
+| 3 | Runtime RSS for 1 idle container with 1 published port | **9.6 MiB** (1.1 MiB anon), 3 processes | 15.1 MiB (4.2 MiB anon): shim + docker-proxy | |
+| 3 | Always-on daemon RSS | **0** | 169 MiB (117 MiB anon): dockerd + containerd | |
+| 4 | HTTP via published port, keep-alive, 1 client | **12,463 req/s**, p99 0.12 ms | 10,407 req/s, p99 0.15 ms | +20% |
+| 4 | HTTP via published port, keep-alive, 8 clients | **55,647 req/s**, p99 0.38 ms | 41,849 req/s, p99 0.43 ms | +33% |
+| 4 | HTTP via published port, new connection per request, 8 clients | 11,892 req/s, p99 1.49 ms | **12,721 req/s**, p99 1.29 ms | −7% |
+| 5 | `examples/demo` up: all healthy and serving | 3,218 ms | **2,585 ms** | 1.25× slower |
+| 5 | `examples/demo` down: everything stopped | 1,216 ms | **690 ms** | 1.8× slower |
+| 6 | Container-to-container TCP RTT, 1 byte, p50 / p99 | **22.9 / 35.8 µs** | 26.6 / 41.2 µs | −14% |
+| 7 | Build `demo/api`, cold | **6.2 s** | 12.6 s | 2× faster |
+| 7 | Build, no change | **7 ms** | 251 ms | 36× faster |
+| 7 | Build after a one-line edit | **315 ms** | 11.9 s | 38× faster |
+| 8 | Overlay write of 512 MB + fsync (under load 5) | 1,313 MB/s | 1,141 MB/s | noise |
+| 8 | Overlay read, page cache warm (under load 5) | 15.5 GB/s | 15.5 GB/s | equal |
+
+References on the host itself: HTTP straight to the same server on loopback did 16,198 req/s (1
+client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback TCP RTT was 21.6 µs p50.
+
+### What each benchmark does
+
+1. **Start.** `benchtool time` forks the command and stops the clock at exit, or at the first stdout
+   byte. The image is already local. The commands are `fastcon run alpine -- …` and
+   `docker run --rm alpine …`.
+2. **Pull.** fastcon pulls into a fresh `XDG_DATA_HOME` for every run. Docker pulls with `docker rmi`
+   before each run. Both use tags that Docker didn't have locally, so its pull was cold too. The
+   `alpine:latest` already on the machine, and the other `redis:*-alpine` images, were not touched.
+   These are anonymous Docker Hub pulls on a home connection: the number measures the network as much
+   as the runtime.
+3. **Memory.** `sleep 3600` runs with `-p 127.0.0.1:PORT:8080` on both runtimes. The numbers are
+   `VmRSS` and `RssAnon` from `/proc/*/status`.
+   - fastcon: the whole process tree of `fastcon run`, minus `sleep`. That is the `fastcon run`
+     process, its in-namespace child (init) and the port forwarder.
+   - Docker: the container's `containerd-shim-runc-v2` and its `docker-proxy`.
+   - Daemons: `dockerd` and `containerd` in total, with 4 other containers running. They are there
+     whether or not any container runs.
+4. **HTTP.** `benchtool serve`, a Go `net/http` server answering `ok\n`, runs in an alpine container.
+   It is published on `127.0.0.1`. `benchtool http` loads it for 10 s after a 2 s warmup. Loopback
+   traffic to a Docker-published `127.0.0.1` port goes through `docker-proxy`, because
+   `route_localnet=0`, so this compares fastcon's forwarder with docker-proxy.
+5. **Up/down.** A copy of `examples/demo` (redis with a `redis-cli ping` health check every 1 s, and 2
+   replicas of the Go api that wait for it), started with `fastcon up`. The Docker side is
+   `bench/docker/compose.yml`: the same redis health check, and `depends_on: service_healthy`. Its
+   `api1`/`api2` services each get their own host port, because compose can't put 2 replicas behind
+   one port, and `replicas: 2` with a port range raced on bind here. The api image was prebuilt with
+   the Dockerfile from item 7, and fastcon's build was also done before timing.
+   - "Up" ends when every service is healthy and the api answers HTTP 200. For fastcon, that is
+     `fastcon ps` showing 3 healthy replicas plus a successful curl. For Docker, it is
+     `compose up -d --wait`, then a successful curl on both ports.
+   - "Down" is `fastcon down` until the `up` process exits, against `docker compose down`. Volumes are
+     kept on both sides.
+6. **Container to container.** An echo server and an RTT client, both `benchtool` in alpine.
+   - fastcon: two services in a `fastcon.toml` under `fastcon dev`, on the project network, with the
+     client dialling `srv:9000`.
+   - Docker: a user network `fastcon-bench-net`.
+   - Each run is 20,000 measured 1-byte round trips over one `TCP_NODELAY` connection, after 2,000
+     warmup round trips.
+7. **Build.** A copy of `examples/demo/api`.
+   - fastcon: `fastcon build .` with its `fastcon.build.toml`, which runs the host `go build` with
+     `CGO_ENABLED=0` into `rootfs/`. A cold run wipes fastcon's build cache, `rootfs/` and a dedicated
+     `GOCACHE`.
+   - Docker: `bench/docker/Dockerfile.api` builds in `golang:1.26-alpine` (already local) and copies
+     to `scratch`. A cold run is `--no-cache`.
+   - The edit rewrites `const version` in `main.go`.
+8. **Filesystem.** busybox `dd` inside the container, writing 512 MB to `/f` with `conv=fsync`, then
+   reading it back. Both runtimes use kernel overlayfs on the same ext4 filesystem.
+
+## Analysis
+
+### Where fastcon wins
+
+- **Start latency, by 30×.** `fastcon run` is a fork, namespace setup, an overlay mount and an exec,
+  about 10 ms in total. `docker run` makes a round trip from the CLI to dockerd, then containerd, then a
+  new shim, then runc. It also creates and deletes container records, a network namespace with a veth
+  on the bridge, and iptables rules. That chain costs about 300 ms on this machine, and 170 ms before
+  the first output. This is the most solid result here: the spread is tight on both sides.
+- **Memory.** There is no daemon. The per-container cost is 1.1 MiB of anonymous memory. The rest of
+  the 9.6 MiB RSS is fastcon's own binary pages, shared between its 3 processes and counted 3 times.
+  Docker pays 4.2 MiB anon per container (shim and proxy), plus about 117 MiB anon of daemons that
+  stay resident.
+- **Port forwarding with keep-alive: 20–33% more throughput.** fastcon's forwarder is a process in the
+  container's network namespace. It accepts on the host socket and connects to `127.0.0.1:port`
+  inside, a plain user-space copy. docker-proxy is also a user-space copy, but it also dials across
+  the bridge to the container's IP. Neither comes near direct loopback (74.9k req/s).
+- **Container-to-container latency, by 14%.** fastcon is within 1.3 µs of plain loopback. Docker's
+  bridge path is about 5 µs slower; it likely pays for the netfilter hooks Docker installs on the
+  bridge. That cause wasn't profiled.
+- **Builds.** The no-change rebuild is a cache lookup: 7 ms against Docker's 251 ms. The one-line edit
+  is where the gap is biggest, 315 ms against 11.9 s. This isn't magic, and it isn't all fastcon's
+  doing: fastcon runs the host's `go build`, which keeps Go's compile cache between builds. The
+  Dockerfile recompiles all of `net/http` in a fresh layer every time. With BuildKit and
+  `RUN --mount=type=cache,target=/root/.cache/go-build`, Docker would recover most of that gap. But
+  buildx isn't installed here, and the legacy builder doesn't support cache mounts. The cold build
+  (6.2 s against 12.6 s) is the fairer comparison: both compile everything from nothing, and Docker
+  adds per-step containers, layer commits and the scratch export.
+
+### Where fastcon loses
+
+- **Multi-service up and down, by 25% and 80%.** It is not doing more work: it waits on 1-second
+  timers. See the performance bug below. Docker compose reacts to events and finishes the same demo in
+  2.6 s up and 0.7 s down.
+- **Port forwarding with a new connection per request: 7% slower, with a worse p99 (1.49 against
+  1.29 ms).** For every accepted connection, fastcon's forwarder spawns an OS thread, which connects
+  inside and then spawns a second thread for the other direction (`serve` and `splice` in
+  `src/linux.rs`). That is two thread creations per connection. docker-proxy uses goroutines. With
+  keep-alive this cost is paid once, so it doesn't show.
+- **Pull: no clear winner.** fastcon was faster on the small image (5.2 s against 8.4 s) and about
+  equal on redis (15.4 s against 14.8 s), where Docker's spread was large (11.0–21.7 s). Both are
+  dominated by Docker Hub and the network. fastcon fetches layers one at a time (`layer 1/7 …`), while
+  Docker downloads them in parallel. On a faster link with many layers, that should favour Docker.
+  This wasn't isolated here.
+
+### Not a difference
+
+- **Filesystem.** Both runtimes are kernel overlayfs on the same disk, so read throughput is
+  identical. The fsync write numbers moved by 2× from run to run under load 5 on both sides: the
+  first fastcon run was 543 MB/s, later runs 1.3–1.5 GB/s. Treat them as equal.
+
+## Performance bug: `fastcon up` and `down` wait on 1-second ticks
+
+This is reported, not fixed. A timestamped trace of `fastcon up` on the demo (ms since start):
+
+```
+  115ms fastcon: project demo up; Ctrl-C (or `fastcon down`) stops it
+ 1112ms fastcon: cache-1 starting            <- ~1 s before the first container starts
+ 1427ms redis: Ready to accept connections
+ 2174ms fastcon: cache-1 healthy             <- ~750 ms after redis was ready
+ 2178ms fastcon: api-1 starting / api-2 starting
+ 2193ms api v1 listening on :8080
+ 3240ms fastcon: api-1 healthy               <- ~1 s after the api was listening
+         (`fastcon down` run here, at ~3250ms)
+ 4242ms fastcon: stopping project demo       <- ~1 s after the SIGTERM
+ 4348ms fastcon: cache-1 stopped             <- the actual stop took ~100 ms
+```
+
+There are three causes, all in `src/orch/up.rs`:
+
+1. The controller loop calls `rx.recv_timeout(Duration::from_secs(1))` *before* its first
+   `reconcile()`, so nothing starts for the first second.
+2. A new replica gets `next_probe: now + Duration::from_secs(1)`, and while it is `Starting` it is
+   re-probed only every 1 s (`r.next_probe = now + … Duration::from_secs(1)`). So each dependency
+   level costs up to a second after the service is actually ready.
+3. SIGTERM only sets `STOP`, which the loop checks after `recv_timeout` returns: up to 1 s of latency
+   before `shutdown()` starts. That is most of `down`'s 1.2 s.
+
+About 0.4 s of the 3.2 s `up` is real work; the rest is ticks. Some possible fixes: reconcile once
+before the first wait; probe a new replica right away, then back off, for example 100 ms, 200 ms,
+400 ms and so on up to `interval`; and make the stop signal wake the loop, by sending an event on the
+channel or using a self-pipe. With those, `up` and `down` would likely beat compose, as single
+`fastcon run` already does.
+
+## Caveats
+
+- This is one machine, with other work running on it; see the load table above. Start latency, memory,
+  RTT and build times were stable from run to run. Pull, HTTP with new connections, and fs were not.
+- `docker build` uses the legacy builder, because buildx isn't installed. BuildKit has a different
+  cold-build profile and supports Go cache mounts.
+- The compose file runs the api replicas as 2 services on 2 ports, while fastcon runs 2 replicas
+  behind one port. The health gating is the same.
+- Docker's daemon RSS includes the state of 4 unrelated containers running at the time.
+- Rootless Docker and podman weren't measured. Both would be closer to fastcon's security model, and
+  both would replace docker-proxy with slirp4netns, pasta or rootlesskit, which usually costs
+  network throughput.
