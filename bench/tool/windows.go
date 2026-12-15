@@ -39,6 +39,7 @@ func init() {
 var (
 	k32      = syscall.NewLazyDLL("kernel32.dll")
 	genCtrl  = k32.NewProc("GenerateConsoleCtrlEvent")
+	setCtrl  = k32.NewProc("SetConsoleCtrlHandler")
 	openProc = k32.NewProc("OpenProcess")
 	memInfo  = k32.NewProc("K32GetProcessMemoryInfo")
 )
@@ -262,9 +263,14 @@ func (s *suite) conformForge(forge, root, vol, p string) {
 	for _, ev := range []string{"c", "break"} {
 		os.Remove(pids)
 		os.Remove(pids + ".child")
-		c := exec.Command(os.Args[0], append([]string{"ctrl", ev, pids}, append(f("--name", "ctrl", "-v", vol), "spawn", pids)...)...)
+		self, err := os.Executable()
+		die2(err)
+		c := exec.Command(self, append([]string{"ctrl", ev, pids}, append(f("--name", "ctrl", "-v", vol), "spawn", pids)...)...)
 		c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000} // CREATE_NO_WINDOW: a new, hidden console
-		o, _ := c.CombinedOutput()
+		o, err := c.CombinedOutput()
+		if err != nil {
+			o = append(o, err.Error()...)
+		}
 		a, b := readPid(pids), readPid(pids+".child")
 		s.check("ctrl-"+ev+"-stops-container", fmt.Sprint(strings.TrimSpace(string(o)), " ", yes(a > 0 && !alive(a) && !alive(b))), "forge-exited yes")
 		s.check("ctrl-"+ev+"-removes-access", clean(), "yes")
@@ -388,6 +394,7 @@ func memory(pid int) (uint64, uint64) {
 
 // ctrl EVENT READYFILE CMD...: run CMD in this console, then send the event to the whole console.
 func ctrl(args []string) {
+	setCtrl.Call(0, 0) // "ignore Ctrl-C" is inherited, and started over SSH we have it: an interactive shell doesn't
 	signal.Notify(make(chan os.Signal, 8), os.Interrupt) // a handler, not "ignore": children would inherit that
 	cmd := exec.Command(args[2], args[3:]...)
 	die2(cmd.Start())
