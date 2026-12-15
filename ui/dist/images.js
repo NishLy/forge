@@ -1,7 +1,7 @@
 // Local images, Docker Hub search, pulling and running.
 
 import { bytes, plain, words } from './lib.js'
-import { ask, empty, fail, h, invoke, Channel, redraw, table } from './ui.js'
+import { ask, button, empty, fail, h, invoke, Channel, redraw, table } from './ui.js'
 
 const pulls = new Map() // image -> forge's last progress line
 let images = null
@@ -38,7 +38,7 @@ const progress = () => [...pulls].map(([image, line]) => h('p', { role: 'status'
 export function imagesView(app) {
   const list = h('div', { class: 'stack' })
   const input = h('input', { 'aria-label': 'Image to pull', placeholder: 'nginx:1.27 or ghcr.io/org/app:tag', required: true })
-  const form = h('form', { class: 'bar', onsubmit: e => { e.preventDefault(); pull(input.value.trim()); input.value = '' } }, input, h('button', { class: 'primary' }, 'Pull'))
+  const form = h('form', { class: 'bar', onsubmit: e => { e.preventDefault(); pull(input.value.trim()); input.value = '' } }, input, button('download', 'Pull', { class: 'primary' }))
   const deleting = new Set()
 
   async function remove(i) {
@@ -57,13 +57,13 @@ export function imagesView(app) {
   function draw() {
     redraw(list, [images, [...pulls], [...deleting]], () => [
       ...progress(),
-      !images ? empty('Loading…') : !images.length ? empty('No images yet. Pull one above, or search Docker Hub.')
+      !images ? empty('Loading…') : !images.length ? empty('No images yet. Pull one above, or search Docker Hub.', 'layers')
         : table(['Name', 'Status', 'Size', 'Created', ''], images.map(i => h('tr', {},
           h('td', { class: 'wrap' }, i.name), h('td', {}, i.in_use ? 'In use' : 'Unused'), h('td', {}, bytes(i.size)),
           h('td', {}, i.created ? new Date(i.created).toLocaleDateString() : ''),
           h('td', { class: 'actions' },
-            h('button', { 'data-key': `run ${i.id}`, 'aria-label': `Run ${i.name}`, onclick: () => runDialog(app, i.name) }, 'Run…'),
-            h('button', { 'data-key': `delete ${i.id}`, 'aria-label': `Delete ${i.name}`, disabled: i.in_use || deleting.has(i.id), title: i.in_use ? 'Stop its containers first' : null, onclick: () => remove(i) }, 'Delete'))))),
+            button('play', 'Run…', { 'data-key': `run ${i.id}`, 'aria-label': `Run ${i.name}`, onclick: () => runDialog(app, i.name) }),
+            button('trash', 'Delete', { 'data-key': `delete ${i.id}`, 'aria-label': `Delete ${i.name}`, disabled: i.in_use || deleting.has(i.id), title: i.in_use ? 'Stop its containers first' : null, onclick: () => remove(i) }))))),
     ])
   }
   const view = { el: h('div', { class: 'page' }, h('h2', {}, 'Images'), form, list), draw, close: () => { current = null } }
@@ -76,7 +76,7 @@ export function hubView(app) {
   const list = h('div', { class: 'stack' })
   const input = h('input', { type: 'search', 'aria-label': 'Search Docker Hub', placeholder: 'Search Docker Hub', required: true })
   input.value = found.term
-  const form = h('form', { class: 'bar', onsubmit: search }, input, h('button', { class: 'primary' }, 'Search'))
+  const form = h('form', { class: 'bar', onsubmit: search }, input, button('search', 'Search', { class: 'primary' }))
 
   async function search(e) {
     e.preventDefault()
@@ -95,14 +95,14 @@ export function hubView(app) {
     const have = new Set((images ?? []).map(i => i.name.replace(/:latest$/, '')))
     redraw(list, [found, [...pulls], [...have]], () => [
       ...progress(),
-      found.busy ? empty('Searching…') : !found.rows ? empty('Find an image to pull and run.')
-        : !found.rows.length ? empty(`Nothing on Docker Hub matches “${found.term}”.`)
+      found.busy ? empty('Searching…') : !found.rows ? empty('Find an image to pull and run.', 'cloud')
+        : !found.rows.length ? empty(`Nothing on Docker Hub matches “${found.term}”.`, 'search')
           : table(['Image', 'Pulls', 'Stars', ''], found.rows.map(r => h('tr', {},
             h('td', { class: 'wrap' }, h('strong', {}, r.name), r.official ? h('span', { class: 'tag' }, 'Official') : '', h('br'), h('span', { class: 'muted' }, r.description ?? '')),
             h('td', {}, Intl.NumberFormat('en', { notation: 'compact' }).format(r.pulls ?? 0)), h('td', {}, (r.stars ?? 0).toLocaleString()),
             h('td', { class: 'actions' }, have.has(r.name)
-              ? h('button', { 'data-key': `run ${r.name}`, 'aria-label': `Run ${r.name}`, onclick: () => runDialog(app, r.name) }, 'Run…')
-              : h('button', { 'data-key': `pull ${r.name}`, 'aria-label': `Pull ${r.name}`, disabled: pulls.has(r.name), onclick: () => pull(r.name) }, 'Pull'))))),
+              ? button('play', 'Run…', { 'data-key': `run ${r.name}`, 'aria-label': `Run ${r.name}`, onclick: () => runDialog(app, r.name) })
+              : button('download', 'Pull', { 'data-key': `pull ${r.name}`, 'aria-label': `Pull ${r.name}`, disabled: pulls.has(r.name), onclick: () => pull(r.name) }))))),
     ])
   }
   const view = { el: h('div', { class: 'page' }, h('h2', {}, 'Docker Hub'), form, list), draw, close: () => { current = null } }
@@ -116,7 +116,7 @@ function runDialog(app, image) {
   const field = (id, label, hint, control) => h('p', {}, h('label', { for: `run-${id}` }, label), control, h('small', { class: 'muted' }, hint))
   const area = (id, placeholder) => h('textarea', { id: `run-${id}`, rows: 2, placeholder, spellcheck: 'false' })
   const error = h('p', { class: 'notice', role: 'alert', hidden: true })
-  const go = h('button', { class: 'primary' }, 'Run')
+  const go = button('play', 'Run', { class: 'primary' })
   const name = h('input', { id: 'run-name', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9\\-]*', title: 'Letters, digits and -' })
   name.value = image.split('/').at(-1).split(/[:@]/)[0].replace(/[^A-Za-z0-9-]/g, '-').replace(/^-+/, '')
   const box = h('dialog', { class: 'run', 'aria-labelledby': 'run-title', onclose: () => box.remove() },
@@ -145,7 +145,7 @@ function runDialog(app, image) {
     field('env', 'Environment', 'One per line.', area('env', 'KEY=value')),
     field('cmd', 'Command', "Leave empty for the image's own.", h('input', { id: 'run-cmd', spellcheck: 'false' })),
     error,
-    h('div', { class: 'bar end' }, h('button', { type: 'button', onclick: () => box.close() }, 'Cancel'), go)))
+    h('div', { class: 'bar end' }, button('close', 'Cancel', { type: 'button', onclick: () => box.close() }), go)))
   document.body.append(box)
   box.showModal()
 }

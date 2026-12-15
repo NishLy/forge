@@ -1,5 +1,7 @@
-// node ui/check.mjs: checks the pure helpers in dist/lib.js.
+// node ui/check.mjs: checks the pure helpers in dist/lib.js, and that every icon used exists.
 import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { ICONS } from './dist/icons.js'
 import { bytes, ceiling, merge, mount, plain, port, sample, words } from './dist/lib.js'
 
 assert.equal(plain('\x1b[1;32mapi |\x1b[0m ok\r\n'), 'api | ok\n')
@@ -25,4 +27,8 @@ assert.deepEqual(words(`sh -c 'echo "a b"' "" a\\ b "x'\\"y"`), ['sh', '-c', 'ec
 assert.throws(() => words('echo "a'))
 assert.deepEqual([0, 3, 70, 130].map(n => ceiling(n)), [1, 5, 100, 200])
 for (const n of [1, 1500, 700000, 1023 * 1024]) assert.ok(ceiling(n, 1024) >= n && ceiling(n, 1024) <= n * 2.6, n)
+const dist = new URL('dist/', import.meta.url)
+for (const f of readdirSync(dist).filter(f => /\.(js|html)$/.test(f))) {
+  for (const [, name] of readFileSync(new URL(f, dist), 'utf8').matchAll(/(?:\b(?:button|icon)\('|data-icon=")(\w+)/g)) assert.ok(ICONS[name], `${f}: no icon ${name}`)
+}
 console.log('ok')

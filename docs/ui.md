@@ -2,7 +2,7 @@
 
 `ui/` is a small Tauri 2 window over the `forge` command, for Linux. It lists projects, starts and stops
 them, and manages their containers, images and volumes. It has no daemon and keeps no state of its own
-beyond the list of `forge.toml` files you added.
+beyond the list of `forge.toml` files you added and the theme you chose.
 
 ## Build
 
@@ -51,6 +51,8 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
 - Memory is the sum of the processes' resident memory, or the cgroup's figure for services with limits.
 - Containers of `forge dev` and `forge run` are not listed.
 - A project you added, or stopped here, stays listed; **Remove** only takes it off the list.
+- **Light**, **Dark** and **System** at the bottom of the sidebar set the theme; System, the default, follows the
+  desktop. The title bar and file dialogs always follow the desktop, and the Exec terminal is always dark.
 - Closing the window leaves projects running. If you close it while one is still starting, the error, if
   any, is lost.
 

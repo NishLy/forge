@@ -1,5 +1,6 @@
 // DOM helpers shared by the views. All text goes in through textContent.
 
+import { ICONS } from './icons.js'
 import { plain } from './lib.js'
 
 const { core, dialog } = window.__TAURI__
@@ -20,6 +21,22 @@ export function h(tag, props = {}, ...children) {
   el.append(...children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false))
   return el
 }
+
+export function svg(tag, attrs) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag)
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v)
+  return el
+}
+
+/** An icon next to a text label, so hidden from screen readers. */
+export function icon(name) {
+  const el = svg('svg', { class: 'icon', viewBox: '0 0 24 24', 'aria-hidden': 'true' })
+  el.append(svg('path', { d: ICONS[name] }))
+  return el
+}
+
+/** button('play', 'Start', { onclick }); without a label, give an aria-label. */
+export const button = (name, label, props) => h('button', props, icon(name), label)
 
 /**
  * Rebuilds el's children only when `state` changed, and keeps focus on the element with the same data-key,
@@ -49,23 +66,23 @@ export function poll(fn, ms) {
 export function fail(title, error) {
   const text = `${title}: ${plain(String(error))}`
   if ([...$('notices').children].some(n => n.firstChild.textContent === text)) return
-  const box = h('div', { class: 'notice' }, h('span', {}, text), h('button', { 'aria-label': 'Dismiss', onclick: () => box.remove() }, '×'))
+  const box = h('div', { class: 'notice' }, h('span', {}, text), button('close', '', { 'aria-label': 'Dismiss', title: 'Dismiss', onclick: () => box.remove() }))
   $('notices').append(box)
 }
 
 /** Asks in a modal dialog; resolves to whether the user went ahead. */
-export function ask(title, text, action) {
+export function ask(title, text, action, actionIcon = 'trash') {
   return new Promise(done => {
     const box = h('dialog', { class: 'ask', 'aria-labelledby': 'ask-title', onclose: () => { box.remove(); done(box.returnValue === 'yes') } },
       h('form', { method: 'dialog' },
         h('h2', { id: 'ask-title' }, title), h('p', {}, text),
-        h('div', { class: 'bar end' }, h('button', { value: 'no', autofocus: true }, 'Cancel'), h('button', { value: 'yes', class: 'danger' }, action))))
+        h('div', { class: 'bar end' }, button('close', 'Cancel', { value: 'no', autofocus: true }), button(actionIcon, action, { value: 'yes', class: 'danger' }))))
     document.body.append(box)
     box.showModal()
   })
 }
 
-export const empty = text => h('p', { class: 'empty muted' }, text)
+export const empty = (text, name) => h('p', { class: 'empty muted' }, name && icon(name), text)
 
 /** A table: heads are column names, rows are <tr> elements. */
 export const table = (heads, rows) => h('div', { class: 'scroll' }, h('table', {},

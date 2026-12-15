@@ -4,7 +4,7 @@ import { bytes, merge, plain, port, sample } from './lib.js'
 import { MAX_SAMPLES } from './chart.js'
 import { detail } from './detail.js'
 import { hubView, imagesView } from './images.js'
-import { $, ask, empty, fail, h, invoke, pickFile, poll, redraw, table } from './ui.js'
+import { $, ask, button, empty, fail, h, icon, invoke, pickFile, poll, redraw, table } from './ui.js'
 import { volumesView } from './volumes.js'
 
 let known = [], loaded = false
@@ -133,15 +133,15 @@ function containersView() {
     const busy = app.busy.get(p.file)
     const key = (what, id = '') => ({ 'data-key': `${what} ${p.file} ${id}` })
     const head = h('tr', { class: 'project' },
-      h('td', { colspan: 2 }, h('button', { class: 'link', ...key('open'), title: p.file, onclick: () => app.go('detail', { file: p.file }) }, p.project)),
-      h('td', { colspan: 5 }, h('span', { class: p.running && !busy ? 'healthy' : 'muted' }, busy ?? (p.running ? 'running' : p.replicas.length ? 'controller stopped' : 'stopped'))),
+      h('td', { colspan: 2 }, button('box', p.project, { class: 'link', ...key('open'), title: p.file, onclick: () => app.go('detail', { file: p.file }) })),
+      h('td', { colspan: 5 }, h('span', { class: `status ${p.running && !busy ? 'healthy' : 'muted'}` }, busy ?? (p.running ? 'running' : p.replicas.length ? 'controller stopped' : 'stopped'))),
       h('td', { class: 'actions' },
         p.running || (p.replicas.length && !busy)
           // Replicas can outlive a killed controller; Stop still has to reach them.
-          ? h('button', { ...key('toggle'), 'aria-label': `Stop ${p.project}`, disabled: !!busy && busy !== 'starting…', onclick: () => app.down(p.file) }, 'Stop')
-          : h('button', { ...key('toggle'), class: 'primary', 'aria-label': `Start ${p.project}`, disabled: !!busy, onclick: () => app.up(p.file) }, 'Start'),
-        p.created ? h('button', { ...key('delete'), 'aria-label': `Delete ${p.project}`, disabled: !!busy, onclick: () => remove(p) }, 'Delete')
-          : p.addedOnly && h('button', { ...key('delete'), 'aria-label': `Remove ${p.project} from list`, title: 'Only removes it from this list', disabled: !!busy, onclick: () => { saveAdded(added.filter(f => f !== p.file)); draw() } }, 'Remove')))
+          ? button('stop', 'Stop', { ...key('toggle'), 'aria-label': `Stop ${p.project}`, disabled: !!busy && busy !== 'starting…', onclick: () => app.down(p.file) })
+          : button('play', 'Start', { ...key('toggle'), class: 'primary', 'aria-label': `Start ${p.project}`, disabled: !!busy, onclick: () => app.up(p.file) }),
+        p.created ? button('trash', 'Delete', { ...key('delete'), 'aria-label': `Delete ${p.project}`, disabled: !!busy, onclick: () => remove(p) })
+          : p.addedOnly && button('close', 'Remove', { ...key('delete'), 'aria-label': `Remove ${p.project} from list`, title: 'Only removes it from this list', disabled: !!busy, onclick: () => { saveAdded(added.filter(f => f !== p.file)); draw() } })))
     const names = [...new Set([...Object.keys(p.services), ...p.replicas.map(r => r.service)])]
     return [head, ...names.flatMap(s => service(p, s, key))]
   }
@@ -151,11 +151,11 @@ function containersView() {
     const busy = app.busy.get(`${p.file} ${s}`)
     const rows = p.replicas.filter(r => r.service === s)
     const locked = !p.running || !!busy || app.busy.has(p.file)
-    const set = (what, label, text, n) => h('button', { ...key(what, s), 'aria-label': label, disabled: locked || n < 0, onclick: () => app.scale(p, s, n) }, text)
-    const count = h('td', { class: 'count' }, set('less', `One replica less of ${s}`, '−', want - 1), h('span', { 'aria-label': `${want} replicas wanted` }, want), set('more', `One replica more of ${s}`, '+', want + 1))
-    const toggle = want ? set('service', `Stop ${s}`, 'Stop', 0) : set('service', `Start ${s}`, 'Start', 1)
+    const set = (what, label, name, text, n) => button(name, text, { ...key(what, s), 'aria-label': label, title: text ? null : label, disabled: locked || n < 0, onclick: () => app.scale(p, s, n) })
+    const count = h('td', { class: 'count' }, set('less', `One replica less of ${s}`, 'minus', '', want - 1), h('span', { 'aria-label': `${want} replicas wanted` }, want), set('more', `One replica more of ${s}`, 'plus', '', want + 1))
+    const toggle = want ? set('service', `Stop ${s}`, 'stop', 'Stop', 0) : set('service', `Start ${s}`, 'play', 'Start', 1)
     if (!rows.length) {
-      return [h('tr', {}, h('td', { class: 'name' }, s), h('td'), h('td', { class: 'muted' }, busy ?? (want ? 'waiting to start' : 'stopped')), h('td'), h('td'), h('td'), count, h('td', { class: 'actions' }, toggle))]
+      return [h('tr', {}, h('td', { class: 'name' }, s), h('td'), h('td', {}, h('span', { class: 'status muted' }, busy ?? (want ? 'waiting to start' : 'stopped'))), h('td'), h('td'), h('td'), count, h('td', { class: 'actions' }, toggle))]
     }
     return rows.map((r, i) => {
       const now = app.history(p.file, r.name).at(-1)
@@ -163,26 +163,41 @@ function containersView() {
       return h('tr', {},
         h('td', { class: 'name' }, h('button', { class: 'link', ...key('replica', r.name), onclick: () => app.go('detail', { file: p.file, name: r.name }) }, r.name)),
         h('td', { class: 'wrap muted' }, r.image ?? ''),
-        h('td', { class: doing ? 'muted' : r.state }, doing ?? r.state + (r.old ? ' (old version)' : '')),
+        h('td', {}, h('span', { class: `status ${doing ? 'muted' : r.state}` }, doing ?? r.state + (r.old ? ' (old version)' : ''))),
         h('td', { class: 'number' }, now ? `${now.cpu.toFixed(1)}%` : ''), h('td', { class: 'number' }, now ? bytes(now.memory) : ''),
-        h('td', {}, r.ports.map(port).map(o => h('button', { class: 'link', ...key(`port ${o.host}`, r.name), title: `Open http://${o.host}`, onclick: () => invoke('open_port', { addr: o.host }).catch(e => fail('Cannot open the browser', e)) }, o.label))),
+        h('td', { class: 'ports' }, r.ports.map(port).map(o => button('external', o.label, { class: 'link', ...key(`port ${o.host}`, r.name), title: `Open http://${o.host}`, onclick: () => invoke('open_port', { addr: o.host }).catch(e => fail('Cannot open the browser', e)) }))),
         i ? h('td') : count,
-        h('td', { class: 'actions' }, h('button', { ...key('restart', r.name), 'aria-label': `Restart ${r.name}`, disabled: !p.running || !!doing || r.state === 'dead' || r.state === 'stopping', onclick: () => app.restart(p, r) }, 'Restart'), i ? '' : toggle))
+        h('td', { class: 'actions' }, button('restart', 'Restart', { ...key('restart', r.name), 'aria-label': `Restart ${r.name}`, disabled: !p.running || !!doing || r.state === 'dead' || r.state === 'stopping', onclick: () => app.restart(p, r) }), i ? '' : toggle))
     })
   }
 
   return {
-    el: h('div', { class: 'page' }, h('div', { class: 'bar' }, h('h2', { class: 'grow' }, 'Containers'), h('button', { onclick: add }, 'Add project…')), list),
+    el: h('div', { class: 'page' }, h('div', { class: 'bar' }, h('h2', { class: 'grow' }, 'Containers'), button('plus', 'Add project…', { onclick: add })), list),
     draw() {
       const projects = app.projects()
       const usage = projects.flatMap(p => p.replicas.map(r => app.history(p.file, r.name).at(-1)))
       redraw(list, [projects, usage, loaded, [...app.busy]], () => !loaded ? empty('Loading…')
         : projects.length ? table(['Name', 'Image', 'Status', 'CPU', 'Memory', 'Ports', 'Replicas', ''], projects.flatMap(project))
-          : empty('No containers yet. Run an image from Images or Docker Hub, or add a forge.toml.'))
+          : empty('No containers yet. Run an image from Images or Docker Hub, or add a forge.toml.', 'box'))
     },
   }
 }
 
+function setTheme(theme) {
+  if (theme) {
+    localStorage.setItem('theme', theme)
+    document.documentElement.dataset.theme = theme
+  } else {
+    localStorage.removeItem('theme')
+    delete document.documentElement.dataset.theme
+  }
+  for (const b of themeButtons) b.setAttribute('aria-pressed', b.dataset.themeChoice === theme)
+}
+
+for (const b of document.querySelectorAll('[data-icon]')) b.prepend(icon(b.dataset.icon))
+const themeButtons = document.querySelectorAll('[data-theme-choice]')
+for (const b of themeButtons) b.onclick = () => setTheme(b.dataset.themeChoice)
+setTheme(document.documentElement.dataset.theme ?? '')
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => app.go(b.dataset.view)
 app.go('containers')
 refresh()

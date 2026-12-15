@@ -1,7 +1,7 @@
 // The file explorer, for replicas and volumes.
 
 import { bytes } from './lib.js'
-import { ask, empty, fail, h, invoke, pickFile, pickSave, table } from './ui.js'
+import { ask, button, empty, fail, h, icon, invoke, pickFile, pickSave, table } from './ui.js'
 
 const join = (dir, name) => (dir === '/' ? '' : dir) + '/' + name
 
@@ -27,27 +27,27 @@ export function fileBrowser(place) {
         h('nav', { class: 'crumbs', 'aria-label': 'Path' },
           h('button', { class: 'link', onclick: () => open('/') }, '/'),
           parts.map((p, i) => [h('button', { class: 'link', onclick: () => open('/' + parts.slice(0, i + 1).join('/')) }, p), i < parts.length - 1 ? '/' : ''])),
-        h('button', { onclick: () => open(dir) }, 'Refresh'),
-        h('button', { onclick: importFile }, 'Import file…')),
+        button('restart', 'Refresh', { onclick: () => open(dir) }),
+        button('upload', 'Import file…', { onclick: importFile })),
       list.truncated ? h('p', { class: 'muted' }, `Only the first ${list.entries.length} entries are shown.`) : '',
       list.entries.length || dir !== '/' ? table(['Name', 'Size', 'Modified', 'Mode', ''], [
-        dir === '/' ? null : h('tr', {}, h('td', { colspan: 5 }, h('button', { class: 'link', onclick: () => open('/' + parts.slice(0, -1).join('/')) }, '.. (up)'))),
+        dir === '/' ? null : h('tr', {}, h('td', { colspan: 5 }, button('back', '.. (up)', { class: 'link', onclick: () => open('/' + parts.slice(0, -1).join('/')) }))),
         ...list.entries.map(row),
-      ].filter(Boolean)) : empty('This directory is empty.'))
+      ].filter(Boolean)) : empty('This directory is empty.', 'folder'))
   }
 
   function row(e) {
     const path = join(dir, e.name)
     const opens = e.dir || e.kind === 'file' || e.kind === 'link'
     return h('tr', {},
-      h('td', {}, opens ? h('button', { class: 'link', onclick: () => (e.dir ? open(path) : edit(path)) }, e.name + (e.dir ? '/' : '')) : e.name,
+      h('td', {}, opens ? h('button', { class: 'link', onclick: () => (e.dir ? open(path) : edit(path)) }, icon(e.dir ? 'folder' : 'file'), e.name + (e.dir ? '/' : '')) : e.name,
         e.link === null ? '' : h('span', { class: 'muted' }, ` → ${e.link}`)),
       h('td', {}, e.kind === 'file' ? bytes(e.size) : ''),
       h('td', {}, new Date(e.modified * 1000).toLocaleString()),
       h('td', {}, e.mode),
       h('td', { class: 'actions' },
-        e.kind === 'file' && h('button', { 'aria-label': `Export ${e.name}`, onclick: () => exportFile(path, e.name) }, 'Export…'),
-        h('button', { 'aria-label': `Delete ${e.name}`, onclick: () => remove(path, e) }, 'Delete')))
+        e.kind === 'file' && button('download', 'Export…', { 'aria-label': `Export ${e.name}`, onclick: () => exportFile(path, e.name) }),
+        button('trash', 'Delete', { 'aria-label': `Delete ${e.name}`, onclick: () => remove(path, e) })))
   }
 
   async function edit(path) {
@@ -61,7 +61,7 @@ export function fileBrowser(place) {
     box.value = text
     text = box.value // the browser normalizes line ends
     dirty = () => box.value !== text
-    const save = h('button', { class: 'primary', onclick: async () => {
+    const save = button('save', 'Save', { class: 'primary', onclick: async () => {
       save.disabled = true
       const sent = box.value
       try {
@@ -72,17 +72,17 @@ export function fileBrowser(place) {
       }
       save.disabled = !dirty()
       box.focus() // a disabled button drops the focus
-    } }, 'Save')
+    } })
     save.disabled = true
     box.oninput = () => { save.disabled = !dirty() }
     el.replaceChildren(
-      h('div', { class: 'bar' }, h('strong', { class: 'grow' }, path), h('button', { onclick: async () => { if (await leave()) open(dir) } }, 'Close'), save), box)
+      h('div', { class: 'bar' }, h('strong', { class: 'grow' }, path), button('close', 'Close', { onclick: async () => { if (await leave()) open(dir) } }), save), box)
     box.focus()
     box.setSelectionRange(0, 0)
   }
 
   async function leave() {
-    return !dirty() || ask('Discard changes?', 'The text you changed has not been saved.', 'Discard')
+    return !dirty() || ask('Discard changes?', 'The text you changed has not been saved.', 'Discard', 'close')
   }
 
   async function exportFile(path, name) {
@@ -100,7 +100,7 @@ export function fileBrowser(place) {
       if (!from) return
       const name = from.split('/').at(-1)
       const there = JSON.parse(await invoke('files', { place, path: dir })).entries.some(e => e.name === name)
-      if (there && !(await ask(`Replace ${name}?`, `${dir} already has a file with this name.`, 'Replace'))) return
+      if (there && !(await ask(`Replace ${name}?`, `${dir} already has a file with this name.`, 'Replace', 'upload'))) return
       await invoke('file_import', { place, path: join(dir, name), from })
       open(dir)
     } catch (e) {

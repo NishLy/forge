@@ -2,14 +2,14 @@
 
 import { bytes } from './lib.js'
 import { fileBrowser } from './files.js'
-import { ask, empty, fail, h, invoke, redraw, table } from './ui.js'
+import { ask, button, empty, fail, h, invoke, redraw, table } from './ui.js'
 
 /** With `open` (PROJECT/NAME), shows that volume's files. */
 export function volumesView(app, open) {
   if (open) {
     const files = fileBrowser({ volume: open })
     return {
-      el: h('div', { class: 'detail' }, h('header', {}, h('button', { onclick: () => app.go('volumes') }, '← Volumes'), h('div', { class: 'grow' }, h('h2', {}, open))), h('div', { class: 'body' }, files.el)),
+      el: h('div', { class: 'detail' }, h('header', {}, button('back', 'Volumes', { onclick: () => app.go('volumes') }), h('div', { class: 'grow' }, h('h2', {}, open))), h('div', { class: 'body' }, files.el)),
       leave: files.leave,
     }
   }
@@ -41,16 +41,16 @@ export function volumesView(app, open) {
   }
 
   function draw() {
-    redraw(list, [volumes, [...deleting]], () => !volumes ? empty('Loading…') : !volumes.length ? empty('No volumes yet. Projects create them when they start.')
+    redraw(list, [volumes, [...deleting]], () => !volumes ? empty('Loading…') : !volumes.length ? empty('No volumes yet. Projects create them when they start.', 'disk')
       : table(['Name', 'Project', 'Size', 'Used by', ''], volumes.map(v => {
         const id = `${v.project}/${v.name}`
         return h('tr', {},
           h('td', {}, v.name), h('td', {}, v.project), h('td', {}, bytes(v.size)), h('td', { class: 'wrap' }, v.used_by.join(', ') || 'Nothing running'),
           h('td', { class: 'actions' },
-            h('button', { 'data-key': `open ${id}`, 'aria-label': `Browse ${id}`, onclick: () => app.go('volumes', id) }, 'Browse'),
-            h('button', { 'data-key': `delete ${id}`, 'aria-label': `Delete ${id}`, disabled: v.used_by.length > 0 || deleting.has(id), title: v.used_by.length ? 'Stop its project first' : null, onclick: () => remove(id) }, 'Delete')))
+            button('folder', 'Browse', { 'data-key': `open ${id}`, 'aria-label': `Browse ${id}`, onclick: () => app.go('volumes', id) }),
+            button('trash', 'Delete', { 'data-key': `delete ${id}`, 'aria-label': `Delete ${id}`, disabled: v.used_by.length > 0 || deleting.has(id), title: v.used_by.length ? 'Stop its project first' : null, onclick: () => remove(id) })))
       })))
   }
   load()
-  return { el: h('div', { class: 'page' }, h('div', { class: 'bar' }, h('h2', { class: 'grow' }, 'Volumes'), h('button', { onclick: load }, 'Refresh')), list), draw }
+  return { el: h('div', { class: 'page' }, h('div', { class: 'bar' }, h('h2', { class: 'grow' }, 'Volumes'), button('restart', 'Refresh', { onclick: load })), list), draw }
 }

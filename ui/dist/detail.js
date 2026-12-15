@@ -3,9 +3,9 @@
 import { bytes, mount, plain } from './lib.js'
 import { chart } from './chart.js'
 import { fileBrowser } from './files.js'
-import { empty, fail, h, invoke, Channel, redraw, table } from './ui.js'
+import { button, empty, fail, h, invoke, Channel, redraw, table } from './ui.js'
 
-const TABS = ['Logs', 'Exec', 'Files', 'Stats', 'Volumes']
+const TABS = { Logs: 'logs', Exec: 'terminal', Files: 'folder', Stats: 'chart', Volumes: 'disk' } // and their icons
 
 /** app: the shared state from main.js. Returns a view: { el, draw, tick, leave, close }. */
 export function detail(app, file, name) {
@@ -36,15 +36,15 @@ export function detail(app, file, name) {
     const p = app.project(file)
     const r = p?.replicas.find(r => r.name === name)
     redraw(head, [p?.project, p?.running, r?.state, r?.image, r?.pid, [...app.busy]], () => [
-      h('button', { 'data-key': 'back', onclick: () => app.go('containers') }, '← Containers'),
+      button('back', 'Containers', { 'data-key': 'back', onclick: () => app.go('containers') }),
       h('div', { class: 'grow' }, h('h2', {}, name ?? p?.project ?? ''),
         h('p', { class: 'muted' }, name
           ? [p?.project, r?.image, r ? `${r.state}, pid ${r.pid}` : 'not running'].filter(Boolean).join(' · ')
           : `${file} · ${p?.running ? 'running' : 'stopped'}`)),
-      r && h('button', { 'data-key': 'restart', disabled: !p.running || app.busy.has(`${file} ${name}`), onclick: () => app.restart(p, r) }, 'Restart'),
-      r && h('button', { 'data-key': 'stop', disabled: !p.running || app.busy.has(`${file} ${r.service}`), onclick: () => app.scale(p, r.service, 0) }, 'Stop service'),
+      r && button('restart', 'Restart', { 'data-key': 'restart', disabled: !p.running || app.busy.has(`${file} ${name}`), onclick: () => app.restart(p, r) }),
+      r && button('stop', 'Stop service', { 'data-key': 'stop', disabled: !p.running || app.busy.has(`${file} ${r.service}`), onclick: () => app.scale(p, r.service, 0) }),
     ].filter(Boolean))
-    if (name) redraw(tabs, [tab], () => TABS.map(t => h('button', { 'data-key': t, 'aria-current': t === tab ? 'page' : null, onclick: () => show(t) }, t)))
+    if (name) redraw(tabs, [tab], () => Object.entries(TABS).map(([t, i]) => button(i, t, { 'data-key': t, 'aria-current': t === tab ? 'page' : null, onclick: () => show(t) })))
     panel?.draw?.()
   }
 
@@ -83,7 +83,7 @@ function logPanel(file, replica) {
 
 function execPanel(file, replica) {
   const screen = h('div', { class: 'screen' })
-  const again = h('button', { hidden: true, onclick: () => start() }, 'Start a new shell')
+  const again = button('terminal', 'Start a new shell', { hidden: true, onclick: () => start() })
   const term = new window.Terminal({ fontSize: 13, cursorBlink: true, theme: { background: '#17181a' } })
   const fit = new window.FitAddon.FitAddon()
   term.loadAddon(fit)
@@ -170,7 +170,7 @@ function volumesPanel(app, file, name) {
       const mounts = (app.project(file)?.replicas.find(r => r.name === name)?.volumes ?? []).map(mount)
       redraw(el, mounts, () => mounts.length ? table(['Mounted at', 'Source', 'Type', 'Access', ''], mounts.map(m => h('tr', {},
         h('td', {}, m.to), h('td', { class: 'wrap' }, m.volume ?? m.from), h('td', {}, m.volume ? 'Volume' : 'Host path'), h('td', {}, m.ro ? 'Read only' : 'Read and write'),
-        h('td', { class: 'actions' }, m.volume && h('button', { 'data-key': m.volume, onclick: () => app.go('volumes', m.volume) }, 'Browse'))))) : empty('This container mounts no volumes.'))
+        h('td', { class: 'actions' }, m.volume && button('folder', 'Browse', { 'data-key': m.volume, onclick: () => app.go('volumes', m.volume) }))))) : empty('This container mounts no volumes.', 'disk'))
     },
   }
 }

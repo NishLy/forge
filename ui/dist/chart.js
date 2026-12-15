@@ -1,16 +1,10 @@
 // One small line chart per measure, for the Stats tab.
 
 import { ceiling } from './lib.js'
-import { h } from './ui.js'
+import { h, svg } from './ui.js'
 
 const H = 120, TOP = 8, KEEP = 60
 export const MAX_SAMPLES = KEEP
-
-const svg = (tag, attrs) => {
-  const el = document.createElementNS('http://www.w3.org/2000/svg', tag)
-  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v)
-  return el
-}
 
 /** series: [{ name, key }]; samples are { at, [key]: number }. Returns { el, update(samples) }. */
 export function chart(title, series, format, base) {
