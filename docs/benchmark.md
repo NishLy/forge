@@ -1,19 +1,34 @@
-# forge vs Docker: benchmark
+# forge vs Docker, rootless Docker and podman: benchmark
 
-These are measurements of forge and Docker on one developer machine, using the same images and the
-same workloads on both sides. forge is rootless and daemonless: every container is a child of the
-command that started it. Docker runs a root daemon (dockerd, plus containerd and a shim per container).
-Rootless Docker is not installed on this machine, so it was not measured, and neither was podman.
+Same images and same workloads on every engine, all on one machine. forge is rootless and
+daemonless: every container is a child of the command that started it. Docker runs a root daemon
+(dockerd, plus containerd and a shim per container), rootless Docker runs the same daemon as a normal
+user, and podman is rootless without a daemon.
+
+forge's native Windows mode runs Windows programs, not Linux images, so it has its own section.
+hyperbutler and Docker Desktop were not measured.
 
 ## How to run it
 
 ```sh
 cargo build --release
-FORGE=target/release/forge bench/run.sh            # all: start pull mem http updown c2c build fs
+FORGE=target/release/forge bench/run.sh            # forge and docker, everything
+ENGINES="docker docker-rootless podman" FORGE=target/release/forge bench/run.sh    # all engines
 FORGE=target/release/forge bench/run.sh start mem  # some
-bench/summary.sh                                       # markdown table from bench/results/*.jsonl
-bench/run.sh clean                                     # scratch dir, forge-bench-api image, images it pulled
+bench/run.sh conform                               # pass/fail checks only
+bench/summary.sh                                   # markdown table from bench/results/*.jsonl
+bench/run.sh clean                                 # scratch dir, forge-bench-api image, images it pulled
 ```
+
+The Windows suite is part of the same tool. Build it with
+`GOOS=windows CGO_ENABLED=0 go build -o benchtool.exe .` in `bench/tool`, then on Windows:
+
+```bat
+benchtool.exe windows -forge forge.exe -dir F:\scratch -out results -api examples\demo\api
+```
+
+`benchtool engine` runs the Linux-image checks from Windows against any Docker-compatible CLI. It
+compiles but has not been used yet.
 
 Each benchmark appends one JSON line per measurement to `bench/results/<bench>.jsonl`. Results are
 gitignored. Each line records the 1-minute load average and, for timed runs, every sample in run order.
@@ -25,73 +40,122 @@ The measuring side is `bench/tool`, one static Go binary. It is mounted read-onl
 containers on both runtimes, so the HTTP server, the echo server and the RTT client are identical code.
 
 forge's images, containers and build cache go to `BENCH_HOME` (default `~/.cache/forge-bench`),
-never the user's own store. This directory can't live in this worktree: the worktree is on an ntfs3
-mount, and forge's overlay fails there (`create …/merged/dev/null: Operation not permitted`). Docker
+never the user's own store. It can't be on an ntfs3 mount: forge's overlay fails there. Engine
 objects are all named or labelled `forge-bench`, and cleanup removes only those.
 
 ## Machine and method
 
 | | |
 |---|---|
-| CPU | AMD Ryzen 5 6600H, 6 cores / 12 threads, `performance` governor |
-| RAM | 14 GiB (15 GiB swap, mostly used by other work) |
-| OS | Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic, cgroup v2 |
-| Disk | NVMe, ext4 for `/var/lib/docker` and for forge's data dir |
-| Docker | 29.1.3, containerd snapshotter (overlayfs), runc. Compose 2.40.3. No buildx, so `docker build` uses the legacy builder |
-| forge | commit `4081713`, `cargo build --release`. Up/down was re-measured after the fix below (commit after `b81cef4`) |
-| Go | 1.26.8 on the host; `golang:1.26-alpine` in the Dockerfile |
+| CPU | Intel Core i5-12400F, 6 cores / 12 threads |
+| OS | Windows 11; the Linux engines run in one WSL2 distro: Ubuntu 24.04, kernel 6.6.87.2, 31 GiB RAM |
+| Disk | ext4 in a virtual disk on an SSD |
+| Docker | 29.1.3 (runc), Compose 2.40.3, buildx 0.30.1. Rootless: the same version with rootlesskit and slirp4netns |
+| podman | 4.9.3, rootless, netavark |
+| forge | commit `0e6aad8`, `cargo build --release` |
+| Go | 1.26.8; `golang:1.26-alpine` in the Dockerfile |
 | Date | 2026-12-15 |
 
-Other work was running on the machine: five worktrees compiling Rust, another session's forge
-cluster test, and 4 unrelated Docker containers. Each benchmark began only when the 1-minute load
-average was below 3:
+Nothing else was running in the distro, and the 1-minute load was below 1 before every benchmark. WSL's
+clock was sampled all the way through and never jumped.
 
-| bench | load before | bench | load before |
-|---|---|---|---|
-| start | 1.75 | updown | 1.79 |
-| pull | 2.93 | c2c | 1.77 |
-| mem | 1.60 | build | 1.67 |
-| http | 1.84 | fs | **5.16** (taken under load) |
-
-A first full run had updown, c2c, build and fs under load 4–9. Those four were re-run at the loads
-shown above. The earlier numbers pointed the same way, except that Docker's up and down were slower
-under load (3.1 s / 1.2 s).
+This is WSL2, not a bare-metal Linux server. Every engine had the same kernel and disk, so the
+comparison holds, but absolute numbers will differ elsewhere.
 
 ## Results
 
-Median of the runs; p95 or p99 where stated.
+Median of the runs; n=30 for start, 5 for up/down, build, memory, RTT and disk, 3 for pull, one 10 s
+run for each HTTP case. Bold is the best in the row where the gap is clear.
 
-| # | Benchmark | forge | Docker | Ratio |
+| Benchmark | forge | Docker | Docker rootless | podman |
 |---|---|---|---|---|
-| 1 | Start `run alpine -- /bin/true`, p50 / p95 (n=30) | **10.0 / 11.5 ms** | 303.7 / 315.9 ms | 30× faster |
-| 1 | Time to first output of `echo hi`, p50 / p95 (n=30) | **7.6 / 8.1 ms** | 173.1 / 289.8 ms | 23× faster |
-| 2 | Cold pull `alpine:3.20`, p50 (n=3) | **5.2 s** | 8.4 s | network-bound |
-| 2 | Cold pull `redis:7.2-alpine3.20`, p50 (n=3) | 15.4 s | **14.8 s** (spread 11.0–21.7 s) | network-bound |
-| 3 | Runtime RSS for 1 idle container with 1 published port | **10.1 MiB** (1.4 MiB anon), 3 processes (9.6 / 1.1 MiB before the forwarder fix) | 15.1 MiB (4.2 MiB anon): shim + docker-proxy | |
-| 3 | Always-on daemon RSS | **0** | 169 MiB (117 MiB anon): dockerd + containerd | |
-| 4 | HTTP via published port, keep-alive, 1 client | **12,400 req/s**, p99 0.12 ms | 10,556 req/s, p99 0.13 ms | +17% |
-| 4 | HTTP via published port, keep-alive, 8 clients | **55,386 req/s**, p99 0.35 ms | 41,166 req/s, p99 0.42 ms | +35% |
-| 4 | HTTP via published port, new connection per request, 8 clients | **16,584 req/s**, p99 1.04 ms (11,892 / 1.49 ms before the forwarder fix) | 12,477 req/s, p99 1.27 ms | +33% |
-| 5 | `examples/demo` up: all healthy and serving | **383 ms** (3,218 ms before the fix) | 2,563 ms | 6.7× faster |
-| 5 | `examples/demo` down: everything stopped | **216 ms** (1,216 ms before the fix) | 703 ms | 3.3× faster |
-| 6 | Container-to-container TCP RTT, 1 byte, p50 / p99 | **22.9 / 35.8 µs** | 26.6 / 41.2 µs | −14% |
-| 7 | Build `demo/api`, cold | **6.2 s** | 12.6 s | 2× faster |
-| 7 | Build, no change | **7 ms** | 251 ms | 36× faster |
-| 7 | Build after a one-line edit | **315 ms** | 11.9 s | 38× faster |
-| 8 | Overlay write of 512 MB + fsync (under load 5) | 1,313 MB/s | 1,141 MB/s | noise |
-| 8 | Overlay read, page cache warm (under load 5) | 15.5 GB/s | 15.5 GB/s | equal |
+| Start to first output, `echo hi` | **4.7 ms** | 204 ms | 213 ms | 132 ms |
+| Start to exit, `/bin/true` | **7.6 ms** | 435 ms | 415 ms | 291 ms |
+| `examples/demo` up, all healthy | **409 ms** | 2,659 ms | 2,650 ms | 868 ms |
+| `examples/demo` down | **210 ms** | 1,072 ms | 1,056 ms | 1,240 ms |
+| Build `demo/api`, cold | **5.2 s** | 6.5 s | 6.5 s | 6.8 s |
+| Build, no change | **3 ms** | 349 ms | 332 ms | 364 ms |
+| Build after a one-line edit (see below) | **253 ms** | 6.5 s | 6.4 s | 6.8 s |
+| HTTP, keep-alive, 1 client | **6,223 req/s** | 5,027 | 3,588 | 5,319 |
+| HTTP, keep-alive, 8 clients | **39,624 req/s** | 27,503 | 19,302 | 28,522 |
+| HTTP, new connection per request, 8 clients | **16,439 req/s** | 12,908 | 7,629 | 10,026 |
+| Memory per idle container, RSS | **10.2 MiB** | 13.8 MiB | 13.9 MiB | 17.4 MiB |
+| Memory always in use, RSS | **0** | 164 MiB | 179 MiB | 0.6 MiB |
+| Container-to-container round trip, p50 | 41 µs | 44 µs | 47 µs | 45 µs |
+| Pull `alpine:3.20` (1 layer) | 4.3 s | 5.5 s | 4.6 s | 5.1 s |
+| Pull `redis:7.2-alpine3.20` (8 layers) | 8.1 s | 5.4 s | 6.4 s | **5.0 s** |
+| Disk write, 512 MB + fsync | 2,495 MB/s | 2,501 MB/s | 2,500 MB/s | 2,163 MB/s |
+| Disk read, cached | 13.5 GB/s | 13.5 GB/s | 13.7 GB/s | 13.3 GB/s |
 
-References on the host itself: HTTP straight to the same server on loopback did 16,198 req/s (1
-client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback TCP RTT was 21.6 µs p50.
+On the host itself, with no container: 7,985, 54,388 and 21,401 req/s for the three HTTP cases, and a
+41 µs round trip.
 
-### What each benchmark does
+### Do they behave the same?
+
+17 checks per engine: exit codes, signals, environment, arguments, stdin and stderr, large output,
+volumes, read-only volumes, file ownership, published ports and 20 containers started at once.
+
+| forge | Docker | Docker rootless | podman |
+|---|---|---|---|
+| 17 of 17 | 16 of 17 | 17 of 17 | 17 of 17 |
+
+Docker's miss is by design: files a container creates in your folder belong to root, not to you.
+
+### How to read these numbers
+
+- **The one-line edit is not a fair fight, so don't quote it alone.** forge runs the host's `go build`,
+  which keeps Go's compile cache. The Dockerfile recompiles everything in a fresh layer. Adding
+  `RUN --mount=type=cache` to the Dockerfile would recover most of that gap; this wasn't measured. The
+  cold build is the fairer comparison.
+- **Most of Docker's 2.7 s "up" is its health-check schedule.** With `interval: 1s`, the first check runs
+  a second after start. Compose's `start_interval` would shorten it.
+- **podman's up and down use podman's own commands,** not a compose file: Docker Compose on podman 4.9's
+  socket always reported redis as unhealthy. One of its 5 "up" runs took 2.0 s.
+- **Pulls measure Docker Hub and a home connection as much as the engine.** Alpine is too close to call.
+- **Round trip and disk are ties.**
+
+### Pulls: where forge loses, and the fix
+
+forge downloaded layers one at a time, so it was slowest on the 8-layer redis image. Branch
+`claude/parallel-pulls-f5512a` (not merged yet) downloads 3 at once. Six rounds, taking turns:
+
+| `redis:7.2-alpine3.20` | median | range |
+|---|---|---|
+| forge now | 8.4 s | 7.6–8.8 s |
+| forge with parallel downloads | 5.2 s | 4.7–8.4 s |
+| Docker, same rounds | 5.5 s | 5.1–7.8 s |
+
+## forge on Windows
+
+`forge.exe` from commit `a83d401` (the Windows code is the same in `0e6aad8`), run directly on Windows
+without admin rights. No WSL, no VM. These are Windows programs in an AppContainer, so don't compare the
+numbers with the Linux table.
+
+| Benchmark | forge | the same program without forge |
+|---|---|---|
+| Start to first output | 24.8 ms | 8.5 ms |
+| Start to exit | 30.1 ms | 10.1 ms |
+| Start to exit, container folder with 10,000 files | 631 ms | |
+| Memory per container (forge's own process) | 7.1 MiB | |
+| Build `demo/api`: cold / no change / one-line edit | 9.4 s / 9 ms / 1.2 s | |
+
+Windows applies a permission change to every file in a folder, which is why a large folder starts slowly.
+Two runs of the suite 10 minutes apart differed by about 15%.
+
+37 of 40 checks pass, including Ctrl-C, read-only folders, blocked network access and killing forge. The
+three that fail are bugs in forge:
+
+- Ctrl-Break stops the container but leaves its access to the folder behind.
+- 20 containers started at once on the same folder can leave access behind.
+- Two containers with the same name: the first to finish cuts off the other's access.
+
+## What each benchmark does
 
 1. **Start.** `benchtool time` forks the command and stops the clock at exit, or at the first stdout
    byte. The image is already local. The commands are `forge run alpine -- …` and
    `docker run --rm alpine …`.
 2. **Pull.** forge pulls into a fresh `XDG_DATA_HOME` for every run. Docker pulls with `docker rmi`
-   before each run. Both use tags that Docker didn't have locally, so its pull was cold too. The
-   `alpine:latest` already on the machine, and the other `redis:*-alpine` images, were not touched.
+   before each run, and podman the same way.
    These are anonymous Docker Hub pulls on a home connection: the number measures the network as much
    as the runtime.
 3. **Memory.** `sleep 3600` runs with `-p 127.0.0.1:PORT:8080` on both runtimes. The numbers are
@@ -99,8 +163,9 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
    - forge: the whole process tree of `forge run`, minus `sleep`. That is the `forge run`
      process, its in-namespace child (init) and the port forwarder.
    - Docker: the container's `containerd-shim-runc-v2` and its `docker-proxy`.
-   - Daemons: `dockerd` and `containerd` in total, with 4 other containers running. They are there
-     whether or not any container runs.
+   - podman: the container's `conmon` and its port and network helpers.
+   - Always on: `dockerd` and `containerd`, plus rootlesskit and slirp4netns for rootless Docker. They
+     are there whether or not any container runs.
 4. **HTTP.** `benchtool serve`, a Go `net/http` server answering `ok\n`, runs in an alpine container.
    It is published on `127.0.0.1`. `benchtool http` loads it for 10 s after a 2 s warmup. Loopback
    traffic to a Docker-published `127.0.0.1` port goes through `docker-proxy`, because
@@ -132,55 +197,8 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
 8. **Filesystem.** busybox `dd` inside the container, writing 512 MB to `/f` with `conv=fsync`, then
    reading it back. Both runtimes use kernel overlayfs on the same ext4 filesystem.
 
-## Analysis
-
-### Where forge wins
-
-- **Start latency, by 30×.** `forge run` is a fork, namespace setup, an overlay mount and an exec,
-  about 10 ms in total. `docker run` makes a round trip from the CLI to dockerd, then containerd, then a
-  new shim, then runc. It also creates and deletes container records, a network namespace with a veth
-  on the bridge, and iptables rules. That chain costs about 300 ms on this machine, and 170 ms before
-  the first output. This is the most solid result here: the spread is tight on both sides.
-- **Memory.** There is no daemon. The per-container cost is 1.4 MiB of anonymous memory, 0.3 MiB more
-  since the forwarder runs 4 event loops. The rest of the 10.1 MiB RSS is forge's own binary pages,
-  shared between its 3 processes and counted 3 times.
-  Docker pays 4.2 MiB anon per container (shim and proxy), plus about 117 MiB anon of daemons that
-  stay resident.
-- **Port forwarding: 17–35% more throughput, with lower p99, after the forwarder fix below.**
-  forge's forwarder is a process in the container's network namespace. It accepts on the host
-  socket and connects to `127.0.0.1:port` inside, a plain user-space copy. docker-proxy is also a
-  user-space copy, but it also dials across the bridge to the container's IP. Neither comes near
-  direct loopback (74.9k req/s).
-- **Container-to-container latency, by 14%.** forge is within 1.3 µs of plain loopback. Docker's
-  bridge path is about 5 µs slower; it likely pays for the netfilter hooks Docker installs on the
-  bridge. That cause wasn't profiled.
-- **Builds.** The no-change rebuild is a cache lookup: 7 ms against Docker's 251 ms. The one-line edit
-  is where the gap is biggest, 315 ms against 11.9 s. This isn't magic, and it isn't all forge's
-  doing: forge runs the host's `go build`, which keeps Go's compile cache between builds. The
-  Dockerfile recompiles all of `net/http` in a fresh layer every time. With BuildKit and
-  `RUN --mount=type=cache,target=/root/.cache/go-build`, Docker would recover most of that gap. But
-  buildx isn't installed here, and the legacy builder doesn't support cache mounts. The cold build
-  (6.2 s against 12.6 s) is the fairer comparison: both compile everything from nothing, and Docker
-  adds per-step containers, layer commits and the scratch export.
-- **Multi-service up and down, after the fix below.** Before the fix, forge was 25% and 80% slower
-  than compose, because it waited on 1-second timers. Now it is 6.7× faster up and 3.3× faster down.
-  To be fair to compose: most of its 2.6 s is its own health-check schedule. With `interval: 1s`, the
-  first `redis-cli ping` runs 1 s after start. Compose's `start_interval` would shorten that, but the
-  benchmark mirrors the demo's config literally.
-
-### Where forge loses
-
-- **Pull: no clear winner.** forge was faster on the small image (5.2 s against 8.4 s) and about
-  equal on redis (15.4 s against 14.8 s), where Docker's spread was large (11.0–21.7 s). Both are
-  dominated by Docker Hub and the network. forge fetches layers one at a time (`layer 1/7 …`), while
-  Docker downloads them in parallel. On a faster link with many layers, that should favour Docker.
-  This wasn't isolated here.
-
-### Not a difference
-
-- **Filesystem.** Both runtimes are kernel overlayfs on the same disk, so read throughput is
-  identical. The fsync write numbers moved by 2× from run to run under load 5 on both sides: the
-  first forge run was 543 MB/s, later runs 1.3–1.5 GB/s. Treat them as equal.
+The two sections below are history: they record fixes made earlier, measured on a different machine (an
+AMD Ryzen 5 6600H laptop with other work running). Compare their numbers only with each other.
 
 ## Fixed: the port forwarder started two threads per connection
 
@@ -267,16 +285,3 @@ round per dependency level. `down` takes 115–220 ms, depending on where `forge
 lands. The controller still idles: 1 CPU tick in 5 s once everything is healthy. `examples/demo/test.sh`
 (20 checks, including self-healing and the zero-failure rolling update) and `examples/firewall/test.sh`
 pass.
-
-## Caveats
-
-- This is one machine, with other work running on it; see the load table above. Start latency, memory,
-  RTT and build times were stable from run to run. Pull, HTTP with new connections, and fs were not.
-- `docker build` uses the legacy builder, because buildx isn't installed. BuildKit has a different
-  cold-build profile and supports Go cache mounts.
-- The compose file runs the api replicas as 2 services on 2 ports, while forge runs 2 replicas
-  behind one port. The health gating is the same.
-- Docker's daemon RSS includes the state of 4 unrelated containers running at the time.
-- Rootless Docker and podman weren't measured. Both would be closer to forge's security model, and
-  both would replace docker-proxy with slirp4netns, pasta or rootlesskit, which usually costs
-  network throughput.
