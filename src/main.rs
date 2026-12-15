@@ -9,6 +9,7 @@ mod image;
 mod linux;
 mod build;
 mod config;
+mod k8s;
 #[cfg(target_os = "linux")]
 mod dev;
 #[cfg(target_os = "linux")]
@@ -99,6 +100,11 @@ enum Cmd {
         #[arg(short, long, default_value = "fastcon.toml")]
         file: PathBuf,
     },
+    /// Deploy fastcon.toml to a Kubernetes cluster: render manifests, apply, track rollouts. Linux only.
+    K8s {
+        #[command(subcommand)]
+        cmd: k8s::Cmd,
+    },
     /// Stop a project's replicas; named volumes are kept unless --volumes. Linux only.
     Down {
         #[arg(short, long, default_value = "fastcon.toml")]
@@ -180,6 +186,7 @@ fn main() -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!("unshare is Linux only ({cmd:?})");
         }
+        Cmd::K8s { cmd } => return k8s::run(cmd),
         Cmd::Build { dir, jobs, remote_cache } => return build::run(&dir, jobs, remote_cache),
         Cmd::Net => {
             #[cfg(target_os = "linux")]
