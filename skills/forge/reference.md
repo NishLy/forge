@@ -77,7 +77,8 @@ shared HTTP cache in the bazel-remote layout.
 | `images/<ref>/` | Pulled images: a rootfs and config.json. |
 | `containers/<name>-<pid>/` | The overlay of a running image container, removed when it exits. |
 | `volumes/<project>/<name>/` | Named volumes. |
-| `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `up.log` holds the log of a project started with `up -d` or `forge_up`, read by `logs`. `down` removes both. |
+| `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `up.log` holds the log of a project started with `up -d` or `forge_up`, read by `logs`, and `logs/<replica>.log` each replica's own output (when `up` doesn't run in a terminal). `scale.json` holds `forge scale` counts. `down` removes them all. |
+| `apps/<name>/forge.toml` | A project made by `forge create`; `forge rm` deletes it. |
 | `dev/<svc>.pid` | The pid of a `dev` service, used by `exec`. |
 | `cache/` | The build cache. |
 

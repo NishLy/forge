@@ -5,7 +5,7 @@ mod exec;
 mod logs;
 mod watch;
 
-pub use exec::exec;
+pub use exec::{enter, exec};
 
 use crate::config::{Config, Service};
 use anyhow::{Context, Result, bail};

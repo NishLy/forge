@@ -5,6 +5,8 @@ mod agent;
 pub mod cluster;
 mod detach;
 mod health;
+pub mod inspect;
+pub mod manage;
 mod net;
 mod plan;
 mod up;
@@ -132,7 +134,14 @@ pub fn ps_json() -> Result<()> {
         }
     }
     projects.sort();
-    let list: Vec<_> = projects.iter().filter_map(|p| Some(project_json(p, &read_state(p)?))).collect();
+    let apps = manage::apps();
+    let mut list: Vec<_> = projects.iter().filter_map(|p| Some(project_json(p, &read_state(p)?))).collect();
+    // Stopped projects leave no state, but forge owns the files of these, so it can still list them.
+    let stopped = apps.iter().filter(|(n, _)| read_state(n).is_none());
+    list.extend(stopped.map(|(n, f)| project_json(n, &State { file: f.clone(), ..State::default() })));
+    for p in &mut list {
+        p["created"] = apps.iter().any(|(n, f)| p["project"] == **n && p["file"] == *f.to_string_lossy()).into();
+    }
     println!("{}", serde_json::to_string(&list)?);
     Ok(())
 }
@@ -143,10 +152,15 @@ fn project_json(project: &str, st: &State) -> serde_json::Value {
         .iter()
         .map(|r| {
             let (state, old) = st.status(r);
-            json!({"service": r.service, "name": r.name, "pid": r.pid, "state": state, "old": old, "ports": r.ports})
+            let (image, mut volumes) = (state != "dead").then(|| crate::run_args(r.pid)).flatten().unzip();
+            // Leave out the hosts and resolv.conf files forge mounts itself.
+            let own = format!("{}/", state_dir(project).display());
+            volumes.iter_mut().for_each(|v: &mut Vec<String>| v.retain(|v| !v.starts_with(&own)));
+            json!({"service": r.service, "name": r.name, "pid": r.pid, "state": state, "old": old, "ports": r.ports, "image": image, "volumes": volumes})
         })
         .collect();
-    json!({"project": project, "file": st.file, "running": alive(st.controller, "up"), "replicas": replicas})
+    let services: BTreeMap<&String, u32> = st.desired.iter().map(|(n, d)| (n, d.0)).collect();
+    json!({"project": project, "file": st.file, "running": alive(st.controller, "up"), "services": services, "replicas": replicas})
 }
 
 pub fn down(file: &Path, volumes: bool) -> Result<()> {
@@ -179,11 +193,7 @@ pub fn down(file: &Path, volumes: bool) -> Result<()> {
     }
     let vols = volumes_dir(&project);
     if volumes && vols.exists() {
-        // Volume files belong to subuids, so only root of the user namespace can delete them.
-        let ok = std::process::Command::new(std::env::current_exe()?).args(["unshare", "--", "rm", "-rf"]).arg(&vols).status()?.success();
-        if !ok {
-            bail!("could not delete {}", vols.display());
-        }
+        crate::image::list::remove_tree(&vols)?;
     }
     println!("project {project}: down{}", if volumes { ", volumes deleted" } else { "" });
     Ok(())

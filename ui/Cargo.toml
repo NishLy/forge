@@ -10,6 +10,8 @@ edition = "2024"
 tauri-build = { version = "2", default-features = false }
 
 [dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
 # custom-protocol embeds dist/ in a plain `cargo build`, without the tauri CLI.
 # dbus lets the window follow the desktop light/dark setting.
 tauri = { version = "2", default-features = false, features = ["wry", "x11", "dbus", "custom-protocol"] }

@@ -2,6 +2,8 @@
 //! replicas (plan.rs) and applies the difference; replicas are `forge run` child processes.
 
 use super::health::{self, Probe};
+use super::detach::{follow, replica_log};
+use super::manage::{read_scale, restart_marker, scale_file};
 use super::plan::{self, Action, Health, Seen, Want};
 use super::{Member, Net, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, volume_arg};
 use crate::config::{Config, Service};
@@ -17,7 +19,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
-use std::io::Read;
+use std::io::{IsTerminal, Read, Seek, SeekFrom};
 use std::os::fd::IntoRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -114,6 +116,8 @@ struct Ctl {
     svcs: BTreeMap<String, Svc>,
     replicas: Vec<Replica>,
     next_id: u64,
+    /// Replica counts from `forge scale`, over the file's.
+    scale: BTreeMap<String, u32>,
     proxies: HashMap<SocketAddr, Backends>,
     /// cgroup v2 directory replica groups are created in, and the controllers it delegates.
     cgroup: Option<(PathBuf, String)>,
@@ -136,6 +140,7 @@ pub fn up(file: &Path) -> Result<()> {
         }
     }
     fs::create_dir_all(state_dir(&project))?;
+    let _ = fs::remove_file(scale_file(&project));
     let (tx, rx) = channel();
     let (mut wake_r, wake_w) = io::pipe()?;
     WAKE.store(wake_w.into_raw_fd(), Ordering::Relaxed);
@@ -157,6 +162,7 @@ pub fn up(file: &Path) -> Result<()> {
         svcs: BTreeMap::new(),
         replicas: vec![],
         next_id: 1,
+        scale: BTreeMap::new(),
         proxies: HashMap::new(),
         cgroup: cgroup_parent(),
         cg_warned: HashSet::new(),
@@ -195,6 +201,10 @@ pub fn up(file: &Path) -> Result<()> {
 }
 
 impl Ctl {
+    fn wanted(&self, service: &str) -> u32 {
+        self.scale.get(service).copied().unwrap_or_else(|| self.svcs[service].replicas)
+    }
+
     fn load(&mut self) -> Result<()> {
         let cfg = Config::load(&self.file)?;
         let order: Vec<String> = cfg.start_order()?.into_iter().map(String::from).collect();
@@ -287,6 +297,8 @@ impl Ctl {
                 let status = status.map_or_else(|e| e.to_string(), |s| s.to_string());
                 if r.stopping.is_some() {
                     println!("forge: {} stopped", r.name);
+                } else if fs::remove_file(restart_marker(&self.project, &r.name)).is_ok() {
+                    println!("forge: {} restarting", r.name);
                 } else if let Some(s) = self.svcs.get_mut(&r.service) {
                     s.fails += 1;
                     s.next_start = Instant::now() + plan::backoff(s.fails);
@@ -328,12 +340,13 @@ impl Ctl {
                 println!("forge: {} never became healthy", r.name);
             }
         }
+        self.scale = read_scale(&self.project);
         let desired: Vec<(String, Want)> = self
             .order
             .iter()
             .map(|n| {
                 let s = &self.svcs[n];
-                let w = Want { replicas: s.replicas, hash: s.hash, depends_on: s.depends_on.clone(), can_start: now >= s.next_start, aborted: s.aborted };
+                let w = Want { replicas: self.wanted(n), hash: s.hash, depends_on: s.depends_on.clone(), can_start: now >= s.next_start, aborted: s.aborted };
                 (n.clone(), w)
             })
             .collect();
@@ -408,10 +421,35 @@ impl Ctl {
         let cgroup = cgroup(self.cgroup.as_ref(), &mut self.cg_warned, format!("forge-{}-{name}", self.project), &spec);
         let mut cmd = run_command(&self.exe, &spec, &name, self.net.args(addr), ([127, 0, 0, 1].into(), &ports), cgroup.as_deref())?;
         cmd.current_dir(&self.dir);
+        // Off a terminal each replica logs to its own file, which we copy to our output. The file, unlike a
+        // pipe, keeps the replica running if we die.
+        // shortcut: logs are never rotated and are kept twice (here and in up.log); cap them when they fill a disk.
+        let follower = if io::stdout().is_terminal() {
+            None
+        } else {
+            let path = replica_log(&self.project, &name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            let out = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+            let mut log = fs::File::open(&path)?;
+            log.seek(SeekFrom::End(0))?; // a predecessor's output was copied already
+            cmd.stdout(out.try_clone()?).stderr(out);
+            Some(log)
+        };
         let mut child = cmd.spawn().context("spawn forge run")?;
         let (id, pid, tx) = (self.next_id, child.id(), self.tx.clone());
         self.next_id += 1;
-        thread::spawn(move || drop(tx.send(Event::Exited(id, child.wait()))));
+        thread::spawn(move || {
+            let follower = follower.map(|log| {
+                let (done, rx) = channel();
+                (done, thread::spawn(move || follow(log, rx)))
+            });
+            let status = child.wait();
+            if let Some((done, t)) = follower {
+                drop(done);
+                let _ = t.join(); // its last words come before our "crashed" or "stopped" line
+            }
+            let _ = tx.send(Event::Exited(id, status));
+        });
         println!("forge: {name} starting (pid {pid})");
         let now = Instant::now();
         self.replicas.push(Replica {
@@ -456,7 +494,7 @@ impl Ctl {
         let st = State {
             controller: std::process::id(),
             file: self.file.clone(),
-            desired: self.svcs.iter().map(|(n, s)| (n.clone(), (s.replicas, format!("{:016x}", s.hash)))).collect(),
+            desired: self.svcs.iter().map(|(n, s)| (n.clone(), (self.wanted(n), format!("{:016x}", s.hash)))).collect(),
             replicas: self
                 .replicas
                 .iter()

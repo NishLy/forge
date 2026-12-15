@@ -5,9 +5,10 @@
   "build": { "frontendDist": "dist" },
   "app": {
     "withGlobalTauri": true,
-    "windows": [{ "title": "Forge", "width": 960, "height": 640, "minWidth": 560, "minHeight": 360 }],
+    "windows": [{ "title": "Forge", "width": 1180, "height": 760, "minWidth": 760, "minHeight": 480 }],
     "security": {
-      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'"
+      "dangerousDisableAssetCspModification": ["style-src"],
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'"
     }
   }
 }

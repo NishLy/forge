@@ -34,11 +34,26 @@ fn status_field(pid: u32, key: &str) -> Option<String> {
     s.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim().to_string())
 }
 
-pub fn exec(svc: &str, cmd: &[String]) -> Result<i32> {
-    let run_pid: u32 = fs::read_to_string(pidfile(svc))
-        .with_context(|| format!("{svc} is not running under `forge dev`"))?
-        .trim()
-        .parse()?;
+/// Join the container's namespaces named in `ns` (`user` first, so we hold capabilities over the rest) and its root.
+pub fn enter(init: u32, ns: &[&str]) -> Result<()> {
+    // Open everything first: after joining the mount namespace, /proc is the container's.
+    let fds: Vec<_> = ns.iter().map(|n| File::open(format!("/proc/{init}/ns/{n}")).with_context(|| format!("open namespace {n}"))).collect::<Result<_>>()?;
+    let root = File::open(format!("/proc/{init}/root")).context("open container root")?;
+    for (n, fd) in ns.iter().zip(fds) {
+        setns(fd, CloneFlags::empty()).with_context(|| format!("setns {n}"))?;
+    }
+    // The mount namespace's root is not the pivoted rootfs; take init's root explicitly.
+    fchdir(&root).context("fchdir root")?;
+    chroot(".").context("chroot")?;
+    Ok(chdir("/")?)
+}
+
+/// Run `cmd` in a service of `forge dev`, or in the container `run_pid` (a `forge run` process) holds.
+pub fn exec(svc: &str, run_pid: Option<u32>, cmd: &[String]) -> Result<i32> {
+    let run_pid = match run_pid {
+        Some(p) => p,
+        None => fs::read_to_string(pidfile(svc)).with_context(|| format!("{svc} is not running under `forge dev`"))?.trim().parse()?,
+    };
     let init = init_pid(run_pid).with_context(|| format!("{svc}: container is not up (forge run pid {run_pid})"))?;
     // The app (init's child) has the image's environment; init itself still shows forge's.
     let env = children(init)
@@ -47,36 +62,22 @@ pub fn exec(svc: &str, cmd: &[String]) -> Result<i32> {
         .map(|b| b.split(|c| *c == 0).filter(|v| !v.is_empty()).map(|v| String::from_utf8_lossy(v).into_owned()).collect())
         .unwrap_or_else(|| vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()]);
 
-    // Open everything first: after joining the mount namespace, /proc is the container's.
-    let ns = [
-        ("user", CloneFlags::CLONE_NEWUSER), // first, so we hold capabilities over the rest
-        ("mnt", CloneFlags::CLONE_NEWNS),
-        ("pid", CloneFlags::CLONE_NEWPID),
-        ("uts", CloneFlags::CLONE_NEWUTS),
-        ("ipc", CloneFlags::CLONE_NEWIPC),
-        ("net", CloneFlags::CLONE_NEWNET),
-    ]
-    .map(|(n, f)| File::open(format!("/proc/{init}/ns/{n}")).map(|fd| (n, fd, f)));
-    let root = File::open(format!("/proc/{init}/root")).context("open container root")?;
-    for r in ns {
-        let (n, fd, f) = r.context("open namespace")?;
-        setns(fd, f).with_context(|| format!("setns {n}"))?;
-    }
-    // The mount namespace's root is not the pivoted rootfs; take init's root explicitly.
-    fchdir(&root).context("fchdir root")?;
-    chroot(".").context("chroot")?;
-    chdir("/")?;
+    enter(init, &["user", "mnt", "pid", "uts", "ipc", "net"])?;
 
     let argv: Vec<CString> = cmd.iter().map(|a| CString::new(a.as_str())).collect::<Result<_, _>>()?;
     // setns(pid) only applies to children, so the command runs in a fork.
     match unsafe { fork() }.context("fork")? {
         ForkResult::Child => {
+            let term = std::env::var_os("TERM"); // describes our terminal, not the one the app was started from
             // Single-threaded child: safe to replace the environment wholesale before exec.
             for (k, _) in std::env::vars_os() {
                 unsafe { std::env::remove_var(k) };
             }
             for (k, v) in env.iter().filter_map(|kv| kv.split_once('=')) {
                 unsafe { std::env::set_var(k, v) };
+            }
+            if let Some(t) = term {
+                unsafe { std::env::set_var("TERM", t) };
             }
             let err = execvp(&argv[0], &argv).unwrap_err();
             eprintln!("forge: exec {}: {err}", cmd[0]);

@@ -8,6 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -50,9 +51,18 @@ pub fn up_detached(file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The last `lines` lines a detached project logged.
-pub fn logs(file: &Path, lines: usize) -> Result<String> {
-    let log = log_path(file)?;
+/// A replica's own output, when `up` doesn't write to a terminal.
+pub fn replica_log(project: &str, name: &str) -> PathBuf {
+    state_dir(project).join("logs").join(format!("{name}.log"))
+}
+
+/// The last `lines` lines a detached project, or one of its replicas, logged.
+pub fn logs(file: &Path, replica: Option<&str>, lines: usize) -> Result<String> {
+    let log = match replica {
+        Some(r) if r.contains('/') => bail!("bad replica name {r:?}"),
+        Some(r) => replica_log(&project(file)?.1, r),
+        None => log_path(file)?,
+    };
     if !log.exists() {
         bail!("no log at {}: start the project with `forge up -d` or forge_up first", log.display());
     }
@@ -83,6 +93,17 @@ pub fn cut(b: &[u8], before: usize) -> String {
     match b.len().checked_sub(MAX_OUTPUT) {
         Some(over) if over > 0 => format!("[{} bytes cut]\n{}", before + over, String::from_utf8_lossy(&b[over..])),
         _ => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+/// Copy what a replica appends to its log to our stdout, until `done` hangs up.
+pub fn follow(mut log: File, done: Receiver<()>) {
+    loop {
+        let more = done.recv_timeout(Duration::from_millis(200)) == Err(RecvTimeoutError::Timeout);
+        let _ = io::copy(&mut log, &mut io::stdout().lock());
+        if !more {
+            return;
+        }
     }
 }
 

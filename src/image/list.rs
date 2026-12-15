@@ -1,0 +1,134 @@
+//! Local images (`forge images`, `forge rmi`) and Docker Hub search, as JSON for the desktop app.
+
+use super::{data_dir, dir};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Every unpacked image, with its size on disk and whether a container runs from it.
+pub fn images() -> Result<Value> {
+    let root = data_dir().join("images");
+    let mut found = vec![];
+    for e in fs::read_dir(&root).into_iter().flatten() {
+        let dir = e?.path();
+        let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if half_pulled(&id) || !dir.join("config.json").exists() {
+            continue;
+        }
+        let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?).with_context(|| format!("image {id}"))?;
+        let used = in_use(&dir); // before entering the user namespace, which can't see other containers
+        found.push((id, dir, config, used));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    if !found.is_empty() {
+        crate::linux::enter_userns(nix::sched::CloneFlags::empty())?; // some image directories are closed to us outside it
+    }
+    let list = found.iter().map(|(id, dir, config, used)| {
+        json!({
+            "id": id,
+            // Images pulled before forge recorded the reference only have the directory name.
+            "name": fs::read_to_string(dir.join("ref")).unwrap_or_else(|_| id.clone()),
+            "created": config["created"],
+            "size": disk_usage(&dir.join("rootfs")),
+            "in_use": used,
+        })
+    });
+    Ok(list.collect())
+}
+
+/// A pull's temp dir: `<name>.tmp<pid>`.
+fn half_pulled(id: &str) -> bool {
+    id.rsplit_once(".tmp").is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Delete an image by reference (or by the id `forge images` shows).
+pub fn remove(reference: &str) -> Result<()> {
+    let dir = dir(reference);
+    // The name must be a directory of its own: `..` would be forge's whole data dir.
+    if matches!(reference, "" | "." | "..") || !dir.join("config.json").exists() {
+        bail!("no image {reference}");
+    }
+    if in_use(&dir) {
+        bail!("image {reference} is in use by a running container; stop it first");
+    }
+    // Rename first, so an interrupted delete never leaves half an image that looks complete.
+    let gone = dir.with_file_name(format!("{}.tmp{}", dir.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    fs::rename(&dir, &gone)?;
+    remove_tree(&gone)
+}
+
+/// Delete files owned by subuids, which takes root of the user namespace.
+pub fn remove_tree(path: &Path) -> Result<()> {
+    let ok = std::process::Command::new(std::env::current_exe()?).args(["unshare", "--", "rm", "-rf", "--"]).arg(path).status()?.success();
+    if !ok {
+        bail!("could not delete {}", path.display());
+    }
+    Ok(())
+}
+
+/// Is this image the lower layer of a live container's overlay?
+fn in_use(dir: &Path) -> bool {
+    // mountinfo writes spaces as \040.
+    let lower = format!("lowerdir={},", dir.join("rootfs").display().to_string().replace(' ', "\\040"));
+    let procs = fs::read_dir("/proc").into_iter().flatten().flatten();
+    procs.filter_map(|p| fs::read_to_string(p.path().join("mountinfo")).ok()).any(|m| m.contains(&lower))
+}
+
+/// Bytes allocated under `path`, not following symlinks.
+pub fn disk_usage(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0;
+    let mut seen = std::collections::HashSet::new(); // hard links count once
+    let mut todo: Vec<PathBuf> = vec![path.into()];
+    while let Some(p) = todo.pop() {
+        let Ok(m) = p.symlink_metadata() else { continue };
+        if m.nlink() == 1 || m.is_dir() || seen.insert((m.dev(), m.ino())) {
+            total += m.blocks() * 512;
+        }
+        if m.is_dir() {
+            todo.extend(fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()));
+        }
+    }
+    total
+}
+
+/// Docker Hub repositories matching `term`.
+pub fn search(term: &str) -> Result<Value> {
+    let found: Value = {
+        let mut resp = ureq::get("https://hub.docker.com/v2/search/repositories/")
+            .query("query", term)
+            .query("page_size", "50")
+            .call()
+            .context("search Docker Hub")?;
+        serde_json::from_reader(resp.body_mut().as_reader()).context("Docker Hub's answer")?
+    };
+    let rows = found["results"].as_array().context("Docker Hub's answer has no results")?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            json!({
+                "name": r["repo_name"], "description": r["short_description"],
+                "stars": r["star_count"], "pulls": r["pull_count"], "official": r["is_official"],
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_half_pulled_images_apart() {
+        assert!(half_pulled("alpine.tmp522960"));
+        assert!(!half_pulled("alpine") && !half_pulled("me_app_v1.tmp") && !half_pulled("app.tmpfs"));
+    }
+
+    #[test]
+    fn refuses_to_remove_what_is_not_an_image() {
+        for r in ["", ".", "..", "no-such-image-here"] {
+            assert!(remove(r).is_err(), "{r:?}");
+        }
+    }
+}

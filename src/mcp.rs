@@ -337,7 +337,7 @@ fn ready(cfg: &Config, ps: &str) -> bool {
 }
 
 fn logs_tool(a: &Args) -> Result<Reply> {
-    Ok((logs(&file(a)?, int(a, "lines", 5000)?.unwrap_or(100) as usize)?, false))
+    Ok((logs(&file(a)?, None, int(a, "lines", 5000)?.unwrap_or(100) as usize)?, false))
 }
 
 /// Run forge and turn its exit code and output into a reply.

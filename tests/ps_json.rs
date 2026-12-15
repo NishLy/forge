@@ -33,13 +33,13 @@ fn lists_projects_as_json() {
     drop(live.stdin.take());
     live.wait().unwrap();
 
-    let row = |name: &str, state: &str, old: bool| json!({"service": "api", "name": name, "pid": pid, "state": state, "old": old, "ports": [port]});
+    let row = |name: &str, state: &str, old: bool| json!({"service": "api", "name": name, "pid": pid, "state": state, "old": old, "ports": [port], "image": null, "volumes": null});
     assert_eq!(
         got,
         json!([
-            {"project": "demo", "file": "/abs/forge.toml", "running": true,
+            {"project": "demo", "file": "/abs/forge.toml", "running": true, "created": false, "services": {"api": 2},
              "replicas": [row("api-1", "healthy", false), row("api-2", "healthy", true), row("api-3", "dead", false)]},
-            {"project": "gone", "file": "/gone/forge.toml", "running": false, "replicas": []},
+            {"project": "gone", "file": "/gone/forge.toml", "running": false, "created": false, "services": {}, "replicas": []},
         ])
     );
     assert!(!ps(&["--json", "-f", "forge.toml"]).status.success());
