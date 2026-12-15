@@ -1,7 +1,7 @@
 // The file explorer, for replicas and volumes.
 
 import { bytes } from './lib.js'
-import { ask, button, empty, fail, h, icon, invoke, pickFile, pickSave, table } from './ui.js'
+import { ask, button, empty, fail, h, icon, invoke, pickFile, pickSave, run, table } from './ui.js'
 
 const join = (dir, name) => (dir === '/' ? '' : dir) + '/' + name
 
@@ -65,7 +65,7 @@ export function fileBrowser(place) {
       save.disabled = true
       const sent = box.value
       try {
-        await invoke('file_write', { place, path, text: sent })
+        await run(`save ${path}`, 'file_write', { place, path, text: sent })
         text = sent
       } catch (e) {
         fail(`Cannot save ${path}`, e)
@@ -88,7 +88,7 @@ export function fileBrowser(place) {
   async function exportFile(path, name) {
     try {
       const to = await pickSave({ title: `Export ${name}`, defaultPath: name })
-      if (to) await invoke('file_export', { place, path, to })
+      if (to) await run(`export ${path} to ${to}`, 'file_export', { place, path, to })
     } catch (e) {
       fail(`Cannot export ${path}`, e)
     }
@@ -101,7 +101,7 @@ export function fileBrowser(place) {
       const name = from.split('/').at(-1)
       const there = JSON.parse(await invoke('files', { place, path: dir })).entries.some(e => e.name === name)
       if (there && !(await ask(`Replace ${name}?`, `${dir} already has a file with this name.`, 'Replace', 'upload'))) return
-      await invoke('file_import', { place, path: join(dir, name), from })
+      await run(`import ${from} to ${join(dir, name)}`, 'file_import', { place, path: join(dir, name), from })
       open(dir)
     } catch (e) {
       fail('Cannot import the file', e)
@@ -111,7 +111,7 @@ export function fileBrowser(place) {
   async function remove(path, e) {
     if (!(await ask(`Delete ${e.name}?`, `${path}${e.kind === 'dir' ? ' and everything in it' : ''} will be deleted. This cannot be undone.`, 'Delete'))) return
     try {
-      await invoke('file_delete', { place, path })
+      await run(`delete ${path}`, 'file_delete', { place, path })
     } catch (err) {
       fail(`Cannot delete ${path}`, err)
     }

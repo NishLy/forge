@@ -42,7 +42,7 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
 - **Run** writes a small `forge.toml` for the image (`forge create`) and starts it. **Delete** stops it and
   removes that file; its image and volumes stay.
 - forge keeps replicas running. An image whose command ends, such as `hello-world`, is started again and
-  again until you stop it.
+  again until you stop it. The log says "finished" for a normal end and "crashed" for any other.
 - A service's replica count set here lasts until the project stops; then the file's count applies again.
 - Changes to files in a container are lost when it is replaced, unless they are in a volume.
 - Deleting a volume deletes its data for good. The app asks first, and forge refuses while the project runs.
@@ -53,7 +53,9 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
 - Containers of `forge dev` and `forge run` are not listed.
 - A project you added, or stopped here, stays listed; **Remove** only takes it off the list.
 - The bar at the bottom shows the CPU and memory of all running containers together; 100% CPU is one core.
-- Errors go to the **Console**, which opens when one arrives. It is emptied when the app closes.
+- The **Console** shows what you asked forge to do and what it printed, such as the progress of a pull. It opens
+  by itself when there is an error, keeps the last 1000 lines, and is emptied when the app closes. What
+  containers print is on their Logs tab.
 - **Settings** has the theme and the text size of logs, the file editor and the terminal, and shows which `forge`
   the app uses. File dialogs always follow the desktop, and the Exec terminal is always dark.
 - Closing the window leaves projects running. If you close it while one is still starting, the error, if

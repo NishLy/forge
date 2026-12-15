@@ -1,7 +1,7 @@
 // Local images, Docker Hub search, pulling and running.
 
 import { bytes, plain, words } from './lib.js'
-import { ask, button, empty, fail, h, invoke, Channel, redraw, table } from './ui.js'
+import { ask, button, empty, fail, h, invoke, redraw, run, table } from './ui.js'
 
 const pulls = new Map() // image -> forge's last progress line
 let images = null
@@ -22,10 +22,8 @@ async function pull(image) {
   if (!image || pulls.has(image)) return
   pulls.set(image, 'Starting…')
   current?.draw()
-  const progress = new Channel()
-  progress.onmessage = line => { if (pulls.has(image)) { pulls.set(image, plain(line).trim()); current?.draw() } }
   try {
-    await invoke('pull', { image, progress })
+    await run(`pull ${image}`, 'pull', { image }, line => { if (pulls.has(image)) { pulls.set(image, line); current?.draw() } })
   } catch (e) {
     fail(`Cannot pull ${image}`, e)
   }
@@ -46,7 +44,7 @@ export function imagesView(app) {
     deleting.add(i.id)
     draw()
     try {
-      await invoke('rmi', { image: i.id })
+      await run(`delete image ${i.name}`, 'rmi', { image: i.id })
     } catch (e) {
       fail(`Cannot delete ${i.name}`, e)
     }
@@ -83,7 +81,7 @@ export function hubView(app) {
     const mine = found = { term: input.value.trim(), rows: null, busy: true }
     draw()
     try {
-      mine.rows = JSON.parse(await invoke('search', { term: mine.term }))
+      mine.rows = JSON.parse(await run(`search Docker Hub for ${mine.term}`, 'search', { term: mine.term }))
     } catch (err) {
       fail('Cannot search Docker Hub', err)
     }
@@ -125,7 +123,7 @@ function runDialog(app, image) {
       error.hidden = true
       go.disabled = true
       try {
-        const file = await invoke('create', {
+        const file = await run(`create ${name.value} from ${image}`, 'create', {
           name: name.value, image, ports: lines('ports'), volumes: lines('volumes'), env: lines('env'), cmd: words(box.querySelector('#run-cmd').value),
         })
         box.close()

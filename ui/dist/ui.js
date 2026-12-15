@@ -62,23 +62,55 @@ export function poll(fn, ms) {
   return tick
 }
 
-/** Reports an error in the console, and opens it. A repeat of the last one only moves its time. */
+/** Adds a line to the console. `what` is the action it belongs to, as several can run at once. */
+function log(text, what = '', kind = '') {
+  const list = $('lines')
+  const atEnd = list.scrollTop + list.clientHeight > list.scrollHeight - 20
+  // A repeat of the last error only moves its time.
+  if (kind === 'error' && list.lastChild?.className === kind && list.lastChild.lastChild.textContent === text) list.lastChild.remove()
+  list.append(h('li', { class: kind }, h('time', {}, new Date().toLocaleTimeString()), '  ', what && h('span', { class: 'muted' }, `${what}: `), h('span', {}, text)))
+  if (list.childElementCount > 1000) list.firstChild.remove()
+  countErrors()
+  if (atEnd) list.scrollTop = list.scrollHeight
+}
+
+/** Reports an error in the console, and opens it. */
 export function fail(title, error) {
-  const text = `${title}: ${plain(String(error))}`
-  const list = $('errors')
-  if (list.lastChild?.lastChild.textContent === text) list.lastChild.remove()
-  list.append(h('li', {}, h('time', {}, new Date().toLocaleTimeString()), '  ', h('span', {}, text)))
-  if (list.childElementCount > 200) list.firstChild.remove()
+  log(`${title}: ${plain(String(error)).trim()}`, '', 'error')
   showConsole(true)
-  list.scrollTop = list.scrollHeight
+}
+
+/** Runs a command the user asked for, and shows in the console that it started, what it prints and that it ended. */
+export async function run(what, command, args, online) {
+  const started = Date.now()
+  const console = new Channel()
+  console.onmessage = text => {
+    text = plain(text).trimEnd()
+    if (!text) return
+    log(text, what)
+    online?.(text.trim())
+  }
+  log('started', what)
+  const reply = await invoke(command, { ...args, console })
+  log(`done in ${((Date.now() - started) / 1000).toFixed(1)} s`, what, 'ok')
+  return reply
+}
+
+function countErrors() {
+  const count = $('lines').querySelectorAll('.error').length
+  $('error-count').textContent = count
+  $('error-count').hidden = !count
+}
+
+export function clearConsole() {
+  $('lines').replaceChildren()
+  countErrors()
 }
 
 export function showConsole(open) {
   $('console').hidden = !open
   $('console-toggle').setAttribute('aria-expanded', open)
-  const count = $('errors').childElementCount
-  $('error-count').textContent = count
-  $('error-count').hidden = !count
+  if (open) $('lines').scrollTop = $('lines').scrollHeight
 }
 
 /** Asks in a modal dialog; resolves to whether the user went ahead. */

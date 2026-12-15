@@ -2,7 +2,7 @@
 
 import { bytes } from './lib.js'
 import { fileBrowser } from './files.js'
-import { ask, button, empty, fail, h, invoke, redraw, table } from './ui.js'
+import { ask, button, empty, fail, h, invoke, redraw, run, table } from './ui.js'
 
 /** With `open` (PROJECT/NAME), shows that volume's files. */
 export function volumesView(app, open) {
@@ -32,7 +32,7 @@ export function volumesView(app, open) {
     deleting.add(id)
     draw()
     try {
-      await invoke('volume_rm', { volume: id })
+      await run(`delete volume ${id}`, 'volume_rm', { volume: id })
     } catch (e) {
       fail(`Cannot delete ${id}`, e)
     }

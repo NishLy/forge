@@ -4,7 +4,7 @@ import { bytes, merge, port, sample } from './lib.js'
 import { MAX_SAMPLES } from './chart.js'
 import { detail } from './detail.js'
 import { hubView, imagesView } from './images.js'
-import { $, ask, button, empty, fail, h, icon, invoke, pickFile, poll, redraw, showConsole, table } from './ui.js'
+import { $, ask, button, clearConsole, empty, fail, h, icon, invoke, pickFile, poll, redraw, run, showConsole, table } from './ui.js'
 import { settingsView } from './settings.js'
 import { volumesView } from './volumes.js'
 
@@ -24,14 +24,15 @@ const app = {
   },
   refresh: async () => { await refresh(); await refresh() }, // the first may join a ps that began before the change
 
-  async act(key, label, title, command, args) {
+  /** `what` the user asked for, as in 'start shop'. */
+  async act(key, label, what, command, args) {
     if (app.busy.has(key)) return
     app.busy.set(key, label)
     draw()
     try {
-      await invoke(command, args)
+      await run(what, command, args)
     } catch (e) {
-      fail(title, e)
+      fail(`Cannot ${what}`, e)
     }
     await app.refresh()
     app.busy.delete(key)
@@ -39,14 +40,14 @@ const app = {
   },
   up(file) {
     remember(file)
-    return app.act(file, 'starting…', `Cannot start ${name(file)}`, 'up', { file })
+    return app.act(file, 'starting…', `start ${name(file)}`, 'up', { file })
   },
   down(file) {
     remember(file)
-    return app.act(file, 'stopping…', `Cannot stop ${name(file)}`, 'down', { file })
+    return app.act(file, 'stopping…', `stop ${name(file)}`, 'down', { file })
   },
-  scale: (p, service, replicas) => app.act(`${p.file} ${service}`, 'changing…', `Cannot change ${service}`, 'scale', { file: p.file, service, replicas }),
-  restart: (p, r) => app.act(`${p.file} ${r.name}`, 'restarting…', `Cannot restart ${r.name}`, 'restart', { file: p.file, replica: r.name }),
+  scale: (p, service, replicas) => app.act(`${p.file} ${service}`, 'changing…', `set ${service} to ${replicas} replica${replicas === 1 ? '' : 's'}`, 'scale', { file: p.file, service, replicas }),
+  restart: (p, r) => app.act(`${p.file} ${r.name}`, 'restarting…', `restart ${r.name}`, 'restart', { file: p.file, replica: r.name }),
 
   async go(to, arg) {
     if (view?.leave && !(await view.leave())) return
@@ -132,7 +133,7 @@ function containersView() {
 
   async function remove(p) {
     if (!(await ask(`Delete ${p.project}?`, `${p.running ? 'It is stopped first. ' : ''}Its container settings are deleted. Its image and volumes stay.`, 'Delete'))) return
-    app.act(p.file, 'deleting…', `Cannot delete ${p.project}`, 'remove', { project: p.project })
+    app.act(p.file, 'deleting…', `delete ${p.project}`, 'remove', { project: p.project })
   }
 
   function project(p) {
@@ -171,7 +172,7 @@ function containersView() {
         h('td', { class: 'wrap muted' }, r.image ?? ''),
         h('td', {}, h('span', { class: `status ${doing ? 'muted' : r.state}` }, doing ?? r.state + (r.old ? ' (old version)' : ''))),
         h('td', { class: 'number' }, now ? `${now.cpu.toFixed(1)}%` : ''), h('td', { class: 'number' }, now ? bytes(now.memory) : ''),
-        h('td', { class: 'ports' }, r.ports.map(port).map(o => button('external', o.label, { class: 'link', ...key(`port ${o.host}`, r.name), title: `Open http://${o.host}`, onclick: () => invoke('open_port', { addr: o.host }).catch(e => fail('Cannot open the browser', e)) }))),
+        h('td', { class: 'ports' }, r.ports.map(port).map(o => button('external', o.label, { class: 'link', ...key(`port ${o.host}`, r.name), title: `Open http://${o.host}`, onclick: () => run(`open http://${o.host}`, 'open_port', { addr: o.host }).catch(e => fail('Cannot open the browser', e)) }))),
         i ? h('td') : count,
         h('td', { class: 'actions' }, button('restart', 'Restart', { ...key('restart', r.name), 'aria-label': `Restart ${r.name}`, disabled: !p.running || !!doing || r.state === 'dead' || r.state === 'stopping', onclick: () => app.restart(p, r) }), i ? '' : toggle))
     })
@@ -193,7 +194,7 @@ for (const b of document.querySelectorAll('[data-icon]')) b.prepend(icon(b.datas
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => app.go(b.dataset.view)
 $('console-toggle').onclick = () => showConsole($('console').hidden)
 $('console-close').onclick = () => { showConsole(false); $('console-toggle').focus() }
-$('console-clear').onclick = () => { $('errors').replaceChildren(); showConsole(true) }
+$('console-clear').onclick = clearConsole
 // Browser notices, such as a ResizeObserver's, come without an error object.
 addEventListener('error', e => { if (e.error) fail('Unexpected error', e.error) })
 addEventListener('unhandledrejection', e => fail('Unexpected error', e.reason))

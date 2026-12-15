@@ -62,23 +62,23 @@ async fn ps() -> Reply {
 }
 
 #[tauri::command]
-async fn up(file: String) -> Reply {
-    forge(["up", "-d", &arg("file", &file)]).await
+async fn up(file: String, console: Channel<String>) -> Reply {
+    act(["up", "-d", &arg("file", &file)], console).await
 }
 
 #[tauri::command]
-async fn down(file: String) -> Reply {
-    forge(["down", &arg("file", &file)]).await
+async fn down(file: String, console: Channel<String>) -> Reply {
+    act(["down", &arg("file", &file)], console).await
 }
 
 #[tauri::command]
-async fn scale(file: String, service: String, replicas: u32) -> Reply {
-    forge(["scale", &arg("file", &file), "--", &service, &replicas.to_string()]).await
+async fn scale(file: String, service: String, replicas: u32, console: Channel<String>) -> Reply {
+    act(["scale", &arg("file", &file), "--", &service, &replicas.to_string()], console).await
 }
 
 #[tauri::command]
-async fn restart(file: String, replica: String) -> Reply {
-    forge(["restart", &arg("file", &file), "--", &replica]).await
+async fn restart(file: String, replica: String, console: Channel<String>) -> Reply {
+    act(["restart", &arg("file", &file), "--", &replica], console).await
 }
 
 /// `forge create`: a project that runs one image. Returns its services file.
@@ -97,8 +97,8 @@ async fn create(name: String, image: String, ports: Vec<String>, volumes: Vec<St
 }
 
 #[tauri::command]
-async fn remove(project: String) -> Reply {
-    forge(["rm", "--", &project]).await
+async fn remove(project: String, console: Channel<String>) -> Reply {
+    act(["rm", "--", &project], console).await
 }
 
 #[tauri::command]
@@ -118,31 +118,14 @@ async fn images() -> Reply {
     forge(["images"]).await
 }
 
-/// Reports progress, forge's stderr, line by line.
 #[tauri::command]
-async fn pull(image: String, progress: Channel<String>) -> Reply {
-    blocking(move || {
-        let mut child = command()
-            .args(["pull", "--", &image])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(not_started)?;
-        let mut all = String::new();
-        for line in BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok) {
-            let _ = progress.send(line.clone());
-            all = all + &line + "\n";
-        }
-        let status = child.wait().map_err(|e| e.to_string())?;
-        if status.success() { Ok(String::new()) } else { Err(all) }
-    })
-    .await
+async fn pull(image: String, console: Channel<String>) -> Reply {
+    act(["pull", "--", &image], console).await
 }
 
 #[tauri::command]
-async fn rmi(image: String) -> Reply {
-    forge(["rmi", "--", &image]).await
+async fn rmi(image: String, console: Channel<String>) -> Reply {
+    act(["rmi", "--", &image], console).await
 }
 
 #[tauri::command]
@@ -156,8 +139,8 @@ async fn volumes() -> Reply {
 }
 
 #[tauri::command]
-async fn volume_rm(volume: String) -> Reply {
-    forge(["volume-rm", "--", &volume]).await
+async fn volume_rm(volume: String, console: Channel<String>) -> Reply {
+    act(["volume-rm", "--", &volume], console).await
 }
 
 /// Open a published port in the browser.
@@ -300,6 +283,29 @@ async fn blocking(f: impl FnOnce() -> Reply + Send + 'static) -> Reply {
 async fn forge(args: impl IntoIterator<Item = impl Into<String>>) -> Reply {
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
     blocking(move || reply(&args[0], command().args(&args).stdin(Stdio::null()).output().map_err(not_started)?)).await
+}
+
+/// Like `forge`, but also sends what it prints on stderr to the console as it arrives, up to the error it ends with.
+async fn act(args: impl IntoIterator<Item = impl Into<String>>, console: Channel<String>) -> Reply {
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    blocking(move || {
+        let mut child = command().args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(not_started)?;
+        let mut error = vec![];
+        // Not lines(): it would stop at a container's output that isn't UTF-8.
+        for line in BufReader::new(child.stderr.take().unwrap()).split(b'\n').map_while(Result::ok) {
+            if !error.is_empty() || line.starts_with(b"Error: ") {
+                error.extend(line);
+                error.push(b'\n');
+            } else {
+                let _ = console.send(String::from_utf8_lossy(&line).into_owned());
+            }
+        }
+        // These commands print a line or two on stdout, so it cannot fill up while we read stderr.
+        let mut out = child.wait_with_output().map_err(|e| e.to_string())?;
+        out.stderr = error;
+        reply(&args[0], out)
+    })
+    .await
 }
 
 fn reply(name: &str, out: Output) -> Reply {
