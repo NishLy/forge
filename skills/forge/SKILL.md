@@ -87,7 +87,7 @@ service. `--debug api` attaches stdin, for `breakpoint()`-style debuggers.
 from another shell, then `forge down`.
 - Replicas sit behind the published port. The controller listens on it and spreads connections over
   the healthy replicas.
-- A replica that crashes is restarted with backoff (1s, 2s, 4s … up to 30s). One that fails its health
+- A replica that crashes or finishes (exit status 0) is restarted with backoff (1s, 2s, 4s … up to 30s). One that fails its health
   check `retries` times in a row is replaced.
 - **Rolling update:** edit and save forge.toml while `up` runs. It reloads the file, and each service
   whose spec changed (image, cmd, env, ports, volumes, limits, build output) is replaced one replica at

@@ -34,19 +34,26 @@ pub fn spawn_up(file: &Path) -> Result<(Child, PathBuf)> {
     Ok((cmd.spawn()?, log))
 }
 
-/// `forge up -d`: return once the controller has written its state file.
+/// `forge up -d`: return once the controller has written its state file. Until then its log, such as
+/// the progress of a pull, is copied to stderr.
 pub fn up_detached(file: &Path) -> Result<()> {
     let file = std::path::absolute(file)?;
     Config::load(&file)?; // a bad file fails here, before anything is created
     let (_, project) = project(&file)?;
+    let before = fs::metadata(log_path(&file)?).map_or(0, |m| m.len());
     let (mut child, log) = spawn_up(&file)?;
+    let mut log = File::open(&log)?;
+    log.seek(SeekFrom::Start(before))?;
     // No timeout: it may be pulling images.
     while read_state(&project).is_none_or(|st| st.controller != child.id()) {
         if let Some(status) = child.try_wait()? {
-            bail!("forge up exited ({status})\n{}", tail(&log, 50)?);
+            io::copy(&mut log, &mut io::stderr())?; // says why
+            bail!("forge up exited ({status})");
         }
+        let _ = io::copy(&mut log, &mut io::stderr());
         thread::sleep(Duration::from_millis(50));
     }
+    let _ = io::copy(&mut log, &mut io::stderr());
     println!("forge: project {project} up in the background (controller pid {})", child.id());
     Ok(())
 }

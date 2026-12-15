@@ -294,6 +294,7 @@ impl Ctl {
                 let Some(i) = self.replicas.iter().position(|r| r.id == id) else { return };
                 let r = self.replicas.remove(i);
                 self.dead_cgroups.extend(r.cgroup);
+                let finished = status.as_ref().is_ok_and(|s| s.success());
                 let status = status.map_or_else(|e| e.to_string(), |s| s.to_string());
                 if r.stopping.is_some() {
                     println!("forge: {} stopped", r.name);
@@ -302,7 +303,8 @@ impl Ctl {
                 } else if let Some(s) = self.svcs.get_mut(&r.service) {
                     s.fails += 1;
                     s.next_start = Instant::now() + plan::backoff(s.fails);
-                    println!("forge: {} crashed ({status}); restarting in {:?}", r.name, plan::backoff(s.fails));
+                    let what = if finished { "finished" } else { "crashed" };
+                    println!("forge: {} {what} ({status}); restarting in {:?}", r.name, plan::backoff(s.fails));
                 }
             }
             Event::Stop => {}
@@ -446,7 +448,7 @@ impl Ctl {
             let status = child.wait();
             if let Some((done, t)) = follower {
                 drop(done);
-                let _ = t.join(); // its last words come before our "crashed" or "stopped" line
+                let _ = t.join(); // its last words come before our "crashed", "finished" or "stopped" line
             }
             let _ = tx.send(Event::Exited(id, status));
         });
