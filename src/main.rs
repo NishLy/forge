@@ -121,11 +121,25 @@ enum Cmd {
     Up {
         #[arg(short, long, default_value = "forge.toml")]
         file: PathBuf,
+        /// Run in the background: return once the project is started (not yet healthy). See `forge logs`.
+        #[arg(short, long)]
+        detach: bool,
     },
     /// Show the replicas of a project started with `forge up`. Linux only.
     Ps {
         #[arg(short, long, default_value = "forge.toml")]
         file: PathBuf,
+        /// Print every project as a JSON array.
+        #[arg(long, conflicts_with = "file")]
+        json: bool,
+    },
+    /// Show the end of the log of a project started with `forge up -d`. Linux only.
+    Logs {
+        #[arg(short, long, default_value = "forge.toml")]
+        file: PathBuf,
+        /// Lines to show (at most the last 16 KiB).
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
     },
     /// Deploy forge.toml to a Kubernetes cluster: render manifests, apply, track rollouts. Linux only.
     K8s {
@@ -276,9 +290,14 @@ fn main() -> Result<()> {
     let (name, volumes, publish, env, net, target, cmd) = match Cli::parse().cmd {
         Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
-        Cmd::Up { file } => return orch::up(&file),
+        Cmd::Up { file, detach } => return if detach { orch::up_detached(&file) } else { orch::up(&file) },
         #[cfg(target_os = "linux")]
-        Cmd::Ps { file } => return orch::ps(&file),
+        Cmd::Ps { file, json } => return if json { orch::ps_json() } else { orch::ps(&file) },
+        #[cfg(target_os = "linux")]
+        Cmd::Logs { file, lines } => {
+            print!("{}", orch::logs(&file, lines)?);
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         Cmd::Down { file, volumes } => return orch::down(&file, volumes),
         #[cfg(target_os = "linux")]
@@ -292,7 +311,7 @@ fn main() -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         Cmd::Agent { .. } | Cmd::Cluster { .. } => bail!("agent/cluster are Linux only for now"),
         #[cfg(not(target_os = "linux"))]
-        Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Down { .. } => bail!("up/ps/down are Linux only for now"),
+        Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Logs { .. } | Cmd::Down { .. } => bail!("up/ps/logs/down are Linux only for now"),
         Cmd::Unshare { cmd } => {
             #[cfg(target_os = "linux")]
             return linux::unshare_exec(&cmd).map(|_| ());
