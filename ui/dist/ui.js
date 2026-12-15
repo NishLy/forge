@@ -62,12 +62,23 @@ export function poll(fn, ms) {
   return tick
 }
 
-/** An error the user has to dismiss; the same one is shown once. */
+/** Reports an error in the console, and opens it. A repeat of the last one only moves its time. */
 export function fail(title, error) {
   const text = `${title}: ${plain(String(error))}`
-  if ([...$('notices').children].some(n => n.firstChild.textContent === text)) return
-  const box = h('div', { class: 'notice' }, h('span', {}, text), button('close', '', { 'aria-label': 'Dismiss', title: 'Dismiss', onclick: () => box.remove() }))
-  $('notices').append(box)
+  const list = $('errors')
+  if (list.lastChild?.lastChild.textContent === text) list.lastChild.remove()
+  list.append(h('li', {}, h('time', {}, new Date().toLocaleTimeString()), '  ', h('span', {}, text)))
+  if (list.childElementCount > 200) list.firstChild.remove()
+  showConsole(true)
+  list.scrollTop = list.scrollHeight
+}
+
+export function showConsole(open) {
+  $('console').hidden = !open
+  $('console-toggle').setAttribute('aria-expanded', open)
+  const count = $('errors').childElementCount
+  $('error-count').textContent = count
+  $('error-count').hidden = !count
 }
 
 /** Asks in a modal dialog; resolves to whether the user went ahead. */

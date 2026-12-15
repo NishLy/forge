@@ -134,6 +134,7 @@ function runDialog(app, image) {
         app.up(file)
       } catch (err) {
         error.textContent = plain(err instanceof Error ? err.message : String(err))
+        fail(`Cannot run ${image}`, err)
         error.hidden = false
         go.disabled = false
       }

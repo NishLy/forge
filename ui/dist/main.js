@@ -1,10 +1,10 @@
 // Shared state, polling, navigation and the Containers view.
 
-import { bytes, merge, plain, port, sample } from './lib.js'
+import { bytes, merge, port, sample } from './lib.js'
 import { MAX_SAMPLES } from './chart.js'
 import { detail } from './detail.js'
 import { hubView, imagesView } from './images.js'
-import { $, ask, button, empty, fail, h, icon, invoke, pickFile, poll, redraw, table } from './ui.js'
+import { $, ask, button, empty, fail, h, icon, invoke, pickFile, poll, redraw, showConsole, table } from './ui.js'
 import { settingsView } from './settings.js'
 import { volumesView } from './volumes.js'
 
@@ -83,6 +83,7 @@ function saveAdded(files) {
   localStorage.setItem('added', JSON.stringify(added))
 }
 
+let psError = ''
 const refresh = poll(async () => {
   let error = ''
   try {
@@ -90,10 +91,11 @@ const refresh = poll(async () => {
     known = JSON.parse(ps)
     record(JSON.parse(rows))
   } catch (e) {
-    error = `Cannot list containers. ${plain(String(e))}`
+    error = String(e)
+    $('cpu').textContent = $('ram').textContent = '–'
   }
-  if ($('ps-error').textContent !== error) $('ps-error').textContent = error
-  $('ps-error').hidden = !error
+  if (error && error !== psError) fail('Cannot list containers', error) // once, not on every poll
+  psError = error
   loaded = true
   draw()
 }, 2000)
@@ -111,6 +113,8 @@ function record(rows) {
   }
   for (const key of histories.keys()) if (!now.has(key)) histories.delete(key)
   last = { at, rows: now }
+  $('cpu').textContent = `${[...histories.values()].reduce((sum, s) => sum + s.at(-1).cpu, 0).toFixed(1)}%`
+  $('ram').textContent = bytes(rows.reduce((sum, r) => sum + r.memory, 0))
 }
 
 function containersView() {
@@ -187,5 +191,11 @@ function containersView() {
 
 for (const b of document.querySelectorAll('[data-icon]')) b.prepend(icon(b.dataset.icon))
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => app.go(b.dataset.view)
+$('console-toggle').onclick = () => showConsole($('console').hidden)
+$('console-close').onclick = () => { showConsole(false); $('console-toggle').focus() }
+$('console-clear').onclick = () => { $('errors').replaceChildren(); showConsole(true) }
+// Browser notices, such as a ResizeObserver's, come without an error object.
+addEventListener('error', e => { if (e.error) fail('Unexpected error', e.error) })
+addEventListener('unhandledrejection', e => fail('Unexpected error', e.reason))
 app.go('containers')
 refresh()

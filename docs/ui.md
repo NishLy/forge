@@ -52,8 +52,10 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
 - Memory is the sum of the processes' resident memory, or the cgroup's figure for services with limits.
 - Containers of `forge dev` and `forge run` are not listed.
 - A project you added, or stopped here, stays listed; **Remove** only takes it off the list.
+- The bar at the bottom shows the CPU and memory of all running containers together; 100% CPU is one core.
+- Errors go to the **Console**, which opens when one arrives. It is emptied when the app closes.
 - **Settings** has the theme and the text size of logs, the file editor and the terminal, and shows which `forge`
-  the app uses. The title bar and file dialogs always follow the desktop, and the Exec terminal is always dark.
+  the app uses. File dialogs always follow the desktop, and the Exec terminal is always dark.
 - Closing the window leaves projects running. If you close it while one is still starting, the error, if
   any, is lost.
 

@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     process::{Command, Output, Stdio},
 };
+use gtk::prelude::CssProviderExt;
 use tauri::{async_runtime::spawn_blocking, ipc::Channel};
 
 mod term;
@@ -13,6 +14,13 @@ type Reply = Result<String, String>;
 
 /// Text files up to this size can be shown and edited.
 const MAX_TEXT: u64 = 256 * 1024;
+
+/// The title bar in the logo's orange; it is GTK's, so the page's styles don't reach it.
+const TITLE_BAR: &str = "
+    .titlebar { background: #ff9a3c; border-color: #e07b1f; box-shadow: none; }
+    .titlebar:backdrop { background: #e3a168; }
+    .titlebar, .titlebar .title, .titlebar button { color: #241203; text-shadow: none; -gtk-icon-shadow: none; }
+";
 
 fn main() {
     tauri::Builder::default()
@@ -23,6 +31,14 @@ fn main() {
             open_port, files, file_read, file_write, file_delete, file_export, file_import,
             term::term_open, term::term_write, term::term_resize, term::term_close
         ])
+        .setup(|_| {
+            let css = gtk::CssProvider::new();
+            css.load_from_data(TITLE_BAR.as_bytes())?;
+            if let Some(screen) = gtk::gdk::Screen::default() {
+                gtk::StyleContext::add_provider_for_screen(&screen, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            }
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("cannot start the window");
 }

@@ -11,6 +11,8 @@ license = "Apache-2.0"
 tauri-build = { version = "2", default-features = false }
 
 [dependencies]
+# The GTK that tauri uses, to colour the title bar.
+gtk = "0.19"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 # custom-protocol embeds dist/ in a plain `cargo build`, without the tauri CLI.

@@ -18,8 +18,19 @@
   <button data-view="settings" data-icon="settings">Settings</button>
 </nav>
 <main>
-  <p id="ps-error" class="notice" role="alert" hidden></p>
-  <div id="notices" role="alert"></div>
   <div id="view"></div>
 </main>
+<section id="console" aria-label="Console" hidden>
+  <div class="bar">
+    <h3 class="grow">Console</h3>
+    <button id="console-clear" data-icon="trash">Clear</button>
+    <button id="console-close" data-icon="close">Close</button>
+  </div>
+  <ul id="errors" role="log" tabindex="0" aria-label="Errors"></ul>
+</section>
+<footer title="All running containers together. 100% CPU is one core.">
+  <span>CPU <strong id="cpu">–</strong></span>
+  <span>RAM <strong id="ram">–</strong></span>
+  <button id="console-toggle" data-icon="terminal" aria-controls="console" aria-expanded="false">Console <span id="error-count" hidden></span></button>
+</footer>
 </html>
