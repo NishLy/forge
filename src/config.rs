@@ -14,12 +14,16 @@
 //! depends_on = ["db"]
 //! replicas = 2
 //! watch = ["web/src"]
+//! internet = true              # default; false = project network only
+//! egress = ["api.github.com:443", "10.0.0.0/8"]  # if set, the only internet destinations allowed
+//! ingress = ["proxy"]          # if set, the only services that may connect to this one
 //! ```
 #![allow(dead_code)] // consumers land in Phases 3 and 4
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +63,68 @@ pub struct Service {
     pub cpus: Option<f64>,
     /// Memory limit per replica in MiB (`fastcon up`, needs cgroup v2 delegation).
     pub memory_mb: Option<u64>,
+    /// Outbound internet access; off still leaves the project network.
+    #[serde(default = "yes")]
+    pub internet: bool,
+    /// If set, the only internet destinations allowed: `host[:port]`, `*.domain[:port]`, `ip[/prefix][:port]`.
+    #[serde(default)]
+    pub egress: Vec<String>,
+    /// If set, the only services whose containers may connect to this one.
+    #[serde(default)]
+    pub ingress: Vec<String>,
+}
+
+/// One `egress` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Egress {
+    pub dest: Dest,
+    /// None = any port.
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dest {
+    /// Address and prefix length.
+    Net(Ipv4Addr, u8),
+    /// A DNS name; `*.example.com` matches subdomains only.
+    Name(String),
+}
+
+impl Egress {
+    pub fn parse(s: &str) -> Result<Egress> {
+        let bad = || format!("egress {s:?}: want host[:port], *.domain[:port] or ip[/prefix][:port]");
+        let (dest, port) = match s.rsplit_once(':') {
+            Some((d, p)) => (d, Some(p.parse::<u16>().ok().filter(|p| *p > 0).with_context(bad)?)),
+            None => (s, None),
+        };
+        let dest = if dest.starts_with(|c: char| c.is_ascii_digit()) && !dest.contains(|c: char| c.is_ascii_alphabetic()) {
+            let (ip, len) = dest.split_once('/').unwrap_or((dest, "32"));
+            let len: u8 = len.parse().ok().filter(|l| *l <= 32).with_context(bad)?;
+            Dest::Net(ip.parse().ok().with_context(bad)?, len)
+        } else {
+            let name = dest.strip_prefix("*.").unwrap_or(dest);
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+                bail!(bad());
+            }
+            Dest::Name(dest.to_ascii_lowercase())
+        };
+        Ok(Egress { dest, port })
+    }
+
+    /// Does this rule allow `port` on `ip`, which DNS gave us under `names`?
+    pub fn allows(&self, ip: Ipv4Addr, port: u16, names: &[String]) -> bool {
+        self.port.is_none_or(|p| p == port)
+            && match &self.dest {
+                Dest::Net(net, len) => {
+                    let mask = u32::MAX.checked_shl(32 - u32::from(*len)).unwrap_or(0);
+                    u32::from(ip) & mask == u32::from(*net) & mask
+                }
+                Dest::Name(pat) => names.iter().any(|n| match pat.strip_prefix("*.") {
+                    Some(domain) => n.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.') && sub.len() > 1),
+                    None => n.eq_ignore_ascii_case(pat),
+                }),
+            }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +138,9 @@ pub struct Health {
     pub retries: u32,
 }
 
+fn yes() -> bool {
+    true
+}
 fn one() -> u32 {
     1
 }
@@ -101,6 +170,17 @@ impl Config {
                 if !cfg.services.contains_key(d) {
                     bail!("service {name}: depends_on unknown service {d}");
                 }
+            }
+            for d in &s.ingress {
+                if !cfg.services.contains_key(d) {
+                    bail!("service {name}: ingress names unknown service {d}");
+                }
+            }
+            if !s.internet && !s.egress.is_empty() {
+                bail!("service {name}: egress rules need internet = true");
+            }
+            for e in &s.egress {
+                Egress::parse(e).with_context(|| format!("service {name}"))?;
             }
         }
         cfg.start_order()?;
@@ -166,5 +246,25 @@ mod tests {
         assert!(err("[services.a]\nimage='x'\nbuild='.'").contains("exactly one"));
         assert!(err("[services.a]").contains("exactly one"));
         assert!(Config::parse("[services.a]\nimage='x'\ntypo=1").is_err());
+        assert!(err("[services.a]\nimage='x'\ningress=['zz']").contains("unknown service"));
+        assert!(err("[services.a]\nimage='x'\ninternet=false\negress=['a.com']").contains("internet"));
+        assert!(Config::parse("[services.a]\nimage='x'\negress=['a.com:0']").is_err());
+    }
+
+    #[test]
+    fn matches_egress_rules() {
+        use super::Egress;
+        let ip = |s: &str| s.parse().unwrap();
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let r = |s| Egress::parse(s).unwrap();
+        assert!(r("10.0.0.0/8").allows(ip("10.9.8.7"), 22, &[]));
+        assert!(!r("10.0.0.0/8").allows(ip("11.0.0.1"), 22, &[]));
+        assert!(r("1.1.1.1:53").allows(ip("1.1.1.1"), 53, &[]) && !r("1.1.1.1:53").allows(ip("1.1.1.1"), 80, &[]));
+        assert!(r("0.0.0.0/0:443").allows(ip("8.8.8.8"), 443, &[]));
+        assert!(r("Example.com:443").allows(ip("9.9.9.9"), 443, &names(&["example.com"])));
+        assert!(!r("example.com").allows(ip("9.9.9.9"), 443, &names(&["www.example.com"])));
+        assert!(r("*.example.com").allows(ip("9.9.9.9"), 80, &names(&["a.b.example.com"])));
+        assert!(!r("*.example.com").allows(ip("9.9.9.9"), 80, &names(&["example.com", "badexample.com"])));
+        assert!(Egress::parse("10.0.0.0/33").is_err() && Egress::parse("a b.com").is_err() && Egress::parse("x:y").is_err());
     }
 }

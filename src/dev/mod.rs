@@ -38,6 +38,7 @@ struct Dev<'a> {
     project: String,
     /// Shared network: service `order[i]` is at host number i + 2, under its own name.
     net: crate::orch::Net,
+    policies: BTreeMap<String, crate::orch::Policy>,
     order: Vec<&'a str>,
     running: BTreeMap<&'a str, Child>,
     width: usize,
@@ -55,15 +56,15 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
     let base = std::fs::canonicalize(file)?.parent().context("fastcon.toml has no parent dir")?.to_path_buf();
     let order = cfg.start_order()?;
     let project = crate::orch::project(file)?.1;
-    let mut net = crate::orch::Net::start(&project, "dev")?;
-    let hosts = order.iter().enumerate().map(|(i, n)| Ok((n.to_string(), crate::orch::net_addr(i as u32 + 2)?))).collect::<Result<Vec<_>>>()?;
-    net.set_hosts(&hosts)?;
+    let policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), crate::orch::Policy::of(s)?))).collect::<Result<_>>()?;
+    let net = crate::orch::Net::start(&project, "dev")?;
     let mut dev = Dev {
         order,
         cfg: &cfg,
         base,
         project,
         net,
+        policies,
         running: BTreeMap::new(),
         width: cfg.services.keys().map(|k| k.len()).max().unwrap_or(0),
         only,
@@ -163,7 +164,7 @@ impl<'a> Dev<'a> {
         let svc = &self.cfg.services[name];
         let i = self.order.iter().position(|n| *n == name).unwrap_or(0);
         let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.current_dir(&self.base).args(["run", "--name", name]).args(self.net.args(crate::orch::net_addr(i as u32 + 2)?));
+        cmd.current_dir(&self.base).args(["run", "--name", name]).args(self.net.args(self.addr(name)?));
         for p in &svc.ports {
             cmd.args(["-p", p]);
         }
@@ -195,6 +196,7 @@ impl<'a> Dev<'a> {
         std::fs::write(&pidfile, child.id().to_string())?;
         eprintln!("fastcon dev: started {name} (pid {})", child.id());
         self.running.insert(name, child);
+        self.sync_net();
         self.wait_healthy(name)
     }
 
@@ -269,7 +271,25 @@ impl<'a> Dev<'a> {
             }
         }
         let _ = std::fs::remove_file(exec::pidfile(name));
+        self.sync_net();
         eprintln!("fastcon dev: stopped {name}");
+    }
+
+    /// Service `order[i]` lives at host number i + 2 of the project network.
+    fn addr(&self, name: &str) -> Result<std::net::Ipv4Addr> {
+        crate::orch::net_addr(self.order.iter().position(|n| *n == name).context("unknown service")? as u32 + 2)
+    }
+
+    /// Hosts file and firewall for the containers running now.
+    fn sync_net(&mut self) {
+        let members: Vec<crate::orch::Member> = self
+            .running
+            .iter()
+            .filter_map(|(n, c)| Some(crate::orch::Member { name: n.to_string(), service: n.to_string(), run_pid: c.id(), addr: self.addr(n).ok()?, serving: true }))
+            .collect();
+        if let Err(e) = self.net.update(&members, &self.policies) {
+            eprintln!("fastcon dev: {e:#}");
+        }
     }
 
     /// Report services that exited on their own. They stay down until a watched file changes.
@@ -279,6 +299,7 @@ impl<'a> Dev<'a> {
             eprintln!("fastcon dev: {n} exited ({st})");
             self.running.remove(n);
             let _ = std::fs::remove_file(exec::pidfile(n));
+            self.sync_net();
         }
     }
 

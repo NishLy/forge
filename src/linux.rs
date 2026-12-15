@@ -158,38 +158,51 @@ pub fn unshare_exec(cmd: &[String]) -> Result<std::convert::Infallible> {
     bail!("exec {}: {err}", cmd[0])
 }
 
-/// The project network's bridge in the holder's netns, and its address (containers get 10.88.x.y/16).
-const BRIDGE: &str = "fc0";
-const BRIDGE_ADDR: &str = "10.88.0.1/16";
+/// The holder's address on every container link: the containers' gateway, DNS server and egress relay.
+pub const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 88, 0, 1);
+/// Port the holder's firewall redirects relayed outbound TCP to.
+pub const RELAY_PORT: u16 = 15001;
 
-/// `fastcon net`: own a user + network namespace with bridge fc0 that `run --net` containers plug into,
-/// and wait to be killed (our parent's death kills us too). Prints `ready` once the bridge is up.
+/// `fastcon net`: own a user + network namespace that `run --net` containers link into, and wait to be
+/// killed (our parent's death kills us too). Hands its parent (over stdout, a unix socket) the relay's
+/// TCP listener and the DNS socket, both living in this namespace; the parent serves them from the host.
 pub fn net_holder() -> Result<()> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    use std::os::fd::AsRawFd;
     nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).context("pdeathsig")?;
     enter_userns(CloneFlags::CLONE_NEWNET)?;
     loopback_up();
-    ip(&["link", "add", BRIDGE, "type", "bridge"], None)?;
-    ip(&["addr", "add", BRIDGE_ADDR, "dev", BRIDGE], None)?;
-    ip(&["link", "set", BRIDGE, "up"], None)?;
-    println!("ready");
+    // Containers' traffic is routed through us, to each other and (with pasta) to the internet.
+    fs::write("/proc/sys/net/ipv4/ip_forward", "1").context("enable forwarding")?;
+    let relay = TcpListener::bind(("0.0.0.0", RELAY_PORT)).context("bind relay")?;
+    let dns = std::net::UdpSocket::bind("0.0.0.0:53").context("bind dns")?;
+    let fds = [relay.as_raw_fd(), dns.as_raw_fd()];
+    sendmsg::<()>(1, &[io::IoSlice::new(b"ready")], &[ControlMessage::ScmRights(&fds)], MsgFlags::empty(), None).context("hand over sockets")?;
     loop {
         nix::unistd::pause();
     }
 }
 
 /// Join the holder's user namespace (root there, like every container of the project), get our own
-/// netns and plug it into the bridge with a veth pair. Must run before CLONE_NEWPID: `ip` is our child.
+/// netns and link it to the holder's with a veth pair: a /32 each way, the holder as gateway, so every
+/// packet passes the holder's firewall. Must run before CLONE_NEWPID: `ip` is our child.
 fn join_net(holder: u32, addr: std::net::Ipv4Addr) -> Result<()> {
     use nix::sched::setns;
     let ns = |kind: &str| fs::File::open(format!("/proc/{holder}/ns/{kind}")).with_context(|| format!("network holder {holder} is gone"));
     let (user, net) = (ns("user")?, ns("net")?);
     setns(&user, CloneFlags::CLONE_NEWUSER).context("join the network's user namespace")?;
     unshare(CloneFlags::CLONE_NEWNET).context("unshare net")?;
+    // The holder's firewall knows each container by this name: `fc` + our pid.
     let peer = format!("fc{}", nix::unistd::getpid());
+    let gw = GATEWAY.to_string();
     ip(&["link", "add", "eth0", "type", "veth", "peer", "name", &peer, "netns", &holder.to_string()], None)?;
-    ip(&["addr", "add", &format!("{addr}/16"), "dev", "eth0"], None)?;
+    ip(&["addr", "add", &format!("{addr}/32"), "dev", "eth0"], None)?;
     ip(&["link", "set", "eth0", "up"], None)?;
-    ip(&["link", "set", &peer, "master", BRIDGE, "up"], Some(&net))?;
+    ip(&["route", "add", &gw, "dev", "eth0"], None)?;
+    ip(&["route", "add", "default", "via", &gw], None)?;
+    ip(&["addr", "add", &format!("{gw}/32"), "dev", &peer], Some(&net))?;
+    ip(&["link", "set", &peer, "up"], Some(&net))?;
+    ip(&["route", "add", &format!("{addr}/32"), "dev", &peer], Some(&net))?;
     Ok(())
 }
 
@@ -214,18 +227,24 @@ fn ip(args: &[&str], netns: Option<&fs::File>) -> Result<()> {
 fn serve(listener: TcpListener, port: u16) {
     for conn in listener.incoming().flatten() {
         std::thread::spawn(move || {
-            let Ok(inner) = TcpStream::connect(("127.0.0.1", port)) else { return };
-            let (Ok(mut a), Ok(mut b)) = (conn.try_clone(), inner.try_clone()) else { return };
-            let up = std::thread::spawn(move || {
-                let _ = io::copy(&mut a, &mut b);
-                let _ = b.shutdown(Shutdown::Write);
-            });
-            let (mut conn, mut inner) = (conn, inner);
-            let _ = io::copy(&mut inner, &mut conn);
-            let _ = conn.shutdown(Shutdown::Write);
-            let _ = up.join();
+            if let Ok(inner) = TcpStream::connect(("127.0.0.1", port)) {
+                splice(conn, inner);
+            }
         });
     }
+}
+
+/// Copy both ways until both sides are done, passing each half-close on.
+pub fn splice(a: TcpStream, b: TcpStream) {
+    let (Ok(mut a2), Ok(mut b2)) = (a.try_clone(), b.try_clone()) else { return };
+    let up = std::thread::spawn(move || {
+        let _ = io::copy(&mut a2, &mut b2);
+        let _ = b2.shutdown(Shutdown::Write);
+    });
+    let (mut a, mut b) = (a, b);
+    let _ = io::copy(&mut b, &mut a);
+    let _ = a.shutdown(Shutdown::Write);
+    let _ = up.join();
 }
 
 /// Reap every child, not just PID 1: the kernel won't finish tearing down the pid namespace while

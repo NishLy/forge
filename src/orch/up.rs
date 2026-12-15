@@ -3,7 +3,7 @@
 
 use super::health::{self, Probe};
 use super::plan::{self, Action, Health, Seen, Want};
-use super::{Net, ReplicaState, State, alive, net_addr, project, read_state, state_dir, volume_arg};
+use super::{Member, Net, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, volume_arg};
 use crate::config::{Config, Service};
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -107,6 +107,8 @@ struct Ctl {
     cg_warned: HashSet<&'static str>,
     dead_cgroups: Vec<PathBuf>,
     net: Net,
+    /// Network rules per service; applied live, so changing them doesn't restart replicas.
+    policies: BTreeMap<String, Policy>,
     tx: Sender<Event>,
 }
 
@@ -140,6 +142,7 @@ pub fn up(file: &Path) -> Result<()> {
         cg_warned: HashSet::new(),
         dead_cgroups: vec![],
         net: Net::start(&project, "up")?,
+        policies: BTreeMap::new(),
         tx,
     };
     c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
@@ -206,6 +209,7 @@ impl Ctl {
                 },
             );
         }
+        self.policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), Policy::of(s)?))).collect::<Result<_>>()?;
         self.svcs = svcs;
         self.order = order;
         Ok(())
@@ -350,10 +354,13 @@ impl Ctl {
             let ports = live.flat_map(|r| r.spec.ports.iter().zip(&r.ports).filter(|((h, _), _)| h == addr).map(|(_, p)| SocketAddr::from(([127, 0, 0, 1], *p))));
             *b.lock().unwrap() = ports.collect();
         }
-        // Names on the network: every replica by its own name; a service name only to replicas taking traffic.
-        let mut hosts: Vec<(String, std::net::Ipv4Addr)> = self.replicas.iter().map(|r| (r.name.clone(), r.addr)).collect();
-        hosts.extend(self.replicas.iter().filter(|r| r.health == Health::Healthy && r.stopping.is_none()).map(|r| (r.service.clone(), r.addr)));
-        if let Err(e) = self.net.set_hosts(&hosts) {
+        // A service's name on the network points only at replicas taking traffic.
+        let members: Vec<Member> = self
+            .replicas
+            .iter()
+            .map(|r| Member { name: r.name.clone(), service: r.service.clone(), run_pid: r.pid, addr: r.addr, serving: r.health == Health::Healthy && r.stopping.is_none() })
+            .collect();
+        if let Err(e) = self.net.update(&members, &self.policies) {
             eprintln!("fastcon: {e:#}");
         }
     }
@@ -553,16 +560,9 @@ fn proxy(listener: TcpListener, backends: Backends) {
     for (n, conn) in listener.incoming().flatten().enumerate() {
         let list = backends.lock().unwrap().clone();
         thread::spawn(move || {
-            let Some(up) = (0..list.len()).find_map(|i| TcpStream::connect(list[(n + i) % list.len()]).ok()) else { return };
-            let (Ok(mut a), Ok(mut b)) = (conn.try_clone(), up.try_clone()) else { return };
-            let t = thread::spawn(move || {
-                let _ = io::copy(&mut a, &mut b);
-                let _ = b.shutdown(Shutdown::Write);
-            });
-            let (mut conn, mut up) = (conn, up);
-            let _ = io::copy(&mut up, &mut conn);
-            let _ = conn.shutdown(Shutdown::Write);
-            let _ = t.join();
+            if let Some(up) = (0..list.len()).find_map(|i| TcpStream::connect(list[(n + i) % list.len()]).ok()) {
+                crate::linux::splice(conn, up);
+            }
         });
     }
 }

@@ -1,0 +1,26 @@
+# fastcon network rules: outbound internet per service, and who may connect to whom.
+# Run ./test.sh to check each rule end to end (needs internet access to example.com).
+
+# Default: internet on, reachable by every service in the project.
+[services.web]
+image = "alpine"
+cmd = ["sleep", "infinity"]
+
+# Only example.com on port 80. Name rules match the addresses DNS returned for that name.
+[services.locked]
+image = "alpine"
+cmd = ["sleep", "infinity"]
+egress = ["example.com:80"]
+
+# Project network only: no internet, and DNS for outside names is refused.
+[services.offline]
+image = "alpine"
+cmd = ["sleep", "infinity"]
+internet = false
+
+# Only `web` may connect to this one.
+[services.db]
+image = "alpine"
+cmd = ["sh", "-c", "while true; do echo pong | nc -l -p 7000; done"]
+internet = false
+ingress = ["web"]
