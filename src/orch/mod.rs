@@ -79,7 +79,7 @@ pub fn volume_arg(project: &str, v: &str) -> Result<String> {
     })
 }
 
-fn named_volume(v: &str) -> Result<Option<(&str, &str)>> {
+pub fn named_volume(v: &str) -> Result<Option<(&str, &str)>> {
     let Some((src, rest)) = v.split_once(':') else { return Ok(None) };
     if src.contains('/') || src == "." || src == ".." {
         return Ok(None);
