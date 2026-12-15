@@ -79,7 +79,7 @@ footer button { margin-left: auto; padding: 2px 9px; }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 6px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 tr:last-child td { border-bottom: 0; }
-th { position: sticky; top: 0; z-index: 1; padding-block: 11px; background: var(--page); font-weight: 600; font-size: 16px; }
+th { position: sticky; top: 0; z-index: 1; padding-block: 8px; background: var(--page); font-weight: 600; }
 td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 130px; }
 td.number { font-variant-numeric: tabular-nums; }
 td.actions { position: sticky; right: 0; background: var(--page); text-align: right; } /* in reach when a narrow window scrolls the table */
