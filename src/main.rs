@@ -56,6 +56,17 @@ enum Cmd {
     Net,
     /// Download (or refresh) an OCI image. Linux only for now.
     Pull { image: String },
+    /// Package a rootfs dir, or a fastcon.toml service (built first), as a one-layer OCI image and push it. Linux only.
+    Push {
+        #[arg(short, long, default_value = "fastcon.toml")]
+        file: PathBuf,
+        /// Push this service of FILE, with its cmd and env, instead of a SOURCE dir.
+        #[arg(long)]
+        service: Option<String>,
+        /// SOURCE (omitted with --service) and REF, e.g. `./rootfs localhost:5000/app:v1`.
+        #[arg(required = true, num_args = 1..=2, value_names = ["SOURCE", "REF"])]
+        args: Vec<String>,
+    },
     /// Run a host command as root of fastcon's user namespace (e.g. `rm -rf` image files owned by subuids). Linux only.
     Unshare {
         #[arg(last = true, required = true)]
@@ -192,6 +203,12 @@ fn main() -> Result<()> {
             return image::get(&image, true).map(|_| ());
             #[cfg(not(target_os = "linux"))]
             bail!("pull: images need the Linux VM backend, not built yet ({image})");
+        }
+        Cmd::Push { file, service, args } => {
+            #[cfg(target_os = "linux")]
+            return image::push::run(&file, service.as_deref(), &args);
+            #[cfg(not(target_os = "linux"))]
+            bail!("push is Linux only for now ({}, {service:?}, {args:?})", file.display());
         }
         Cmd::Dev { file, only, debug } => {
             #[cfg(target_os = "linux")]

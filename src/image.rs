@@ -8,6 +8,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
+pub mod push;
+
 pub struct Image {
     pub rootfs: PathBuf,
     pub env: Vec<String>,
@@ -67,44 +69,83 @@ fn parse_ref(r: &str) -> (String, String, String) {
 
 struct Registry {
     agent: ureq::Agent,
+    /// `https://host[:port]`, or `http://` for a registry on this machine.
     base: String,
     repo: String,
-    token: Option<String>,
+    /// Token scope actions: `pull` or `pull,push`.
+    actions: &'static str,
+    /// base64 `user:password`, sent only when the registry asks for credentials.
+    basic: Option<String>,
+    /// The Authorization header once logged in.
+    auth: Option<String>,
 }
 
 impl Registry {
-    fn get(&mut self, path: &str, accept: &str) -> Result<ureq::http::Response<ureq::Body>> {
-        let url = format!("{}/v2/{}/{path}", self.base, self.repo);
-        for _ in 0..2 {
-            let mut req = self.agent.get(&url).header("Accept", accept);
-            if let Some(t) = &self.token {
-                req = req.header("Authorization", &format!("Bearer {t}"));
-            }
-            let resp = req.call().with_context(|| format!("GET {url}"))?;
-            match resp.status().as_u16() {
-                200 => return Ok(resp),
-                401 if self.token.is_none() => self.login(&resp)?,
-                s => bail!("GET {url}: HTTP {s}"),
-            }
-        }
-        bail!("GET {url}: unauthorized (private image? only anonymous pulls are supported)")
+    fn new(registry: &str, repo: String, actions: &'static str) -> Registry {
+        let host = registry.rsplit_once(':').map_or(registry, |(h, _)| h);
+        // Like docker and podman: a registry on this machine speaks plain http.
+        let scheme = if matches!(host, "localhost" | "127.0.0.1") { "http" } else { "https" };
+        let agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        Registry { agent, base: format!("{scheme}://{registry}"), repo, actions, basic: credentials(registry, actions), auth: None }
     }
 
-    /// Anonymous bearer token from the realm named in WWW-Authenticate.
+    fn url(&self, path: &str) -> String {
+        format!("{}/v2/{}/{path}", self.base, self.repo)
+    }
+
+    /// One request, logging in and retrying once if the registry answers 401.
+    fn send(&mut self, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<ureq::http::Response<ureq::Body>> {
+        let resp = self.send_once(method, url, headers, body)?;
+        if resp.status() != 401 || self.auth.is_some() {
+            return Ok(resp);
+        }
+        self.login(&resp)?;
+        self.send_once(method, url, headers, body)
+    }
+
+    fn send_once(&self, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<ureq::http::Response<ureq::Body>> {
+        let mut req = ureq::http::Request::builder().method(method).uri(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if let Some(a) = &self.auth {
+            req = req.header("Authorization", a);
+        }
+        let resp = if matches!(method, "GET" | "HEAD") { self.agent.run(req.body(())?) } else { self.agent.run(req.body(body)?) };
+        resp.with_context(|| format!("{method} {url}"))
+    }
+
+    fn get(&mut self, path: &str, accept: &str) -> Result<ureq::http::Response<ureq::Body>> {
+        let url = self.url(path);
+        let resp = self.send("GET", &url, &[("Accept", accept)], &[])?;
+        expect(resp, 200, &format!("GET {url}"))
+    }
+
+    /// Basic credentials, or a bearer token from the realm named in WWW-Authenticate (anonymous without credentials).
     fn login(&mut self, resp: &ureq::http::Response<ureq::Body>) -> Result<()> {
         let header = resp.headers().get("www-authenticate").and_then(|h| h.to_str().ok()).unwrap_or("");
+        if header.starts_with("Basic") {
+            let basic = self.basic.as_ref().context(NO_CREDENTIALS)?;
+            self.auth = Some(format!("Basic {basic}"));
+            return Ok(());
+        }
         let Some(params) = header.strip_prefix("Bearer ") else { bail!("unsupported auth: {header:?}") };
         let field = |k: &str| {
             params.split(',').find_map(|kv| kv.trim().strip_prefix(k)?.strip_prefix("=\"")?.strip_suffix('"'))
         };
         let realm = field("realm").context("auth realm missing")?;
-        let mut req = self.agent.get(realm).query("scope", format!("repository:{}:pull", self.repo));
+        let mut req = self.agent.get(realm).query("scope", format!("repository:{}:{}", self.repo, self.actions));
         if let Some(service) = field("service") {
             req = req.query("service", service);
         }
-        let body: Value = serde_json::from_str(&req.call()?.body_mut().read_to_string()?)?;
+        // Never send a password in clear text to a remote token server.
+        if let Some(basic) = self.basic.as_ref().filter(|_| realm.starts_with("https://") || self.base.starts_with("http://")) {
+            req = req.header("Authorization", &format!("Basic {basic}"));
+        }
+        let mut resp = expect(req.call()?, 200, "auth token request")?;
+        let body: Value = serde_json::from_str(&resp.body_mut().read_to_string()?)?;
         let token = body["token"].as_str().or(body["access_token"].as_str()).context("no token in auth reply")?;
-        self.token = Some(token.to_string());
+        self.auth = Some(format!("Bearer {token}"));
         Ok(())
     }
 
@@ -115,6 +156,54 @@ impl Registry {
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
+}
+
+const NO_CREDENTIALS: &str = "registry wants credentials: `docker login` it, or (push) set FASTCON_REGISTRY_USER and FASTCON_REGISTRY_PASSWORD";
+
+/// `resp` if it has status `want`, else an error with the registry's message.
+fn expect(mut resp: ureq::http::Response<ureq::Body>, want: u16, what: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    let status = resp.status().as_u16();
+    if status == want {
+        return Ok(resp);
+    }
+    let msg = resp.body_mut().with_config().limit(4096).read_to_string().unwrap_or_default();
+    let hint = if matches!(status, 401 | 403) { NO_CREDENTIALS } else { "" };
+    bail!("{what}: HTTP {status} {}{hint}", msg.trim())
+}
+
+/// base64 `user:password` for `registry`: from FASTCON_REGISTRY_USER/PASSWORD when pushing, else ~/.docker/config.json.
+fn credentials(registry: &str, actions: &str) -> Option<String> {
+    // Push only: one pair of env credentials would otherwise be offered to every registry we pull from, docker.io included.
+    if actions.contains("push")
+        && let (Ok(user), Ok(password)) = (std::env::var("FASTCON_REGISTRY_USER"), std::env::var("FASTCON_REGISTRY_PASSWORD"))
+    {
+        return Some(base64(format!("{user}:{password}").as_bytes()));
+    }
+    let dir = std::env::var_os("DOCKER_CONFIG").map(PathBuf::from).or_else(|| Some(Path::new(&std::env::var_os("HOME")?).join(".docker")))?;
+    docker_auth(&fs::read_to_string(dir.join("config.json")).ok()?, registry)
+}
+
+/// `auths.<registry>.auth` of a docker config.json; keys may carry a scheme and path, as docker.io's does.
+// shortcut: credsStore/credHelpers (Docker Desktop keychains) are not read, add them when someone uses one.
+fn docker_auth(config: &str, registry: &str) -> Option<String> {
+    let config: Value = serde_json::from_str(config).ok()?;
+    let host = if registry == "registry-1.docker.io" { "index.docker.io" } else { registry };
+    let (_, entry) = config["auths"].as_object()?.iter().find(|(key, _)| {
+        key.trim_start_matches("https://").trim_start_matches("http://").split('/').next() == Some(host)
+    })?;
+    entry["auth"].as_str().filter(|a| !a.is_empty()).map(String::from)
+}
+
+fn base64(data: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
 }
 
 fn verify(digest: &str, actual: &[u8]) -> Result<()> {
@@ -156,18 +245,13 @@ fn pull_in_userns(reference: &str, dest: &Path) -> Result<()> {
 /// `owners`: keep each file's uid/gid; needs the full subuid mapping (`enter_userns` returned true).
 fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
     let (registry, repo, tag) = parse_ref(reference);
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-    let mut reg = Registry { agent, base: format!("https://{registry}"), repo, token: None };
+    let mut reg = Registry::new(&registry, repo, "pull");
     eprintln!("pulling {registry}/{}:{tag}", reg.repo);
 
     let pinned = tag.starts_with("sha256:").then_some(tag.as_str());
     let mut manifest = reg.json(&format!("manifests/{tag}"), MANIFEST_TYPES, pinned)?;
     if let Some(list) = manifest["manifests"].as_array() {
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            a => a,
-        };
+        let arch = oci_arch();
         let entry = list
             .iter()
             .find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch)
@@ -216,6 +300,15 @@ fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
     Ok(())
 }
 
+/// This machine's architecture as OCI names it.
+fn oci_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        a => a,
+    }
+}
+
 fn tempfile_in(dir: &Path) -> Result<File> {
     let path = dir.join("blob.tmp");
     let f = File::options().read(true).write(true).create(true).truncate(true).open(&path)?;
@@ -223,8 +316,8 @@ fn tempfile_in(dir: &Path) -> Result<File> {
     Ok(f)
 }
 
-struct HashWriter<'a>(&'a mut File, &'a mut Sha256);
-impl Write for HashWriter<'_> {
+struct HashWriter<'a, W>(W, &'a mut Sha256);
+impl<W: Write> Write for HashWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.0.write(buf)?;
         self.1.update(&buf[..n]);
@@ -326,6 +419,22 @@ mod tests {
         assert_eq!(p("ghcr.io/a/b:v1"), ("ghcr.io".into(), "a/b".into(), "v1".into()));
         assert_eq!(p("localhost:5000/x"), ("localhost:5000".into(), "x".into(), "latest".into()));
         assert_eq!(p("user/app@sha256:ab"), ("registry-1.docker.io".into(), "user/app".into(), "sha256:ab".into()));
+    }
+
+    #[test]
+    fn reads_docker_credentials() {
+        assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!((base64(b"a").as_str(), base64(b"ab").as_str(), base64(b"").as_str()), ("YQ==", "YWI=", ""));
+        let config = r#"{"auths": {
+            "https://index.docker.io/v1/": {"auth": "aHViOnB3"},
+            "localhost:5000": {"auth": "bG9jYWw6cHc="},
+            "ghcr.io": {}
+        }}"#;
+        assert_eq!(docker_auth(config, "registry-1.docker.io").as_deref(), Some("aHViOnB3"));
+        assert_eq!(docker_auth(config, "localhost:5000").as_deref(), Some("bG9jYWw6cHc="));
+        assert_eq!(docker_auth(config, "ghcr.io"), None);
+        assert_eq!(docker_auth(config, "localhost"), None);
+        assert_eq!(docker_auth("not json", "ghcr.io"), None);
     }
 
     fn layer(dir: &Path, build: impl FnOnce(&mut tar::Builder<File>)) -> File {

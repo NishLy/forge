@@ -89,7 +89,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
 pub fn enter_userns(extra: CloneFlags) -> Result<bool> {
     let (uid, gid) = (getuid(), getgid());
     let user = nix::unistd::User::from_uid(uid).ok().flatten().map(|u| u.name).unwrap_or_default();
-    let ranges = subid_range("/etc/subuid", &user, uid.as_raw()).zip(subid_range("/etc/subgid", &user, gid.as_raw()));
+    let ranges = subid_ranges();
     let flags = CloneFlags::CLONE_NEWUSER | extra;
 
     let Some(((su, sn), (sg, gn))) = ranges else {
@@ -130,6 +130,12 @@ pub fn enter_userns(extra: CloneFlags) -> Result<bool> {
         bail!("newuidmap/newgidmap failed for {user} (ranges {su}+{sn}, {sg}+{gn}){}", userns_hint());
     }
     Ok(true)
+}
+
+/// Our (start, count) ranges in /etc/subuid and /etc/subgid, if both exist.
+pub fn subid_ranges() -> Option<((u32, u32), (u32, u32))> {
+    let user = nix::unistd::User::from_uid(getuid()).ok().flatten().map(|u| u.name).unwrap_or_default();
+    subid_range("/etc/subuid", &user, getuid().as_raw()).zip(subid_range("/etc/subgid", &user, getgid().as_raw()))
 }
 
 /// First `name:start:count` line in /etc/subuid-style files for this user (by name or numeric id).
