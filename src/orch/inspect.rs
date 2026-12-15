@@ -96,7 +96,7 @@ pub fn volumes() -> Result<Value> {
         }
     }
     if !found.is_empty() {
-        crate::linux::enter_userns(nix::sched::CloneFlags::empty())?; // volume files belong to subuids
+        let _ = crate::linux::enter_userns(nix::sched::CloneFlags::empty()); // volume files belong to subuids; without it sizes come out low
     }
     Ok(found.iter().map(|(project, name, host, used)| json!({"project": project, "name": name, "size": disk_usage(host), "used_by": used})).collect())
 }

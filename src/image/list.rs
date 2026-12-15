@@ -22,7 +22,7 @@ pub fn images() -> Result<Value> {
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     if !found.is_empty() {
-        crate::linux::enter_userns(nix::sched::CloneFlags::empty())?; // some image directories are closed to us outside it
+        let _ = crate::linux::enter_userns(nix::sched::CloneFlags::empty()); // some directories are closed to us outside it; without it sizes come out low
     }
     let list = found.iter().map(|(id, dir, config, used)| {
         json!({

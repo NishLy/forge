@@ -103,6 +103,7 @@ pub fn enter_userns(extra: CloneFlags) -> Result<bool> {
             .map_err(|e| anyhow::anyhow!("uid_map: {e}{}", userns_hint()))?;
         fs::write("/proc/self/setgroups", "deny").context("setgroups")?;
         fs::write("/proc/self/gid_map", format!("0 {gid} 1")).context("gid_map")?;
+        check_capabilities()?;
         return Ok(false);
     };
 
@@ -134,7 +135,18 @@ pub fn enter_userns(extra: CloneFlags) -> Result<bool> {
     if !mapped {
         bail!("newuidmap/newgidmap failed for {user} (ranges {su}+{sn}, {sg}+{gn}){}", userns_hint());
     }
+    check_capabilities()?;
     Ok(true)
+}
+
+/// Ubuntu's AppArmor lets the unshare succeed and then denies every capability in the new namespace,
+/// which would fail later as a puzzling "Operation not permitted" on some chown or mount.
+fn check_capabilities() -> Result<()> {
+    let profile = fs::read_to_string("/proc/self/attr/current").unwrap_or_default();
+    if profile.starts_with("unprivileged_userns") {
+        bail!("AppArmor does not let forge act as root in its user namespace{}", userns_hint());
+    }
+    Ok(())
 }
 
 /// Our (start, count) ranges in /etc/subuid and /etc/subgid, if both exist.
@@ -474,14 +486,18 @@ fn loopback_up() {
 }
 
 /// Ubuntu 23.10+ lets unprivileged processes create a user namespace but strips its capabilities.
-fn userns_hint() -> &'static str {
+fn userns_hint() -> String {
     match fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") {
         Ok(v) if v.trim() == "1" => {
-            "\nhint: AppArmor blocks unprivileged user namespaces. Allow forge once (needs root):\n  \
-             printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile forge /path/to/forge flags=(unconfined) {\\n  userns,\\n}\\n' \
-             | sudo tee /etc/apparmor.d/forge && sudo apparmor_parser -r /etc/apparmor.d/forge"
+            let exe = std::env::current_exe().unwrap_or_else(|_| "/path/to/forge".into());
+            format!(
+                "\nhint: AppArmor blocks unprivileged user namespaces. Allow forge once (needs root):\n  \
+                 printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile forge {} flags=(unconfined) {{\\n  userns,\\n}}\\n' \
+                 | sudo tee /etc/apparmor.d/forge && sudo apparmor_parser -r /etc/apparmor.d/forge",
+                exe.display()
+            )
         }
-        _ => "",
+        _ => String::new(),
     }
 }
 

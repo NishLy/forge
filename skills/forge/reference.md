@@ -88,8 +88,9 @@ Files under `images`, `containers` and `volumes` can belong to subuids. Delete t
 ## Troubleshooting
 
 **AppArmor blocks user namespaces** (Ubuntu 23.10+, `kernel.apparmor_restrict_unprivileged_userns=1`).
-forge's error ends with a hint. The fix is a profile for the forge binary (needs root, once; use
-the real path to forge):
+forge's error ends with a hint. The same forge can work in one terminal and fail in another, or in the
+desktop app: a program with its own profile passes its permission on to what it starts. The fix is a
+profile for the forge binary (needs root, once; use the real path to forge):
 
 ```sh
 printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile forge /path/to/forge flags=(unconfined) {\n  userns,\n}\n' \
