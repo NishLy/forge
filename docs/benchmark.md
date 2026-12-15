@@ -38,7 +38,7 @@ objects are all named or labelled `fastcon-bench`, and cleanup removes only thos
 | OS | Ubuntu 26.04.1 LTS, kernel 7.0.0-44-generic, cgroup v2 |
 | Disk | NVMe, ext4 for `/var/lib/docker` and for fastcon's data dir |
 | Docker | 29.1.3, containerd snapshotter (overlayfs), runc. Compose 2.40.3. No buildx, so `docker build` uses the legacy builder |
-| fastcon | commit `4081713`, `cargo build --release` |
+| fastcon | commit `4081713`, `cargo build --release`. Up/down was re-measured after the fix below (commit after `b81cef4`) |
 | Go | 1.26.8 on the host; `golang:1.26-alpine` in the Dockerfile |
 | Date | 2026-12-15 |
 
@@ -72,8 +72,8 @@ Median of the runs; p95 or p99 where stated.
 | 4 | HTTP via published port, keep-alive, 1 client | **12,463 req/s**, p99 0.12 ms | 10,407 req/s, p99 0.15 ms | +20% |
 | 4 | HTTP via published port, keep-alive, 8 clients | **55,647 req/s**, p99 0.38 ms | 41,849 req/s, p99 0.43 ms | +33% |
 | 4 | HTTP via published port, new connection per request, 8 clients | 11,892 req/s, p99 1.49 ms | **12,721 req/s**, p99 1.29 ms | −7% |
-| 5 | `examples/demo` up: all healthy and serving | 3,218 ms | **2,585 ms** | 1.25× slower |
-| 5 | `examples/demo` down: everything stopped | 1,216 ms | **690 ms** | 1.8× slower |
+| 5 | `examples/demo` up: all healthy and serving | **383 ms** (3,218 ms before the fix) | 2,563 ms | 6.7× faster |
+| 5 | `examples/demo` down: everything stopped | **216 ms** (1,216 ms before the fix) | 703 ms | 3.3× faster |
 | 6 | Container-to-container TCP RTT, 1 byte, p50 / p99 | **22.9 / 35.8 µs** | 26.6 / 41.2 µs | −14% |
 | 7 | Build `demo/api`, cold | **6.2 s** | 12.6 s | 2× faster |
 | 7 | Build, no change | **7 ms** | 251 ms | 36× faster |
@@ -161,11 +161,13 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
   (6.2 s against 12.6 s) is the fairer comparison: both compile everything from nothing, and Docker
   adds per-step containers, layer commits and the scratch export.
 
-### Where fastcon loses
+- **Multi-service up and down, after the fix below.** Before the fix, fastcon was 25% and 80% slower
+  than compose, because it waited on 1-second timers. Now it is 6.7× faster up and 3.3× faster down.
+  To be fair to compose: most of its 2.6 s is its own health-check schedule. With `interval: 1s`, the
+  first `redis-cli ping` runs 1 s after start. Compose's `start_interval` would shorten that, but the
+  benchmark mirrors the demo's config literally.
 
-- **Multi-service up and down, by 25% and 80%.** It is not doing more work: it waits on 1-second
-  timers. See the performance bug below. Docker compose reacts to events and finishes the same demo in
-  2.6 s up and 0.7 s down.
+### Where fastcon loses
 - **Port forwarding with a new connection per request: 7% slower, with a worse p99 (1.49 against
   1.29 ms).** For every accepted connection, fastcon's forwarder spawns an OS thread, which connects
   inside and then spawns a second thread for the other direction (`serve` and `splice` in
@@ -183,9 +185,10 @@ client), 74,870 req/s (8 clients) and 23,763 req/s (new connections). Loopback T
   identical. The fsync write numbers moved by 2× from run to run under load 5 on both sides: the
   first fastcon run was 543 MB/s, later runs 1.3–1.5 GB/s. Treat them as equal.
 
-## Performance bug: `fastcon up` and `down` wait on 1-second ticks
+## Fixed: `fastcon up` and `down` waited on 1-second ticks
 
-This is reported, not fixed. A timestamped trace of `fastcon up` on the demo (ms since start):
+The first run found this; it is fixed in the commit after `b81cef4`. A timestamped trace of
+`fastcon up` on the demo before the fix (ms since start):
 
 ```
   115ms fastcon: project demo up; Ctrl-C (or `fastcon down`) stops it
@@ -210,11 +213,23 @@ There are three causes, all in `src/orch/up.rs`:
 3. SIGTERM only sets `STOP`, which the loop checks after `recv_timeout` returns: up to 1 s of latency
    before `shutdown()` starts. That is most of `down`'s 1.2 s.
 
-About 0.4 s of the 3.2 s `up` is real work; the rest is ticks. Some possible fixes: reconcile once
-before the first wait; probe a new replica right away, then back off, for example 100 ms, 200 ms,
-400 ms and so on up to `interval`; and make the stop signal wake the loop, by sending an event on the
-channel or using a self-pipe. With those, `up` and `down` would likely beat compose, as single
-`fastcon run` already does.
+About 0.4 s of the 3.2 s `up` was real work; the rest was ticks. The fix, in `src/orch/up.rs`:
+
+- The loop runs a pass *before* it waits, then sleeps only until the next probe is due (at most 1 s),
+  or until an event arrives.
+- A starting replica is probed after 100 ms, then at an interval equal to its age, capped at 1 s.
+  That gives 100, 200, 400 and 800 ms. Failed probes while starting don't count toward `retries`, so
+  probing faster can't mark a replica unhealthy any earlier.
+- The signal handler writes to a self-pipe. A thread turns that into an event on the controller's
+  channel, so SIGTERM wakes the loop right away.
+- The 200 ms pause at shutdown, which lets processes leave their cgroups, now happens only when
+  there are cgroups to remove.
+
+After the fix, the demo is healthy in about 345 ms. That is redis's own startup plus one probe
+round per dependency level. `down` takes 115–220 ms, depending on where `fastcon down`'s 100 ms poll
+lands. The controller still idles: 1 CPU tick in 5 s once everything is healthy. `examples/demo/test.sh`
+(20 checks, including self-healing and the zero-failure rolling update) and `examples/firewall/test.sh`
+pass.
 
 ## Caveats
 

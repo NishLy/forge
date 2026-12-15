@@ -17,7 +17,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Read;
+use std::os::fd::IntoRawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -28,10 +30,19 @@ const DRAIN: Duration = Duration::from_secs(1);
 /// SIGKILL a replica that ignores SIGTERM this long.
 const GRACE: Duration = Duration::from_secs(10);
 
+/// A starting replica is probed this soon, then at twice its age, up to every second.
+const FIRST_PROBE: Duration = Duration::from_millis(100);
+
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of a self-pipe: the signal handler wakes the controller loop through it.
+static WAKE: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+    let fd = WAKE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
+    }
 }
 
 /// Everything that makes a replica: when it changes, replicas are replaced.
@@ -87,6 +98,8 @@ struct Replica {
 enum Event {
     Exited(u64, io::Result<ExitStatus>),
     Probe(u64, bool),
+    /// A stop signal arrived; `STOP` says so, this only wakes the loop.
+    Stop,
 }
 
 type Backends = Arc<Mutex<Vec<SocketAddr>>>;
@@ -123,10 +136,17 @@ pub fn up(file: &Path) -> Result<()> {
         }
     }
     fs::create_dir_all(state_dir(&project))?;
+    let (tx, rx) = channel();
+    let (mut wake_r, wake_w) = io::pipe()?;
+    WAKE.store(wake_w.into_raw_fd(), Ordering::Relaxed);
+    let wake_tx = tx.clone();
+    thread::spawn(move || {
+        let mut b = [0u8; 16];
+        while wake_r.read(&mut b).is_ok_and(|n| n > 0) && wake_tx.send(Event::Stop).is_ok() {}
+    });
     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         unsafe { signal(sig, SigHandler::Handler(on_stop)) }?;
     }
-    let (tx, rx) = channel();
     let mut c = Ctl {
         file: std::path::absolute(file)?,
         dir,
@@ -149,17 +169,25 @@ pub fn up(file: &Path) -> Result<()> {
     c.load()?;
     println!("fastcon: project {} up; Ctrl-C (or `fastcon down`) stops it", c.project);
     while !STOP.load(Ordering::Relaxed) {
-        // Wake once a second, or as soon as a replica exits or a probe answers.
-        if let Ok(ev) = rx.recv_timeout(Duration::from_secs(1)) {
+        c.reload_if_changed();
+        c.reconcile();
+        c.probe();
+        c.write_state();
+        // Wake when the next probe is due (at most a second from now), or as soon as a replica exits,
+        // a probe answers or a stop signal arrives.
+        let now = Instant::now();
+        let due = c
+            .replicas
+            .iter()
+            .filter(|r| !r.probing && r.stopping.is_none() && r.health != Health::Unhealthy) // the ones probe() would probe
+            .map(|r| r.next_probe.saturating_duration_since(now))
+            .min();
+        if let Ok(ev) = rx.recv_timeout(due.unwrap_or(Duration::MAX).min(Duration::from_secs(1))) {
             c.handle(ev);
         }
         while let Ok(ev) = rx.try_recv() {
             c.handle(ev);
         }
-        c.reload_if_changed();
-        c.reconcile();
-        c.probe();
-        c.write_state();
     }
     c.shutdown(&rx);
     let _ = fs::remove_file(state_dir(&c.project).join("state.json"));
@@ -265,6 +293,7 @@ impl Ctl {
                     println!("fastcon: {} crashed ({status}); restarting in {:?}", r.name, plan::backoff(s.fails));
                 }
             }
+            Event::Stop => {}
             Event::Probe(id, ok) => {
                 let Some(r) = self.replicas.iter_mut().find(|r| r.id == id) else { return };
                 r.probing = false;
@@ -423,7 +452,7 @@ impl Ctl {
             health: Health::Starting,
             fails: 0,
             started: now,
-            next_probe: now + Duration::from_secs(1),
+            next_probe: now + FIRST_PROBE,
             probing: false,
             stopping: None,
             termed: false,
@@ -478,8 +507,9 @@ impl Ctl {
                 (None, Some((_, port))) => Probe::Tcp(*port),
                 (None, None) => Probe::Running,
             };
-            // Poll starting replicas every second so they join the load balancer quickly.
-            r.next_probe = now + if r.health == Health::Starting { Duration::from_secs(1) } else { *interval };
+            // Poll starting replicas fast at first, backing off to every second, so they join the load
+            // balancer (and unblock their dependents) soon after they are ready.
+            r.next_probe = now + if r.health == Health::Starting { (now - r.started).clamp(FIRST_PROBE, Duration::from_secs(1)) } else { *interval };
             r.probing = true;
             let (id, pid, tx, timeout) = (r.id, r.pid, self.tx.clone(), *interval);
             thread::spawn(move || drop(tx.send(Event::Probe(id, health::probe(pid, &p, timeout)))));
@@ -539,7 +569,9 @@ impl Ctl {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(200)); // let the last containers' processes leave their cgroups
+        if !self.dead_cgroups.is_empty() {
+            thread::sleep(Duration::from_millis(200)); // let the last containers' processes leave their cgroups
+        }
         for cg in self.dead_cgroups.drain(..) {
             let _ = fs::remove_dir(cg);
         }
