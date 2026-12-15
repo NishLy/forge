@@ -24,6 +24,9 @@ The app runs the `forge` in its own directory, else the one on `PATH`. An app st
 launcher may have a shorter `PATH` than your shell (often without `~/.cargo/bin`), so keeping the two
 binaries together is the safe choice.
 
+The app turns off WebKit's GPU buffers, because it then starts faster and uses less memory. If scrolling is
+slow on your machine, start it with `WEBKIT_DISABLE_DMABUF_RENDERER=0` to turn them on again.
+
 ## What it does
 
 | Screen | Actions |

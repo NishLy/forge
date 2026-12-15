@@ -23,6 +23,12 @@ const TITLE_BAR: &str = "
 ";
 
 fn main() {
+    // WebKit's GPU buffers add about half a second to the start and 30 MiB; =0 in the environment brings them back.
+    const DMABUF: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+    if std::env::var_os(DMABUF).is_none() {
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var(DMABUF, "1") };
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(term::Terminals::default())
