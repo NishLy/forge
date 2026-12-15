@@ -2,6 +2,7 @@
 name = "forge-ui"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 
 # Standalone: not part of the forge crate one directory up.
 [workspace]
