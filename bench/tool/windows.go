@@ -394,7 +394,7 @@ func memory(pid int) (uint64, uint64) {
 
 // ctrl EVENT READYFILE CMD...: run CMD in this console, then send the event to the whole console.
 func ctrl(args []string) {
-	setCtrl.Call(0, 0) // "ignore Ctrl-C" is inherited, and started over SSH we have it: an interactive shell doesn't
+	setCtrl.Call(0, 0)                                   // "ignore Ctrl-C" is inherited, and started over SSH we have it: an interactive shell doesn't
 	signal.Notify(make(chan os.Signal, 8), os.Interrupt) // a handler, not "ignore": children would inherit that
 	cmd := exec.Command(args[2], args[3:]...)
 	die2(cmd.Start())
