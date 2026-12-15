@@ -1,0 +1,279 @@
+use std::{
+    env,
+    fs::File,
+    io::{BufRead, BufReader, ErrorKind, Read},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+use tauri::{async_runtime::spawn_blocking, ipc::Channel};
+
+mod term;
+
+type Reply = Result<String, String>;
+
+/// Text files up to this size can be shown and edited.
+const MAX_TEXT: u64 = 256 * 1024;
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(term::Terminals::default())
+        .invoke_handler(tauri::generate_handler![
+            ps, up, down, scale, restart, create, remove, logs, stats, images, pull, rmi, search, volumes, volume_rm,
+            open_port, files, file_read, file_write, file_delete, file_export, file_import,
+            term::term_open, term::term_write, term::term_resize, term::term_close
+        ])
+        .run(tauri::generate_context!())
+        .expect("cannot start the window");
+}
+
+#[tauri::command]
+async fn ps() -> Reply {
+    forge(["ps", "--json"]).await
+}
+
+#[tauri::command]
+async fn up(file: String) -> Reply {
+    forge(["up", "-d", &arg("file", &file)]).await
+}
+
+#[tauri::command]
+async fn down(file: String) -> Reply {
+    forge(["down", &arg("file", &file)]).await
+}
+
+#[tauri::command]
+async fn scale(file: String, service: String, replicas: u32) -> Reply {
+    forge(["scale", &arg("file", &file), "--", &service, &replicas.to_string()]).await
+}
+
+#[tauri::command]
+async fn restart(file: String, replica: String) -> Reply {
+    forge(["restart", &arg("file", &file), "--", &replica]).await
+}
+
+/// `forge create`: a project that runs one image. Returns its services file.
+#[tauri::command]
+async fn create(name: String, image: String, ports: Vec<String>, volumes: Vec<String>, env: Vec<String>, cmd: Vec<String>) -> Reply {
+    let mut a = vec!["create".to_string()];
+    a.extend(ports.iter().map(|v| arg("publish", v)));
+    a.extend(volumes.iter().map(|v| arg("volume", v)));
+    a.extend(env.iter().map(|v| arg("env", v)));
+    if name.starts_with('-') || image.starts_with('-') {
+        return Err("The name and the image cannot start with -.".into());
+    }
+    a.extend([name, image, "--".into()]);
+    a.extend(cmd);
+    Ok(forge(a).await?.trim().to_string())
+}
+
+#[tauri::command]
+async fn remove(project: String) -> Reply {
+    forge(["rm", "--", &project]).await
+}
+
+#[tauri::command]
+async fn logs(file: String, replica: Option<String>) -> Reply {
+    let mut a = vec!["logs".to_string(), arg("file", &file), "-n".into(), "500".into()];
+    a.extend(replica.map(|r| arg("replica", &r)));
+    forge(a).await
+}
+
+#[tauri::command]
+async fn stats() -> Reply {
+    forge(["stats"]).await
+}
+
+#[tauri::command]
+async fn images() -> Reply {
+    forge(["images"]).await
+}
+
+/// Reports progress, forge's stderr, line by line.
+#[tauri::command]
+async fn pull(image: String, progress: Channel<String>) -> Reply {
+    blocking(move || {
+        let mut child = command()
+            .args(["pull", "--", &image])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(not_started)?;
+        let mut all = String::new();
+        for line in BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok) {
+            let _ = progress.send(line.clone());
+            all = all + &line + "\n";
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if status.success() { Ok(String::new()) } else { Err(all) }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn rmi(image: String) -> Reply {
+    forge(["rmi", "--", &image]).await
+}
+
+#[tauri::command]
+async fn search(term: String) -> Reply {
+    forge(["search", "--", &term]).await
+}
+
+#[tauri::command]
+async fn volumes() -> Reply {
+    forge(["volumes"]).await
+}
+
+#[tauri::command]
+async fn volume_rm(volume: String) -> Reply {
+    forge(["volume-rm", "--", &volume]).await
+}
+
+/// Open a published port in the browser.
+#[tauri::command]
+fn open_port(mut addr: std::net::SocketAddr) -> Result<(), String> {
+    if addr.ip().is_unspecified() {
+        addr.set_ip([127, 0, 0, 1].into());
+    }
+    let mut child = Command::new("xdg-open").arg(format!("http://{addr}")).spawn().map_err(|e| format!("Cannot run xdg-open: {e}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Where the file commands look: in a replica of a project, or in a named volume.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Place {
+    Replica { file: String, name: String },
+    Volume(String),
+}
+
+fn files_args(place: &Place, op: &[&str], path: &str) -> Vec<String> {
+    let mut a = vec!["files".to_string()];
+    match place {
+        Place::Replica { file, name } => a.extend([arg("file", file), arg("replica", name)]),
+        Place::Volume(v) => a.push(arg("volume", v)),
+    }
+    a.extend(op.iter().map(|s| s.to_string()));
+    a.extend(["--".into(), path.into()]);
+    a
+}
+
+#[tauri::command]
+async fn files(place: Place, path: String) -> Reply {
+    forge(files_args(&place, &[], &path)).await
+}
+
+/// A text file's content; an error says why it can't be shown, so a cut or garbled copy is never saved back.
+#[tauri::command]
+async fn file_read(place: Place, path: String) -> Reply {
+    blocking(move || {
+        let mut child = command()
+            .args(files_args(&place, &["--cat"], &path))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(not_started)?;
+        let mut buf = vec![];
+        child.stdout.take().unwrap().take(MAX_TEXT + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if buf.len() as u64 > MAX_TEXT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("This file is too large to show. Export it instead.".into());
+        }
+        reply("files", child.wait_with_output().map_err(|e| e.to_string())?)?;
+        String::from_utf8(buf).ok().filter(|t| !t.contains('\0')).ok_or_else(|| "This is not a text file. Export it instead.".into())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn file_write(place: Place, path: String, text: String) -> Reply {
+    blocking(move || {
+        let mut child = command()
+            .args(files_args(&place, &["--write"], &path))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(not_started)?;
+        // Closes stdin when done. If forge failed early, its message says more than our broken pipe.
+        let sent = std::io::Write::write_all(&mut child.stdin.take().unwrap(), text.as_bytes());
+        reply("files", child.wait_with_output().map_err(|e| e.to_string())?)?;
+        sent.map(|_| String::new()).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn file_delete(place: Place, path: String) -> Reply {
+    forge(files_args(&place, &["--rm"], &path)).await
+}
+
+/// Copy a file out to `to`, a path the user chose in a save dialog.
+#[tauri::command]
+async fn file_export(place: Place, path: String, to: PathBuf) -> Reply {
+    blocking(move || {
+        // Through a temp file, so a failed export doesn't leave the chosen one empty.
+        let tmp = to.with_file_name(format!(".{}.part", to.file_name().unwrap_or_default().to_string_lossy()));
+        let out = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let done = command().args(files_args(&place, &["--cat"], &path)).stdin(Stdio::null()).stdout(out).output();
+        let done = done.map_err(not_started).and_then(|o| reply("files", o));
+        let done = done.and_then(|_| std::fs::rename(&tmp, &to).map_err(|e| format!("{}: {e}", to.display())));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        done.map(|_| String::new())
+    })
+    .await
+}
+
+/// Copy `from`, a path the user chose in an open dialog, to `path`.
+#[tauri::command]
+async fn file_import(place: Place, path: String, from: PathBuf) -> Reply {
+    blocking(move || {
+        let input = File::open(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+        reply("files", command().args(files_args(&place, &["--write"], &path)).stdin(input).output().map_err(not_started)?)
+    })
+    .await
+}
+
+/// `--name=value`, which forge reads as one option whatever the value starts with.
+fn arg(name: &str, value: &str) -> String {
+    format!("--{name}={value}")
+}
+
+/// The forge next to this app, else the one on PATH.
+fn command() -> Command {
+    let next = env::current_exe().map(|e| e.with_file_name("forge")).ok().filter(|f| f.is_file());
+    Command::new(next.as_deref().unwrap_or(Path::new("forge")))
+}
+
+fn not_started(e: std::io::Error) -> String {
+    match e.kind() {
+        ErrorKind::NotFound => "The forge command was not found. Put it next to this app or in a directory on PATH.".into(),
+        _ => format!("Cannot run forge: {e}"),
+    }
+}
+
+async fn blocking(f: impl FnOnce() -> Reply + Send + 'static) -> Reply {
+    spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+/// Runs forge on a blocking thread: its stdout, or why it failed.
+async fn forge(args: impl IntoIterator<Item = impl Into<String>>) -> Reply {
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    blocking(move || reply(&args[0], command().args(&args).stdin(Stdio::null()).output().map_err(not_started)?)).await
+}
+
+fn reply(name: &str, out: Output) -> Reply {
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err = err.trim().trim_start_matches("Error: ").to_string();
+    Err(if err.is_empty() { format!("forge {name} failed: {}", out.status) } else { err })
+}

@@ -3,7 +3,10 @@
 
 mod agent;
 pub mod cluster;
+mod detach;
 mod health;
+pub mod inspect;
+pub mod manage;
 mod net;
 mod plan;
 mod up;
@@ -13,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +24,7 @@ use std::time::{Duration, Instant};
 
 pub use net::{Member, Net, Policy, net_addr};
 pub use agent::agent;
+pub use detach::{MAX_OUTPUT, cut, logs, spawn_up, tail, up_detached};
 pub use up::up;
 
 /// What `up` writes after every reconcile pass: the desired state and every replica it owns.
@@ -41,6 +46,14 @@ struct ReplicaState {
     health: String,
     ports: Vec<String>,
     cgroup: Option<PathBuf>,
+}
+
+impl State {
+    /// A replica's state now (`dead` if its process is gone), and whether its spec is no longer the desired one.
+    fn status<'a>(&self, r: &'a ReplicaState) -> (&'a str, bool) {
+        let state = if alive(r.pid, &r.name) { r.health.as_str() } else { "dead" };
+        (state, self.desired.get(&r.service).is_none_or(|d| d.1 != r.spec))
+    }
 }
 
 /// Project name and directory, like compose: the services file's directory name.
@@ -103,12 +116,51 @@ pub fn ps(file: &Path) -> Result<()> {
     println!("project {project}: controller pid {} {up} ({})", st.controller, st.file.display());
     println!("{:<12} {:>4} {:<14} {:>8} {:<10} {:<18} PORTS", "SERVICE", "WANT", "REPLICA", "PID", "STATE", "SPEC");
     for r in &st.replicas {
-        let (want, spec) = st.desired.get(&r.service).cloned().unwrap_or((0, String::new()));
-        let state = if alive(r.pid, &r.name) { r.health.as_str() } else { "dead" };
-        let old = if spec == r.spec { "" } else { " (old)" };
+        let want = st.desired.get(&r.service).map_or(0, |d| d.0);
+        let (state, old) = st.status(r);
+        let old = if old { " (old)" } else { "" };
         println!("{:<12} {want:>4} {:<14} {:>8} {state:<10} {:<18} {}", r.service, r.name, r.pid, format!("{}{old}", r.spec), r.ports.join(","));
     }
     Ok(())
+}
+
+/// Every project with a state file, as a JSON array.
+pub fn ps_json() -> Result<()> {
+    let dir = data_dir().join("orch");
+    let mut projects = vec![];
+    if dir.exists() {
+        for e in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            projects.push(e?.file_name().to_string_lossy().into_owned());
+        }
+    }
+    projects.sort();
+    let apps = manage::apps();
+    let mut list: Vec<_> = projects.iter().filter_map(|p| Some(project_json(p, &read_state(p)?))).collect();
+    // Stopped projects leave no state, but forge owns the files of these, so it can still list them.
+    let stopped = apps.iter().filter(|(n, _)| read_state(n).is_none());
+    list.extend(stopped.map(|(n, f)| project_json(n, &State { file: f.clone(), ..State::default() })));
+    for p in &mut list {
+        p["created"] = apps.iter().any(|(n, f)| p["project"] == **n && p["file"] == *f.to_string_lossy()).into();
+    }
+    println!("{}", serde_json::to_string(&list)?);
+    Ok(())
+}
+
+fn project_json(project: &str, st: &State) -> serde_json::Value {
+    let replicas: Vec<_> = st
+        .replicas
+        .iter()
+        .map(|r| {
+            let (state, old) = st.status(r);
+            let (image, mut volumes) = (state != "dead").then(|| crate::run_args(r.pid)).flatten().unzip();
+            // Leave out the hosts and resolv.conf files forge mounts itself.
+            let own = format!("{}/", state_dir(project).display());
+            volumes.iter_mut().for_each(|v: &mut Vec<String>| v.retain(|v| !v.starts_with(&own)));
+            json!({"service": r.service, "name": r.name, "pid": r.pid, "state": state, "old": old, "ports": r.ports, "image": image, "volumes": volumes})
+        })
+        .collect();
+    let services: BTreeMap<&String, u32> = st.desired.iter().map(|(n, d)| (n, d.0)).collect();
+    json!({"project": project, "file": st.file, "running": alive(st.controller, "up"), "services": services, "replicas": replicas})
 }
 
 pub fn down(file: &Path, volumes: bool) -> Result<()> {
@@ -141,11 +193,7 @@ pub fn down(file: &Path, volumes: bool) -> Result<()> {
     }
     let vols = volumes_dir(&project);
     if volumes && vols.exists() {
-        // Volume files belong to subuids, so only root of the user namespace can delete them.
-        let ok = std::process::Command::new(std::env::current_exe()?).args(["unshare", "--", "rm", "-rf"]).arg(&vols).status()?.success();
-        if !ok {
-            bail!("could not delete {}", vols.display());
-        }
+        crate::image::list::remove_tree(&vols)?;
     }
     println!("project {project}: down{}", if volumes { ", volumes deleted" } else { "" });
     Ok(())

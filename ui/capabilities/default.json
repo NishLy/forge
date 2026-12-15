@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The main window may show the open and save dialogs; nothing else.",
+  "windows": ["main"],
+  "permissions": ["dialog:allow-open", "dialog:allow-save"]
+}

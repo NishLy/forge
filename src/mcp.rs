@@ -3,18 +3,17 @@
 //! own commands do. stdout carries protocol messages only; logs go to stderr.
 
 use crate::config::Config;
+use crate::orch::{MAX_OUTPUT, cut, logs, spawn_up, tail};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-/// Tool output is cut to its last this-many bytes.
-const MAX_OUTPUT: usize = 16 * 1024;
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 type Args = Map<String, Value>;
@@ -101,7 +100,7 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "forge_logs",
-        description: "Tail of the merged log of a project started by forge_up (not of one started by hand in a terminal).",
+        description: "Tail of the merged log of a project started by forge_up or `forge up -d` (not of one running in a terminal).",
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
             "file": {"type": "string", "description": "Path to the services file (default forge.toml in the server's working directory)."},
             "lines": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "Lines to return (default 100)."}}}"#,
@@ -306,40 +305,23 @@ fn build_tool(a: &Args) -> Result<Reply> {
     run(&argv, timeout(a, 1800)?)
 }
 
-/// Where forge_up sends the controller's output; `forge down` removes it with the project state.
-fn log_path(file: &Path) -> Result<PathBuf> {
-    let (_, project) = crate::orch::project(file)?;
-    Ok(crate::orch::state_dir(&project).join("mcp-up.log"))
-}
-
 fn up_tool(a: &Args) -> Result<Reply> {
     let file = file(a)?;
     let cfg = Config::load(&file)?;
     let wait = timeout(a, 120)?;
-    let log = log_path(&file)?;
-    fs::create_dir_all(log.parent().unwrap())?;
-    // Append: if this project is already up, its log stays and `up` adds why it refused.
-    let out = fs::OpenOptions::new().create(true).append(true).open(&log)?;
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("up")
-        .arg(format!("--file={}", file.display()))
-        .stdin(Stdio::null())
-        .stdout(out.try_clone()?)
-        .stderr(out)
-        .process_group(0) // outlives this request, and a Ctrl-C meant for the client does not reach it
-        .spawn()?;
+    let (mut child, log) = spawn_up(&file)?;
     let (tx, exited) = mpsc::channel();
     thread::spawn(move || drop(tx.send(child.wait()))); // reaps it whenever it exits
     let deadline = Instant::now() + wait;
     loop {
         if let Ok(status) = exited.try_recv() {
-            return Ok((format!("forge up exited ({})\n{}", status.map(|s| s.to_string()).unwrap_or_default(), tail(&log, 50)), true));
+            return Ok((format!("forge up exited ({})\n{}", status.map(|s| s.to_string()).unwrap_or_default(), tail(&log, 50)?), true));
         }
         let (_, ps) = forge(&["ps".into(), format!("--file={}", file.display())], Duration::from_secs(10))?;
         let ready = ready(&cfg, &ps);
         if ready || Instant::now() > deadline {
             let note = if ready { "" } else { "\nnot all replicas healthy yet; the project is still running (forge_down stops it)" };
-            return Ok((format!("{ps}{note}\n--- log tail ---\n{}", tail(&log, 30)), !ready));
+            return Ok((format!("{ps}{note}\n--- log tail ---\n{}", tail(&log, 30)?), !ready));
         }
         thread::sleep(Duration::from_secs(1));
     }
@@ -355,26 +337,7 @@ fn ready(cfg: &Config, ps: &str) -> bool {
 }
 
 fn logs_tool(a: &Args) -> Result<Reply> {
-    let log = log_path(&file(a)?)?;
-    if !log.exists() {
-        bail!("no log at {}: start the project with forge_up first", log.display());
-    }
-    Ok((tail(&log, int(a, "lines", 5000)?.unwrap_or(100) as usize), false))
-}
-
-/// Last `lines` lines of a file, capped at MAX_OUTPUT bytes.
-fn tail(path: &Path, lines: usize) -> String {
-    // shortcut: reads the whole log; fine while logs are small, seek from the end when they are not.
-    let bytes = fs::read(path).unwrap_or_default();
-    let start = bytes.iter().enumerate().rev().filter(|(_, b)| **b == b'\n').nth(lines).map_or(0, |(i, _)| i + 1);
-    cut(&bytes[start..])
-}
-
-fn cut(b: &[u8]) -> String {
-    match b.len().checked_sub(MAX_OUTPUT) {
-        Some(over) if over > 0 => format!("[{over} bytes cut]\n{}", String::from_utf8_lossy(&b[over..])),
-        _ => String::from_utf8_lossy(b).into_owned(),
-    }
+    Ok((logs(&file(a)?, None, int(a, "lines", 5000)?.unwrap_or(100) as usize)?, false))
 }
 
 /// Run forge and turn its exit code and output into a reply.
@@ -431,7 +394,7 @@ fn forge(argv: &[String], timeout: Duration) -> Result<(Option<i32>, String)> {
     };
     // Something the command left behind may hold the pipe open; don't wait for it long.
     let _ = done.recv_timeout(Duration::from_secs(2));
-    let out = cut(&buf.lock().unwrap());
+    let out = cut(&buf.lock().unwrap(), 0);
     use std::os::unix::process::ExitStatusExt;
     Ok((status.map(|s| s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0))), out))
 }
@@ -522,18 +485,5 @@ mod tests {
         assert!(!ready(&cfg, &ps(&format!("{cache}{}api 2 api-3 13 healthy old (old)\n", api(1, "healthy")))));
         assert!(!ready(&cfg, "project demo: not running\n"));
         assert!(!ready(&cfg, &ps(&format!("{cache}{}{}", api(1, "healthy"), api(2, "healthy"))).replace("running", "gone")));
-    }
-
-    #[test]
-    fn tails_and_cuts() {
-        let dir = std::env::temp_dir().join(format!("forge-mcp-tail-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("log");
-        fs::write(&f, "a\nb\nc\n").unwrap();
-        assert_eq!(tail(&f, 2), "b\nc\n");
-        assert_eq!(tail(&f, 9), "a\nb\nc\n");
-        let big = vec![b'x'; MAX_OUTPUT + 5];
-        assert!(cut(&big).starts_with("[5 bytes cut]\n") && cut(&big).len() == MAX_OUTPUT + 14);
-        fs::remove_dir_all(dir).unwrap();
     }
 }

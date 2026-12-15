@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
+pub mod list;
 pub mod push;
 
 pub struct Image {
@@ -274,6 +275,7 @@ fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
         let config_digest = manifest["config"]["digest"].as_str().context("manifest without config")?;
         let config = reg.json(&format!("blobs/{config_digest}"), "*/*", Some(config_digest))?;
         fs::write(tmp.join("config.json"), serde_json::to_vec(&config)?)?;
+        fs::write(tmp.join("ref"), reference)?; // the directory name doesn't keep `/`, `:` and `@`
 
         let layers = manifest["layers"].as_array().context("manifest without layers")?;
         for (i, layer) in layers.iter().enumerate() {

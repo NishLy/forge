@@ -111,8 +111,11 @@ enum Cmd {
         #[arg(long)]
         debug: Option<String>,
     },
-    /// Run a command inside a service started by `forge dev`. Linux only.
+    /// Run a command inside a service started by `forge dev`, or a replica started by `forge up`. Linux only.
     Exec {
+        /// SERVICE is a replica (e.g. api-1) of this services file's `forge up` project.
+        #[arg(short, long)]
+        file: Option<PathBuf>,
         service: String,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
@@ -121,11 +124,94 @@ enum Cmd {
     Up {
         #[arg(short, long, default_value = "forge.toml")]
         file: PathBuf,
+        /// Run in the background: return once the project is started (not yet healthy). See `forge logs`.
+        #[arg(short, long)]
+        detach: bool,
     },
     /// Show the replicas of a project started with `forge up`. Linux only.
     Ps {
         #[arg(short, long, default_value = "forge.toml")]
         file: PathBuf,
+        /// Print every project as a JSON array.
+        #[arg(long, conflicts_with = "file")]
+        json: bool,
+    },
+    /// Show the end of the log of a project started with `forge up -d`. Linux only.
+    Logs {
+        #[arg(short, long, default_value = "forge.toml")]
+        file: PathBuf,
+        /// Lines to show (at most the last 16 KiB).
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Only this replica's output, e.g. api-1.
+        #[arg(long)]
+        replica: Option<String>,
+    },
+    /// Print the local images as JSON. Linux only.
+    Images,
+    /// Delete a local image no container is running from. Linux only.
+    Rmi { image: String },
+    /// Search Docker Hub; prints JSON. Linux only.
+    Search { term: String },
+    /// Print every project's named volumes as JSON. Linux only.
+    Volumes,
+    /// Delete a named volume and its data, unless it is in use. Linux only.
+    VolumeRm {
+        #[arg(value_name = "PROJECT/NAME")]
+        volume: String,
+    },
+    /// Set how many replicas of a service run until the project stops; 0 stops the service. Linux only.
+    Scale {
+        #[arg(short, long, default_value = "forge.toml")]
+        file: PathBuf,
+        service: String,
+        replicas: u32,
+    },
+    /// Restart one replica, e.g. api-1. Linux only.
+    Restart {
+        #[arg(short, long, default_value = "forge.toml")]
+        file: PathBuf,
+        replica: String,
+    },
+    /// Create a project that runs one image, and print its services file (start it with `forge up -d -f`). Linux only.
+    Create {
+        name: String,
+        image: String,
+        /// [IP:]HOST_PORT:CONTAINER_PORT
+        #[arg(short, long = "publish")]
+        publish: Vec<String>,
+        /// NAME:/path or /host/path:/path, optionally `:ro`.
+        #[arg(short, long = "volume")]
+        volumes: Vec<String>,
+        /// KEY=VALUE
+        #[arg(short, long = "env")]
+        env: Vec<String>,
+        #[arg(last = true)]
+        cmd: Vec<String>,
+    },
+    /// Stop and delete a project made by `forge create`; its volumes are kept. Linux only.
+    Rm { name: String },
+    /// Print CPU, memory and network counters of every replica as JSON. Linux only.
+    Stats,
+    /// List a directory in a replica or a named volume as JSON, or read, write or delete a file there. Linux only.
+    Files {
+        #[arg(short, long, default_value = "forge.toml")]
+        file: PathBuf,
+        #[arg(long, required_unless_present = "volume", conflicts_with = "volume")]
+        replica: Option<String>,
+        #[arg(long, value_name = "PROJECT/NAME")]
+        volume: Option<String>,
+        /// Print the file at PATH instead.
+        #[arg(long, group = "op")]
+        cat: bool,
+        /// Write stdin to the file at PATH instead.
+        #[arg(long, group = "op")]
+        write: bool,
+        /// Delete PATH (a directory with all it holds) instead.
+        #[arg(long, group = "op")]
+        rm: bool,
+        #[arg(default_value = "/")]
+        path: PathBuf,
     },
     /// Deploy forge.toml to a Kubernetes cluster: render manifests, apply, track rollouts. Linux only.
     K8s {
@@ -272,13 +358,90 @@ fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
     Ok((host, ctr))
 }
 
+/// What a live `forge run` process was started with: its image (or rootfs dir) and `-v` arguments.
+#[cfg(target_os = "linux")]
+fn run_args(pid: u32) -> Option<(String, Vec<String>)> {
+    let argv = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv = argv.strip_suffix(b"\0")?.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned());
+    match Cli::try_parse_from(argv).ok()?.cmd {
+        Cmd::Run { target, volumes, .. } => Some((target, volumes)),
+        _ => None,
+    }
+}
+
 fn main() -> Result<()> {
     let (name, volumes, publish, env, net, target, cmd) = match Cli::parse().cmd {
         Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
-        Cmd::Up { file } => return orch::up(&file),
+        Cmd::Up { file, detach } => return if detach { orch::up_detached(&file) } else { orch::up(&file) },
         #[cfg(target_os = "linux")]
-        Cmd::Ps { file } => return orch::ps(&file),
+        Cmd::Ps { file, json } => return if json { orch::ps_json() } else { orch::ps(&file) },
+        #[cfg(target_os = "linux")]
+        Cmd::Logs { file, lines, replica } => {
+            print!("{}", orch::logs(&file, replica.as_deref(), lines)?);
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Images => {
+            println!("{}", image::list::images()?);
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Rmi { image } => return image::list::remove(&image),
+        #[cfg(target_os = "linux")]
+        Cmd::Search { term } => {
+            println!("{}", image::list::search(&term)?);
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Volumes => {
+            println!("{}", orch::inspect::volumes()?);
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::VolumeRm { volume } => return orch::inspect::volume_rm(&volume),
+        #[cfg(target_os = "linux")]
+        Cmd::Stats => {
+            println!("{}", orch::inspect::stats());
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Scale { file, service, replicas } => return orch::manage::scale(&file, &service, replicas),
+        #[cfg(target_os = "linux")]
+        Cmd::Restart { file, replica } => return orch::manage::restart(&file, &replica),
+        #[cfg(target_os = "linux")]
+        Cmd::Create { name, image, publish, volumes, env, cmd } => {
+            let file = orch::manage::create(&name, &orch::manage::App { image, ports: publish, volumes, env, cmd })?;
+            println!("{}", file.display());
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Rm { name } => return orch::manage::remove(&name),
+        #[cfg(target_os = "linux")]
+        Cmd::Files { file, replica, volume, cat, write, rm, path } => {
+            let mounts = match (&replica, &volume) {
+                (Some(r), _) => orch::inspect::enter_replica(&file, r)?,
+                (_, Some(v)) => {
+                    orch::inspect::enter_volume(v)?;
+                    String::new()
+                }
+                _ => unreachable!("clap requires one"),
+            };
+            return match (cat, write, rm) {
+                (true, ..) => orch::inspect::cat(&path),
+                (_, true, _) => orch::inspect::write(&path),
+                (.., true) => orch::inspect::delete(&path, &mounts),
+                _ => {
+                    println!("{}", orch::inspect::list(&path)?);
+                    Ok(())
+                }
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        Cmd::Images | Cmd::Rmi { .. } | Cmd::Search { .. } | Cmd::Volumes | Cmd::VolumeRm { .. } | Cmd::Stats | Cmd::Files { .. }
+        | Cmd::Scale { .. } | Cmd::Restart { .. } | Cmd::Create { .. } | Cmd::Rm { .. } => {
+            bail!("this command is Linux only for now")
+        }
         #[cfg(target_os = "linux")]
         Cmd::Down { file, volumes } => return orch::down(&file, volumes),
         #[cfg(target_os = "linux")]
@@ -292,7 +455,7 @@ fn main() -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         Cmd::Agent { .. } | Cmd::Cluster { .. } => bail!("agent/cluster are Linux only for now"),
         #[cfg(not(target_os = "linux"))]
-        Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Down { .. } => bail!("up/ps/down are Linux only for now"),
+        Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Logs { .. } | Cmd::Down { .. } => bail!("up/ps/logs/down are Linux only for now"),
         Cmd::Unshare { cmd } => {
             #[cfg(target_os = "linux")]
             return linux::unshare_exec(&cmd).map(|_| ());
@@ -341,11 +504,11 @@ fn main() -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!("mcp is Linux only for now");
         }
-        Cmd::Exec { service, cmd } => {
+        Cmd::Exec { file, service, cmd } => {
             #[cfg(target_os = "linux")]
-            std::process::exit(dev::exec(&service, &cmd)?);
+            std::process::exit(dev::exec(&service, file.map(|f| orch::inspect::replica_pid(&f, &service)).transpose()?, &cmd)?);
             #[cfg(not(target_os = "linux"))]
-            bail!("exec is Linux only ({service} {cmd:?})");
+            bail!("exec is Linux only ({file:?} {service} {cmd:?})");
         }
     };
     let volumes = volumes.iter().map(|v| parse_volume(v)).collect::<Result<Vec<_>>>()?;

@@ -1,6 +1,6 @@
 ---
 name: forge
-description: Use forge, a daemonless rootless container runtime for Linux. Use when running containers without root or Docker, writing or fixing a forge.toml, running services with `forge dev` (hot reload) or `forge up`/`ps`/`down`, setting per-service network rules (internet, egress, ingress), using `forge build` caching or forge.build.toml steps, or debugging forge errors (user namespaces, AppArmor, subuid, cgroups, egress denials).
+description: Use forge, a daemonless rootless container runtime for Linux. Use when running containers without root or Docker, writing or fixing a forge.toml, running services with `forge dev` (hot reload) or `forge up`/`ps`/`logs`/`down`, setting per-service network rules (internet, egress, ingress), using `forge build` caching or forge.build.toml steps, or debugging forge errors (user namespaces, AppArmor, subuid, cgroups, egress denials).
 ---
 
 # forge
@@ -15,10 +15,10 @@ rootfs dir and `build` is Linux only.
 If `forge_*` tools are available (`forge mcp`), use them instead of the shell:
 
 - `forge_up` starts the project detached and waits for it to be healthy. Running `forge up` in a
-  shell blocks until Ctrl-C.
+  shell blocks until Ctrl-C; `forge up -d` doesn't, but returns before the replicas are healthy.
 - `forge_run` is for one-shot commands only, with a timeout.
 - `forge_validate_config` checks a forge.toml before you start anything.
-- `forge_logs` reads the log of a project that `forge_up` started.
+- `forge_logs` reads the log of a project that `forge_up` or `forge up -d` started.
 - `forge_down` with `volumes: true` deletes data. Use it only when the user asked for that.
 
 ## Commands
@@ -29,9 +29,19 @@ If `forge_*` tools are available (`forge mcp`), use them instead of the shell:
 | `forge pull IMAGE` | Download or refresh an image (`alpine`, `redis:alpine`, `ghcr.io/org/app:tag`). |
 | `forge build [DIR] [-j N] [--remote-cache URL]` | Incremental, content-addressed build (Cargo/npm/Python/Go detected, or `forge.build.toml` steps). |
 | `forge dev [-f FILE] [--only SVC] [--debug SVC]` | Run all services in the foreground, merged logs, hot reload on file changes. |
-| `forge exec SVC -- cmd...` | Run a command inside a service started by `forge dev` (not `up`). |
-| `forge up [-f FILE]` | Run the services with replicas, health checks and rolling updates. Foreground until Ctrl-C or `forge down`. |
+| `forge exec SVC -- cmd...` | Run a command inside a service started by `forge dev`. |
+| `forge exec -f FILE REPLICA -- cmd...` | The same in a replica started by `forge up`, e.g. `api-1`. |
+| `forge up [-f FILE] [-d]` | Run the services with replicas, health checks and rolling updates. Foreground until Ctrl-C or `forge down`; `-d` runs it in the background and returns once it has started (images pulled, services built), or fails with the end of the log. |
 | `forge ps [-f FILE]` | Show the replicas of an `up` project, from any shell. |
+| `forge ps --json` | Every project's replicas as a JSON array (no `-f`). |
+| `forge logs [-f FILE] [-n LINES]` | The end of the log (default 100 lines, at most 16 KiB) of a project started with `up -d` or `forge_up`. |
+| `forge logs --replica api-1` | Only that replica's output. |
+| `forge scale [-f FILE] SVC N` | Run N replicas until the project stops; 0 stops the service. |
+| `forge restart [-f FILE] REPLICA` | Restart one replica. |
+| `forge create NAME IMAGE [-p] [-v] [-e] [-- cmd]` | Write a one-image project and print its file for `up -d -f`. `forge rm NAME` stops and deletes it. |
+| `forge images`, `forge volumes`, `forge stats`, `forge search TERM` | JSON lists: images, named volumes, live counters, Docker Hub results. |
+| `forge rmi IMAGE`, `forge volume-rm PROJECT/NAME` | Delete an image or a volume that is not in use. |
+| `forge files --replica R \| --volume P/N [--cat \| --write \| --rm] PATH` | List a directory, or read, write (from stdin) or delete a file. |
 | `forge down [-f FILE] [--volumes]` | Stop an `up` project. `--volumes` also **deletes** its named volumes. |
 | `forge unshare -- cmd...` | Run a host command as root of forge's user namespace, e.g. to delete subuid-owned files. |
 | `forge mcp` | Serve the commands above as MCP tools over stdio. |
@@ -73,7 +83,7 @@ that service, then restarts it and everything that depends on it. If the build f
 keeps running. Use `--only api` to filter the logs. `forge exec api -- sh` opens a shell inside a
 service. `--debug api` attaches stdin, for `breakpoint()`-style debuggers.
 
-**Run like production.** `forge up` (in its own terminal, or with `forge_up`), then `forge ps`
+**Run like production.** `forge up` (in its own terminal, with `-d`, or with `forge_up`), then `forge ps`
 from another shell, then `forge down`.
 - Replicas sit behind the published port. The controller listens on it and spreads connections over
   the healthy replicas.
@@ -118,4 +128,4 @@ steps from the cache. `--remote-cache http://host:port` shares that cache (bazel
   DNS for that name.
 - **`project X is already up`** or **`replicas left from a controller that died`**: run
   `forge down -f FILE` first.
-- **`X is not running under forge dev`**: `exec` only works with `dev` services.
+- **`X is not running under forge dev`**: pass `-f FILE` and a replica name (`api-1`) for a project started with `up`.
