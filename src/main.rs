@@ -69,8 +69,17 @@ enum Cmd {
         #[arg(short, long)]
         jobs: Option<usize>,
         /// Shared HTTP cache in the bazel-remote layout, e.g. http://cache:8080. Linux only for now.
+        /// Bearer token: set FASTCON_REMOTE_TOKEN.
         #[arg(long)]
         remote_cache: Option<String>,
+        /// Run uncached steps on a `fastcon cache serve --exec` worker at URL, which is also the remote cache. Linux only for now.
+        #[arg(long, conflicts_with = "remote_cache")]
+        remote_exec: Option<String>,
+    },
+    /// The shared build cache server.
+    Cache {
+        #[command(subcommand)]
+        cmd: CacheCmd,
     },
     /// Run fastcon.toml's services in the foreground: dependency order, merged logs, hot reload. Linux only for now.
     Dev {
@@ -106,6 +115,28 @@ enum Cmd {
         /// Also delete the project's named volumes.
         #[arg(long)]
         volumes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCmd {
+    /// Serve a build cache over HTTP in the bazel-remote layout, for `fastcon build --remote-cache`.
+    Serve {
+        /// Address to listen on, e.g. 0.0.0.0:9090.
+        #[arg(long)]
+        listen: String,
+        #[arg(long)]
+        dir: PathBuf,
+        /// Require `Authorization: Bearer <token>` with the token in this file (clients set FASTCON_REMOTE_TOKEN).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Evict least recently used objects above this size.
+        #[arg(long)]
+        max_size_mb: Option<u64>,
+        /// Also run build steps for `fastcon build --remote-exec`. They run as this user on this host, so this
+        /// needs --token-file: anyone holding the token can run any command here.
+        #[arg(long)]
+        exec: bool,
     },
 }
 
@@ -180,7 +211,10 @@ fn main() -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!("unshare is Linux only ({cmd:?})");
         }
-        Cmd::Build { dir, jobs, remote_cache } => return build::run(&dir, jobs, remote_cache),
+        Cmd::Build { dir, jobs, remote_cache, remote_exec } => return build::run(&dir, jobs, remote_cache, remote_exec),
+        Cmd::Cache { cmd: CacheCmd::Serve { listen, dir, token_file, max_size_mb, exec } } => {
+            return build::serve(&listen, &dir, token_file.as_deref(), max_size_mb, exec);
+        }
         Cmd::Net => {
             #[cfg(target_os = "linux")]
             return linux::net_holder();

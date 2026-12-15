@@ -20,6 +20,9 @@ mod adapters;
 mod cache;
 mod dag;
 mod remote;
+mod server;
+
+pub use server::serve;
 
 use anyhow::{Context, Result, bail};
 use cache::Cache;
@@ -60,12 +63,16 @@ struct BuildFile {
 pub enum Outcome {
     Cached,
     Remote,
+    /// Run on the remote worker, outputs downloaded like a remote cache hit.
+    Exec,
     Built,
 }
 
 pub struct Opts {
     pub jobs: usize,
     pub remote: Option<String>,
+    /// Run uncached steps on the `remote` server's worker (`fastcon cache serve --exec`).
+    pub exec: bool,
     pub cache_dir: PathBuf,
 }
 
@@ -96,13 +103,18 @@ fn cache_dir() -> PathBuf {
 }
 
 /// The `fastcon build` command.
-pub fn run(dir: &Path, jobs: Option<usize>, remote: Option<String>) -> Result<()> {
+/// `remote_exec` is also the remote cache, since the worker stores its results there.
+pub fn run(dir: &Path, jobs: Option<usize>, remote_cache: Option<String>, remote_exec: Option<String>) -> Result<()> {
     let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
     let steps = load(&root)?;
     let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()));
-    let done = build(&root, &steps, &Opts { jobs, remote, cache_dir: cache_dir() })?;
-    let built = done.values().filter(|o| **o == Outcome::Built).count();
-    println!("{} steps: {built} built, {} cached", done.len(), done.len() - built);
+    let exec = remote_exec.is_some();
+    let remote = remote_exec.or(remote_cache);
+    let done = build(&root, &steps, &Opts { jobs, remote, exec, cache_dir: cache_dir() })?;
+    let count = |k| done.values().filter(|o| **o == k).count();
+    let (built, execd) = (count(Outcome::Built), count(Outcome::Exec));
+    let execd_text = if exec { format!(", {execd} remote-exec") } else { String::new() };
+    println!("{} steps: {built} built{execd_text}, {} cached", done.len(), done.len() - built - execd);
     Ok(())
 }
 
@@ -114,7 +126,7 @@ pub fn service(dir: &Path) -> Result<(PathBuf, String)> {
     let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
     let steps = load(&root)?;
     let jobs = thread::available_parallelism().map_or(1, |n| n.get());
-    let (_, keys) = build_keyed(&root, &steps, &Opts { jobs, remote: None, cache_dir: cache_dir() })?;
+    let (_, keys) = build_keyed(&root, &steps, &Opts { jobs, remote: None, exec: false, cache_dir: cache_dir() })?;
     let rootfs = root.join("rootfs");
     if !rootfs.is_dir() {
         bail!("{}: the build must produce a `rootfs` directory", root.display());
@@ -151,11 +163,22 @@ fn build_keyed(root: &Path, steps: &BTreeMap<String, Step>, opts: &Opts) -> Resu
                 let Some(name) = ready.pop() else { break };
                 let step = &steps[name];
                 let dep_keys: Vec<String> = step.deps.iter().map(|d| keys[d.as_str()].clone()).collect();
-                let (tx, cache, remote, skip) = (tx.clone(), &cache, remote.as_ref(), &skip);
+                // A remote step needs every upstream output in its input tree, not just its direct deps'.
+                let mut upstream: Vec<&str> = Vec::new();
+                let mut stack: Vec<&str> = if opts.exec { step.deps.iter().map(|d| d.as_str()).collect() } else { vec![] };
+                while let Some(d) = stack.pop() {
+                    if !upstream.contains(&d) {
+                        upstream.push(d);
+                        stack.extend(steps[d].deps.iter().map(|d| d.as_str()));
+                    }
+                }
+                let tree_keys: Vec<String> = upstream.iter().map(|d| keys[d].clone()).collect();
+                let remote = remote.as_ref().map(|r| (r, opts.exec));
+                let (tx, cache, skip) = (tx.clone(), &cache, &skip);
                 running += 1;
                 sc.spawn(move || {
                     let t = Instant::now();
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_step(root, step, &dep_keys, cache, remote, skip)))
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_step(root, step, &dep_keys, &tree_keys, cache, remote, skip)))
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("panicked")));
                     let _ = tx.send((name, r, t.elapsed()));
                 });
@@ -171,6 +194,7 @@ fn build_keyed(root: &Path, steps: &BTreeMap<String, Step>, opts: &Opts) -> Resu
                         Outcome::Built => println!("  built {name} ({:.1}s)", took.as_secs_f64()),
                         Outcome::Cached => println!(" cached {name}"),
                         Outcome::Remote => println!(" remote {name}"),
+                        Outcome::Exec => println!("   exec {name} ({:.1}s, remote worker)", took.as_secs_f64()),
                     }
                     keys.insert(name, key);
                     done.insert(name.to_string(), outcome);
@@ -196,7 +220,9 @@ fn build_keyed(root: &Path, steps: &BTreeMap<String, Step>, opts: &Opts) -> Resu
     }
 }
 
-fn run_step(root: &Path, step: &Step, dep_keys: &[String], cache: &Cache, remote: Option<&Remote>, skip: &[PathBuf]) -> Result<(String, Outcome)> {
+/// `remote` is the remote cache and whether to run uncached steps on its worker.
+fn run_step(root: &Path, step: &Step, dep_keys: &[String], tree_keys: &[String], cache: &Cache, remote: Option<(&Remote, bool)>, skip: &[PathBuf]) -> Result<(String, Outcome)> {
+    let (remote, remote_exec) = (remote.map(|r| r.0), remote.is_some_and(|r| r.1));
     let inputs = cache.inputs(&step.inputs, skip)?;
     let key = cache::key(step, &inputs, dep_keys);
     if let Some(m) = cache.lookup(&key) {
@@ -207,6 +233,15 @@ fn run_step(root: &Path, step: &Step, dep_keys: &[String], cache: &Cache, remote
         match cache.restore(&m, &step.outputs) {
             Ok(()) => return Ok((key, Outcome::Remote)),
             Err(e) => eprintln!("warning: remote cache entry {key}: {e:#}; building locally"),
+        }
+    }
+    if let Some(r) = remote.filter(|_| remote_exec) {
+        let tree = cache.input_tree(&inputs, tree_keys)?;
+        let action = serde_json::json!({ "key": key, "cmd": step.cmd, "env": step.env, "inputs": tree, "outputs": step.outputs });
+        if cache.upload(r, &tree) && r.exec(action.to_string().as_bytes())? {
+            let m = cache.pull(r, &key).context("the remote worker ran the step but its result is not in the remote cache")?;
+            cache.restore(&m, &step.outputs)?;
+            return Ok((key, Outcome::Exec));
         }
     }
     exec(root, step)?;
@@ -252,7 +287,7 @@ mod tests {
     }
 
     fn opts(cache: &Path, jobs: usize, remote: Option<&str>) -> Opts {
-        Opts { jobs, remote: remote.map(String::from), cache_dir: cache.to_path_buf() }
+        Opts { jobs, remote: remote.map(String::from), exec: false, cache_dir: cache.to_path_buf() }
     }
 
     fn outcomes(r: &BTreeMap<String, Outcome>) -> Vec<(&str, Outcome)> {
