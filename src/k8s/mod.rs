@@ -25,6 +25,10 @@ pub enum Cmd {
         /// Give up waiting for the rollouts after this many seconds.
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        /// Build and push each `build =` service without --image to REGISTRY/PREFIX/<project>-<service>, and
+        /// deploy it by digest, e.g. --push localhost:5000/me.
+        #[arg(long, value_name = "REGISTRY/PREFIX")]
+        push: Option<String>,
     },
     /// Show the ready/updated replicas of each of the project's Deployments.
     Status {
@@ -85,8 +89,21 @@ pub fn run(cmd: Cmd) -> Result<()> {
             print!("{}", render::to_json(&objects)?);
             Ok(())
         }
-        Cmd::Deploy { render, cluster, timeout } => {
+        Cmd::Deploy { mut render, cluster, timeout, push } => {
             let c = kubeconfig::load(cluster.kubeconfig.as_deref(), cluster.context.as_deref())?;
+            if let Some(prefix) = push {
+                let cfg = crate::config::Config::load(&render.project.file)?;
+                let project = crate::orch::project(&render.project.file)?.1;
+                for (svc, _) in cfg.services.iter().filter(|(_, s)| s.build.is_some()) {
+                    if render.images.iter().any(|i| i.split_once('=').is_some_and(|(n, _)| n == svc)) {
+                        continue;
+                    }
+                    let (rootfs, img) = crate::image::push::service_image(&render.project.file, svc)?;
+                    let pushed = crate::image::push::push_rootfs(&rootfs, &img, &format!("{}/{}:latest", prefix.trim_end_matches('/'), format!("{project}-{svc}").to_ascii_lowercase()))?;
+                    eprintln!("pushed {svc}: {pushed}");
+                    render.images.push(format!("{svc}={pushed}"));
+                }
+            }
             let ns = c.namespace_or(render.project.namespace.as_deref());
             let (name, objects) = manifests(&render, &ns)?;
             deploy::deploy(&c, &ns, &name, &objects, Duration::from_secs(timeout), Duration::from_secs(2))

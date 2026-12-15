@@ -51,25 +51,31 @@ pub fn run(file: &Path, service: Option<&str>, args: &[String]) -> Result<()> {
     let (rootfs, cfg, reference) = match (service, args) {
         (None, [source, reference]) => (source.into(), ImageConfig::default(), reference),
         (Some(name), [reference]) => {
-            let config = crate::config::Config::load(file)?;
-            let svc = config.services.get(name).with_context(|| format!("no service {name} in {}", file.display()))?;
-            let base = file.parent().unwrap_or(Path::new(""));
-            let rootfs = match (&svc.build, &svc.image) {
-                (Some(dir), _) => crate::build::service(&base.join(dir)).with_context(|| format!("build {name}"))?.0,
-                (None, Some(img)) if base.join(img).is_dir() => base.join(img),
-                (None, img) => bail!("service {name} uses image {}: it's already in a registry", img.as_deref().unwrap_or("")),
-            };
-            let mut env: Vec<String> = svc.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            // An image's Env replaces the runtime's default, and PATH is what finds a relative Cmd.
-            if !svc.env.contains_key("PATH") {
-                env.insert(0, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
-            }
-            (rootfs, ImageConfig { env, cmd: svc.cmd.clone(), ..Default::default() }, reference)
+            let (rootfs, cfg) = service_image(file, name)?;
+            (rootfs, cfg, reference)
         }
         _ => bail!("usage: fastcon push SOURCE_DIR REF, or fastcon push [-f FILE] --service NAME REF"),
     };
     println!("{}", push_rootfs(&rootfs, &cfg, reference)?);
     Ok(())
+}
+
+/// The rootfs (built first for `build =` services) and image config of a fastcon.toml service.
+pub fn service_image(file: &Path, name: &str) -> Result<(std::path::PathBuf, ImageConfig)> {
+    let config = crate::config::Config::load(file)?;
+    let svc = config.services.get(name).with_context(|| format!("no service {name} in {}", file.display()))?;
+    let base = file.parent().unwrap_or(Path::new(""));
+    let rootfs = match (&svc.build, &svc.image) {
+        (Some(dir), _) => crate::build::service(&base.join(dir)).with_context(|| format!("build {name}"))?.0,
+        (None, Some(img)) if base.join(img).is_dir() => base.join(img),
+        (None, img) => bail!("service {name} uses image {}: it's already in a registry", img.as_deref().unwrap_or("")),
+    };
+    let mut env: Vec<String> = svc.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    // An image's Env replaces the runtime's default, and PATH is what finds a relative Cmd.
+    if !svc.env.contains_key("PATH") {
+        env.insert(0, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    }
+    Ok((rootfs, ImageConfig { env, cmd: svc.cmd.clone(), ..Default::default() }))
 }
 
 /// Upload `blob` unless the registry already has it: POST for an upload URL, then one monolithic PUT.
