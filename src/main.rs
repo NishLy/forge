@@ -101,6 +101,9 @@ enum Cmd {
         /// Dockerfile: run every step again, with empty compiler caches.
         #[arg(long)]
         no_cache: bool,
+        /// Dockerfile: build this stage, by its `AS` name or its number from 0, instead of the last one.
+        #[arg(long)]
+        target: Option<String>,
         /// Dockerfile: set an ARG, as NAME=VALUE. Repeatable.
         #[arg(long = "build-arg")]
         build_args: Vec<String>,
@@ -480,8 +483,8 @@ fn main() -> Result<()> {
             bail!("unshare is Linux only ({cmd:?})");
         }
         Cmd::K8s { cmd } => return k8s::run(cmd),
-        Cmd::Build { dir, jobs, remote_cache, remote_exec, tag, no_cache, build_args } => {
-            return build::run(&dir, jobs, remote_cache, remote_exec, tag, no_cache, build_args);
+        Cmd::Build { dir, jobs, remote_cache, remote_exec, tag, target, no_cache, build_args } => {
+            return build::run(&dir, jobs, remote_cache, remote_exec, build::DockerArgs { tag, target, no_cache, args: build_args });
         }
         Cmd::BuildStep => {
             #[cfg(target_os = "linux")]

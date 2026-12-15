@@ -91,6 +91,12 @@ from another shell, then `forge down`.
   the healthy replicas.
 - A replica that crashes or finishes (exit status 0) is restarted with backoff (1s, 2s, 4s … up to 30s). One that fails its health
   check `retries` times in a row is replaced.
+- **Crash loops:** `forge ps` says why a service's replicas keep ending (exit status, last line of output) and calls it
+  `crash loop` from the fifth failure in a row; `forge_up` returns then instead of waiting. forge keeps
+  retrying. Editing the service, or `forge scale` to 0 and back, starts it at once. A minute of healthy
+  running clears the count.
+- **Checked before starting:** `up` refuses a command that isn't in the image and a volume that can't be
+  mounted. On a running project such an edit is logged and the old config stays.
 - **Rolling update:** edit and save forge.toml while `up` runs. It reloads the file, and each service
   whose spec changed (image, cmd, env, ports, volumes, limits, build output) is replaced one replica at
   a time. An old replica stops only after its replacement is healthy. If the new spec never gets
@@ -112,7 +118,7 @@ steps from the cache. `--remote-cache http://host:port` shares that cache (bazel
 `forge.build.toml` adds steps or overrides detected ones (see the reference).
 
 **Dockerfiles.** Each step is a cached layer, run in a container; stages the last one doesn't need are
-skipped. Go's compile cache and Go, Cargo, npm and pip downloads are kept between builds without asking;
+skipped. `--target STAGE` builds an earlier stage instead of the last. Go's compile cache and Go, Cargo, npm and pip downloads are kept between builds without asking;
 for others, and for Cargo's `target`, use `RUN --mount=type=cache,target=…`. Unsupported instructions and
 flags fail the build; the reference lists what works.
 

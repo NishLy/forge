@@ -3,6 +3,7 @@
 //! step is never run twice. Only stages the last one needs are built. The finished image is hard-linked
 //! together from its layers. `layers/caches/` outlives the steps: compiler and download caches.
 
+use super::DockerArgs;
 use super::cache::{Cache, hex};
 use super::dockerfile::{Dockerfile, Instr, json, parse, words};
 use super::step::{CACHE_MOUNT, Ignore, Op, Source, Work, expand};
@@ -20,16 +21,6 @@ use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
-#[derive(Default)]
-pub struct Options {
-    /// Name of the image; by default one derived from the directory and the content.
-    pub tag: Option<String>,
-    /// Run every step again, with empty compiler caches.
-    pub no_cache: bool,
-    /// `NAME=VALUE` for the file's `ARG`s.
-    pub args: Vec<String>,
-}
 
 /// A stage so far: its files are `layers` (lowest first) on `base`, or on nothing.
 #[derive(Clone, Default)]
@@ -85,7 +76,7 @@ impl State {
 struct Builder<'a> {
     root: &'a Path,
     dir: PathBuf,
-    opts: &'a Options,
+    opts: &'a DockerArgs,
     file: Dockerfile,
     ignore: Ignore,
     hashes: Cache,
@@ -114,7 +105,7 @@ fn digest<S: AsRef<str>>(fields: impl IntoIterator<Item = S>) -> String {
 }
 
 /// Builds `root`'s Dockerfile; gives the image's reference and an id that changes when its content does.
-pub fn build(root: &Path, opts: &Options) -> Result<(String, String)> {
+pub fn build(root: &Path, opts: &DockerArgs) -> Result<(String, String)> {
     if let Some(t) = opts.tag.as_ref().filter(|t| !valid_name(t)) {
         bail!("--tag {t:?}: want a name such as myapp or ghcr.io/me/app:v1");
     }
@@ -161,8 +152,15 @@ pub fn build(root: &Path, opts: &Options) -> Result<(String, String)> {
 
 impl Builder<'_> {
     fn image(&mut self) -> Result<(String, String)> {
-        let last = self.file.stages.len() - 1;
-        let state = self.stage(last)?;
+        let count = self.file.stages.len();
+        let wanted = match &self.opts.target {
+            None => count - 1,
+            Some(t) => self.find_stage(t, count).with_context(|| {
+                let names: Vec<_> = self.file.stages.iter().filter_map(|s| s.name.as_deref()).collect();
+                format!("--target {t:?}: no such stage; the Dockerfile has {count}, named: {}", if names.is_empty() { "none".into() } else { names.join(", ") })
+            })?,
+        };
+        let state = self.stage(wanted)?;
         for k in self.build_args.keys().filter(|k| !self.used_args.contains(*k)) {
             eprintln!("forge: warning: no ARG {k} in the Dockerfile");
         }

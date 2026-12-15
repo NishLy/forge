@@ -90,6 +90,9 @@ pub fn backoff(fails: u32) -> Duration {
     Duration::from_secs(1u64 << fails.saturating_sub(1).min(5)).min(Duration::from_secs(30))
 }
 
+/// A service that ran this long without trouble has recovered; its failures are forgotten.
+pub const STABLE: Duration = Duration::from_secs(60);
+
 #[cfg(test)]
 mod tests {
     use super::*;

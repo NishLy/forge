@@ -5,7 +5,7 @@ import { ask, button, empty, fail, h, invoke, pickFile, redraw, run, table } fro
 
 const pulls = new Map() // image -> forge's last progress line
 const builds = new Map() // image -> the build's last line
-let lastBuild = { dir: '', image: '', args: '' } // what the build form starts with
+let lastBuild = { dir: '', image: '', stage: '', args: '' } // what the build form starts with
 let images = null
 let found = { term: '', rows: null, busy: false }
 let current = null // the view on screen, if it is one of ours
@@ -33,11 +33,11 @@ async function pull(image) {
   load()
 }
 
-async function build({ dir, image, args, fresh }) {
+async function build({ dir, image, stage, args, fresh }) {
   builds.set(image, 'Starting…')
   current?.draw()
   try {
-    await run(`build ${image}`, 'build', { dir, image, args, fresh }, line => { if (builds.has(image)) { builds.set(image, line); current?.draw() } })
+    await run(`build ${image}`, 'build', { dir, image, stage, args, fresh }, line => { if (builds.has(image)) { builds.set(image, line); current?.draw() } })
   } catch (e) {
     fail(`Cannot build ${image}`, e)
   }
@@ -130,10 +130,12 @@ export function hubView(app) {
 function buildDialog() {
   const dir = h('input', { id: 'build-dir', required: true, pattern: '/.*', title: 'A full path, starting with /', placeholder: '/home/me/app', spellcheck: 'false' })
   const image = h('input', { id: 'build-image', required: true, pattern: '[A-Za-z0-9]([A-Za-z0-9._\\-\\/:]*[A-Za-z0-9])?', title: 'Such as myapp or ghcr.io/me/app:v1', placeholder: 'myapp', spellcheck: 'false' })
+  const stage = h('input', { id: 'build-stage', spellcheck: 'false', placeholder: 'builder' })
   const args = h('textarea', { id: 'build-args', rows: 2, placeholder: 'VERSION=1.2', spellcheck: 'false' })
   const fresh = h('input', { id: 'build-fresh', type: 'checkbox' })
   dir.value = lastBuild.dir
   image.value = lastBuild.image
+  stage.value = lastBuild.stage
   args.value = lastBuild.args
   // The folder's name is the image's, until the user gives another.
   const suggest = () => (dir.value.replace(/\/+$/, '').split('/').at(-1) ?? '').toLowerCase().replace(/[^a-z0-9._-]/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
@@ -159,13 +161,14 @@ function buildDialog() {
       error.hidden = !builds.has(name)
       error.textContent = `${name} is being built already.`
       if (!error.hidden) return
-      lastBuild = { dir: dir.value, image: name, args: args.value }
+      lastBuild = { dir: dir.value, image: name, stage: stage.value.trim(), args: args.value }
       box.close()
       build({ ...lastBuild, args: lines(args.value), fresh: fresh.checked })
     } },
     h('h2', { id: 'build-title' }, 'Build an image'),
     h('p', {}, h('label', { for: 'build-dir' }, 'Folder'), h('span', { class: 'bar' }, dir, button('folder', 'Choose…', { type: 'button', onclick: choose })), h('small', { class: 'muted' }, 'It holds the Dockerfile and the files it copies.')),
     field(image, 'Image name', 'An image with this name is replaced.'),
+    field(stage, 'Stage', 'The stage to build, by its AS name. Leave empty for the last one.'),
     field(args, 'Build arguments', "One per line, for the Dockerfile's ARG."),
     h('p', {}, h('label', { class: 'check' }, fresh, 'Build without the cache'), h('small', { class: 'muted' }, 'Runs every step again, for example to get newer packages.')),
     error,

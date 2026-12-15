@@ -1,6 +1,6 @@
 // Shared state, polling, navigation and the Containers view.
 
-import { bytes, merge, port, sample } from './lib.js'
+import { bytes, merge, plain, port, sample } from './lib.js'
 import { MAX_SAMPLES } from './chart.js'
 import { detail } from './detail.js'
 import { hubView, imagesView } from './images.js'
@@ -157,14 +157,17 @@ function containersView() {
     const want = p.services[s] ?? 0
     const busy = app.busy.get(`${p.file} ${s}`)
     const rows = p.replicas.filter(r => r.service === s)
+    const bad = p.running && want ? p.failing?.[s] : null
+    const trouble = bad ? [h('tr', {}, h('td', { colspan: 8, class: 'wrap' }, h('p', { class: 'notice' },
+      `${s} keeps stopping, ${bad.count} time${bad.count === 1 ? '' : 's'} in a row. Last time: ${bad.reason}.${bad.output ? `\n${plain(bad.output)}` : ''}\nforge keeps trying, at most 30 seconds apart. To try now, stop the service and start it.`)))] : []
     const locked = !p.running || !!busy || app.busy.has(p.file)
     const set = (what, label, name, text, n) => button(name, text, { ...key(what, s), 'aria-label': label, title: text ? null : label, disabled: locked || n < 0, onclick: () => app.scale(p, s, n) })
     const count = h('td', { class: 'count' }, set('less', `One replica less of ${s}`, 'minus', '', want - 1), h('span', { 'aria-label': `${want} replicas wanted` }, want), set('more', `One replica more of ${s}`, 'plus', '', want + 1))
     const toggle = want ? set('service', `Stop ${s}`, 'stop', 'Stop', 0) : set('service', `Start ${s}`, 'play', 'Start', 1)
     if (!rows.length) {
-      return [h('tr', {}, h('td', { class: 'name' }, s), h('td'), h('td', {}, h('span', { class: 'status muted' }, busy ?? (want ? 'waiting to start' : 'stopped'))), h('td'), h('td'), h('td'), count, h('td', { class: 'actions' }, toggle))]
+      return [h('tr', {}, h('td', { class: 'name' }, s), h('td'), h('td', {}, h('span', { class: `status ${bad && !busy ? 'unhealthy' : 'muted'}` }, busy ?? (bad ? (bad.loop ? 'crash loop' : 'restarting') : want ? 'waiting to start' : 'stopped'))), h('td'), h('td'), h('td'), count, h('td', { class: 'actions' }, toggle)), ...trouble]
     }
-    return rows.map((r, i) => {
+    return [...rows.map((r, i) => {
       const now = app.history(p.file, r.name).at(-1)
       const doing = app.busy.get(`${p.file} ${r.name}`)
       return h('tr', {},
@@ -175,7 +178,7 @@ function containersView() {
         h('td', { class: 'ports' }, r.ports.map(port).map(o => button('external', o.label, { class: 'link', ...key(`port ${o.host}`, r.name), title: `Open http://${o.host}`, onclick: () => run(`open http://${o.host}`, 'open_port', { addr: o.host }).catch(e => fail('Cannot open the browser', e)) }))),
         i ? h('td') : count,
         h('td', { class: 'actions' }, button('restart', 'Restart', { ...key('restart', r.name), 'aria-label': `Restart ${r.name}`, disabled: !p.running || !!doing || r.state === 'dead' || r.state === 'stopping', onclick: () => app.restart(p, r) }), i ? '' : toggle))
-    })
+    }), ...trouble]
   }
 
   return {

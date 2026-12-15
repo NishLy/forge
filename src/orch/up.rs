@@ -2,10 +2,11 @@
 //! replicas (plan.rs) and applies the difference; replicas are `forge run` child processes.
 
 use super::health::{self, Probe};
-use super::detach::{follow, replica_log};
+use super::detach::{follow, replica_log, tail};
 use super::manage::{read_scale, restart_marker, scale_file};
 use super::plan::{self, Action, Health, Seen, Want};
-use super::{Member, Net, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, volume_arg};
+use super::check::Runs;
+use super::{CRASH_LOOP, Failing, Member, Net, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, volume_arg};
 use crate::config::{Config, Service};
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -73,7 +74,22 @@ struct Svc {
     health: (Option<Vec<String>>, Duration, u32),
     fails: u32,
     next_start: Instant,
+    /// How the last failed replica ended, and the last line it printed.
+    last: (String, String),
     aborted: Option<u64>,
+}
+
+impl Svc {
+    fn failed(&mut self, reason: String, output: String) {
+        self.fails += 1;
+        self.next_start = Instant::now() + plan::backoff(self.fails);
+        self.last = (reason, output);
+    }
+
+    fn failing(&self) -> Option<Failing> {
+        let wait = self.next_start.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
+        (self.fails > 0).then(|| Failing { count: self.fails, reason: self.last.0.clone(), output: self.last.1.clone(), retry_at: super::unix_now() + wait })
+    }
 }
 
 struct Replica {
@@ -95,6 +111,8 @@ struct Replica {
     stopping: Option<Instant>,
     termed: bool,
     cgroup: Option<PathBuf>,
+    /// Its log file, and where its own output starts there.
+    log: Option<(PathBuf, u64)>,
 }
 
 enum Event {
@@ -225,9 +243,13 @@ impl Ctl {
                     thread::spawn(move || proxy(l, b));
                 }
             }
+            let runs = Runs::new(&self.dir, &spec.target, &spec.cmd, spec.env.clone()).with_context(|| format!("service {name}"))?;
+            runs.check(&self.dir, &s.volumes).with_context(|| format!("service {name}"))?;
             let mut h = DefaultHasher::new();
             spec.hash(&mut h);
+            // A changed service starts afresh: the edit may be the fix.
             let old = self.svcs.get(name);
+            let same = old.filter(|o| o.hash == h.finish());
             let hc = s.health.as_ref();
             svcs.insert(
                 name.clone(),
@@ -241,8 +263,9 @@ impl Ctl {
                         Duration::from_secs(hc.map_or(5, |h| h.interval_secs).max(1)),
                         hc.map_or(3, |h| h.retries).max(1),
                     ),
-                    fails: old.map_or(0, |o| o.fails),
-                    next_start: old.map_or(now, |o| o.next_start),
+                    fails: same.map_or(0, |o| o.fails),
+                    next_start: same.map_or(now, |o| o.next_start),
+                    last: same.map(|o| o.last.clone()).unwrap_or_default(),
                     aborted: old.and_then(|o| o.aborted),
                 },
             );
@@ -301,10 +324,11 @@ impl Ctl {
                 } else if fs::remove_file(restart_marker(&self.project, &r.name)).is_ok() {
                     println!("forge: {} restarting", r.name);
                 } else if let Some(s) = self.svcs.get_mut(&r.service) {
-                    s.fails += 1;
-                    s.next_start = Instant::now() + plan::backoff(s.fails);
                     let what = if finished { "finished" } else { "crashed" };
-                    println!("forge: {} {what} ({status}); restarting in {:?}", r.name, plan::backoff(s.fails));
+                    let hint = if finished { " (its command ended normally, but a service needs one that keeps running)" } else { "" };
+                    s.failed(format!("{what}, {status}{hint}"), r.log.map(|(p, from)| last_line(&p, from)).unwrap_or_default());
+                    let looping = if s.fails == CRASH_LOOP { format!("; crash loop: failed {}x in a row", s.fails) } else { String::new() };
+                    println!("forge: {} {what} ({status}){looping}; restarting in {:?}", r.name, plan::backoff(s.fails));
                 }
             }
             Event::Stop => {}
@@ -316,9 +340,6 @@ impl Ctl {
                     if r.health == Health::Starting {
                         r.health = Health::Healthy;
                         println!("forge: {} healthy", r.name);
-                        if let Some(s) = self.svcs.get_mut(&r.service) {
-                            s.fails = 0;
-                        }
                     }
                 } else if r.health == Health::Healthy {
                     r.fails += 1;
@@ -343,6 +364,15 @@ impl Ctl {
             }
         }
         self.scale = read_scale(&self.project);
+        for n in &self.order {
+            let wanted = self.wanted(n);
+            let well = self.replicas.iter().filter(|r| r.service == *n && r.stopping.is_none() && r.health == Health::Healthy && now - r.started >= plan::STABLE).count();
+            // One healthy check isn't a recovery: it may crash a second later, again and again. Stopping a service clears it too.
+            if well >= wanted as usize {
+                let s = self.svcs.get_mut(n).unwrap();
+                (s.fails, s.next_start) = (0, s.next_start.min(now));
+            }
+        }
         let desired: Vec<(String, Want)> = self
             .order
             .iter()
@@ -363,17 +393,14 @@ impl Ctl {
                 Action::Start { service, hash } => {
                     if let Err(e) = self.start(&service, hash) {
                         eprintln!("forge: start {service}: {e:#}");
-                        let s = self.svcs.get_mut(&service).unwrap();
-                        s.fails += 1;
-                        s.next_start = now + plan::backoff(s.fails);
+                        self.svcs.get_mut(&service).unwrap().failed(format!("start: {e:#}"), String::new());
                     }
                 }
                 Action::Stop(id) => {
                     let r = self.replicas.iter_mut().find(|r| r.id == id).unwrap();
                     r.stopping = Some(now);
                     if let (Health::Unhealthy, Some(s)) = (r.health, self.svcs.get_mut(&r.service)) {
-                        s.fails += 1;
-                        s.next_start = now + plan::backoff(s.fails);
+                        s.failed("failed its health check".into(), r.log.as_ref().map(|(p, from)| last_line(p, *from)).unwrap_or_default());
                     }
                 }
                 Action::Abort { service, hash } => {
@@ -426,6 +453,7 @@ impl Ctl {
         // Off a terminal each replica logs to its own file, which we copy to our output. The file, unlike a
         // pipe, keeps the replica running if we die.
         // shortcut: logs are never rotated and are kept twice (here and in up.log); cap them when they fill a disk.
+        let mut log_from = None;
         let follower = if io::stdout().is_terminal() {
             None
         } else {
@@ -433,7 +461,8 @@ impl Ctl {
             fs::create_dir_all(path.parent().unwrap())?;
             let out = fs::OpenOptions::new().create(true).append(true).open(&path)?;
             let mut log = fs::File::open(&path)?;
-            log.seek(SeekFrom::End(0))?; // a predecessor's output was copied already
+            let end = log.seek(SeekFrom::End(0))?; // a predecessor's output was copied already
+            log_from = Some((path, end));
             cmd.stdout(out.try_clone()?).stderr(out);
             Some(log)
         };
@@ -471,6 +500,7 @@ impl Ctl {
             stopping: None,
             termed: false,
             cgroup,
+            log: log_from,
         });
         Ok(())
     }
@@ -510,6 +540,7 @@ impl Ctl {
                     cgroup: r.cgroup.clone(),
                 })
                 .collect(),
+            failing: self.svcs.iter().filter_map(|(n, s)| Some((n.clone(), s.failing()?))).collect(),
         };
         let dir = state_dir(&self.project);
         let tmp = dir.join("state.json.tmp");
@@ -552,6 +583,16 @@ impl Ctl {
             let _ = fs::remove_dir(cg);
         }
     }
+}
+
+/// The last line with text that a replica printed to its log, from byte `from` on, without control characters.
+fn last_line(log: &Path, from: u64) -> String {
+    if fs::metadata(log).map_or(0, |m| m.len()) <= from {
+        return String::new();
+    }
+    let text = tail(log, 5).unwrap_or_default();
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    line.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
 /// `forge run` for one replica: `net` args, ports published on `publish`, in its own process group

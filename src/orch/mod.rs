@@ -2,6 +2,7 @@
 //! work from other shells through the state file it keeps in `$XDG_DATA_HOME/forge/orch/<project>/`.
 
 mod agent;
+mod check;
 pub mod cluster;
 mod detach;
 mod health;
@@ -35,6 +36,40 @@ struct State {
     /// service -> (wanted replicas, spec hash)
     desired: BTreeMap<String, (u32, String)>,
     replicas: Vec<ReplicaState>,
+    /// Services whose replicas keep ending, until they run well again.
+    #[serde(default)]
+    failing: BTreeMap<String, Failing>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Failing {
+    /// Failures in a row.
+    count: u32,
+    /// How the last replica ended.
+    reason: String,
+    /// The last line it printed, if it printed any.
+    output: String,
+    /// Unix time of the next start.
+    retry_at: u64,
+}
+
+/// So many failures in a row are a crash loop: waiting alone probably won't help.
+const CRASH_LOOP: u32 = 5;
+
+impl Failing {
+    fn is_loop(&self) -> bool {
+        self.count >= CRASH_LOOP
+    }
+
+    fn describe(&self) -> String {
+        let what = if self.is_loop() { "crash loop" } else { "failing" };
+        let output = if self.output.is_empty() { String::new() } else { format!(", last output: {}", self.output) };
+        format!("{what}: failed {}x in a row, last: {}{output}", self.count, self.reason)
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,6 +156,13 @@ pub fn ps(file: &Path) -> Result<()> {
         let old = if old { " (old)" } else { "" };
         println!("{:<12} {want:>4} {:<14} {:>8} {state:<10} {:<18} {}", r.service, r.name, r.pid, format!("{}{old}", r.spec), r.ports.join(","));
     }
+    for (service, f) in &st.failing {
+        let next = match f.retry_at.saturating_sub(unix_now()) {
+            0 => String::new(),
+            s => format!("; next start in {s}s"),
+        };
+        println!("{service}: {}{next}", f.describe());
+    }
     Ok(())
 }
 
@@ -160,7 +202,9 @@ fn project_json(project: &str, st: &State) -> serde_json::Value {
         })
         .collect();
     let services: BTreeMap<&String, u32> = st.desired.iter().map(|(n, d)| (n, d.0)).collect();
-    json!({"project": project, "file": st.file, "running": alive(st.controller, "up"), "services": services, "replicas": replicas})
+    let failing: BTreeMap<_, _> =
+        st.failing.iter().map(|(n, f)| (n, json!({"loop": f.is_loop(), "count": f.count, "reason": f.reason, "output": f.output, "retry_at": f.retry_at}))).collect();
+    json!({"project": project, "file": st.file, "running": alive(st.controller, "up"), "services": services, "replicas": replicas, "failing": failing})
 }
 
 pub fn down(file: &Path, volumes: bool) -> Result<()> {

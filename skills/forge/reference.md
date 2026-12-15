@@ -73,6 +73,7 @@ shared HTTP cache in the bazel-remote layout.
 ## Dockerfile
 
 `forge build DIR` uses, in this order: `DIR/forge.build.toml`, `DIR/Dockerfile`, detected languages.
+`--target` picks the stage to build, by its `AS` name or number from 0; the default is the last.
 The image is named with `-t`, else `localhost/<dir>-<hash>:<id>` (the two newest of those are kept).
 
 Supported: `FROM` (`AS`, `scratch`, an earlier stage, `--platform` of this machine), `RUN`

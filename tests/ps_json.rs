@@ -26,7 +26,8 @@ fn lists_projects_as_json() {
         fs::write(dir.join("state.json"), state.to_string()).unwrap();
     };
     let replicas = json!([replica("api-1", pid, "new"), replica("api-2", pid, "old"), replica("api-3", pid, "new")]);
-    write("demo", json!({"controller": pid, "file": "/abs/forge.toml", "desired": {"api": [2, "new"]}, "replicas": replicas}));
+    write("demo", json!({"controller": pid, "file": "/abs/forge.toml", "desired": {"api": [2, "new"]}, "replicas": replicas,
+        "failing": {"api": {"count": 5, "reason": "crashed, exit status: 1", "output": "no DB", "retry_at": 5}}}));
     write("gone", json!({"controller": u32::MAX, "file": "/gone/forge.toml", "desired": {}, "replicas": []}));
     fs::create_dir_all(data.join("forge/orch/log-only")).unwrap(); // no state.json: not listed
     let got = list();
@@ -38,8 +39,9 @@ fn lists_projects_as_json() {
         got,
         json!([
             {"project": "demo", "file": "/abs/forge.toml", "running": true, "created": false, "services": {"api": 2},
-             "replicas": [row("api-1", "healthy", false), row("api-2", "healthy", true), row("api-3", "dead", false)]},
-            {"project": "gone", "file": "/gone/forge.toml", "running": false, "created": false, "services": {}, "replicas": []},
+             "replicas": [row("api-1", "healthy", false), row("api-2", "healthy", true), row("api-3", "dead", false)],
+             "failing": {"api": {"loop": true, "count": 5, "reason": "crashed, exit status: 1", "output": "no DB", "retry_at": 5}}},
+            {"project": "gone", "file": "/gone/forge.toml", "running": false, "created": false, "services": {}, "replicas": [], "failing": {}},
         ])
     );
     assert!(!ps(&["--json", "-f", "forge.toml"]).status.success());

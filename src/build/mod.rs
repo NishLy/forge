@@ -116,21 +116,35 @@ fn uses_dockerfile(root: &Path) -> bool {
     !root.join("forge.build.toml").is_file() && root.join("Dockerfile").is_file()
 }
 
-/// The `forge build` command. `tag`, `no_cache` and `build_args` are for a Dockerfile, the others for steps.
+/// The options of `forge build` that are for a Dockerfile.
+#[derive(Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct DockerArgs {
+    /// Name of the image; by default one derived from the directory and the content.
+    pub tag: Option<String>,
+    /// Stage to build, by name or number, instead of the last.
+    pub target: Option<String>,
+    /// Run every step again, with empty compiler caches.
+    pub no_cache: bool,
+    /// `NAME=VALUE` for the file's `ARG`s.
+    pub args: Vec<String>,
+}
+
+/// The `forge build` command. `docker` is for a Dockerfile, the others for steps.
 /// `remote_exec` is also the remote cache, since the worker stores its results there.
-pub fn run(dir: &Path, jobs: Option<usize>, remote_cache: Option<String>, remote_exec: Option<String>, tag: Option<String>, no_cache: bool, build_args: Vec<String>) -> Result<()> {
+pub fn run(dir: &Path, jobs: Option<usize>, remote_cache: Option<String>, remote_exec: Option<String>, docker: DockerArgs) -> Result<()> {
     let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
     if uses_dockerfile(&root) {
         if jobs.is_some() || remote_cache.is_some() || remote_exec.is_some() {
             bail!("--jobs, --remote-cache and --remote-exec don't work with a Dockerfile");
         }
         #[cfg(target_os = "linux")]
-        return layers::build(&root, &layers::Options { tag, no_cache, args: build_args }).map(|(image, _)| println!("image {image}"));
+        return layers::build(&root, &docker).map(|(image, _)| println!("image {image}"));
         #[cfg(not(target_os = "linux"))]
         bail!("building a Dockerfile is Linux only for now");
     }
-    if tag.is_some() || no_cache || !build_args.is_empty() {
-        bail!("--tag, --no-cache and --build-arg are for a Dockerfile, which {} is not built from", root.display());
+    if docker.tag.is_some() || docker.target.is_some() || docker.no_cache || !docker.args.is_empty() {
+        bail!("--tag, --target, --no-cache and --build-arg are for a Dockerfile, which {} is not built from", root.display());
     }
     let steps = load(&root)?;
     let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()));
@@ -152,7 +166,7 @@ pub fn service(dir: &Path) -> Result<(String, String)> {
     let root = std::fs::canonicalize(dir).with_context(|| format!("build dir {}", dir.display()))?;
     #[cfg(target_os = "linux")]
     if uses_dockerfile(&root) {
-        return layers::build(&root, &layers::Options::default());
+        return layers::build(&root, &DockerArgs::default());
     }
     let steps = load(&root)?;
     let jobs = thread::available_parallelism().map_or(1, |n| n.get());

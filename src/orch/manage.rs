@@ -1,5 +1,6 @@
 //! Changing a running project (scale, restart) and single-image projects made by `forge create`.
 
+use super::check::Runs;
 use super::{alive, named_volume, project, read_state, state_dir, wait_gone};
 use crate::config::Config;
 use crate::image::data_dir;
@@ -86,6 +87,11 @@ pub fn create(name: &str, app: &App) -> Result<PathBuf> {
         bail!("a project named {name} already exists");
     }
     let text = services_file(name, app)?;
+    let runs = Runs::new(Path::new("/"), &app.image, &app.cmd, app.env.clone())?;
+    runs.check(Path::new("/"), &app.volumes).map_err(|e| anyhow::anyhow!("{e:#}"))?; // on one line, for the app's form
+    if let Some(program) = runs.needs_terminal() {
+        bail!("command {program:?} alone waits for someone to type, but a service has no terminal, so it would end at once; give a command that keeps running, such as `{program} FILE`");
+    }
     fs::create_dir_all(file.parent().unwrap())?;
     fs::write(&file, text)?;
     Ok(file)

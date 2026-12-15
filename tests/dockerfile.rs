@@ -50,6 +50,15 @@ fn reuses_layers_and_skips_unneeded_stages() {
     assert!(out.contains("4 steps: 4 built, 0 cached"), "{out}");
     assert!(forge(&data, &["run", "app"]).1.starts_with("tool\ntwo") && !forge(&data, &["run", "app"]).1.contains("twotwo"));
 
+    // A stage by name or number, without the ones after it.
+    for t in ["BUILD", "0"] {
+        let (ok, out) = forge(&data, &["build", "-t", "tool", "--target", t, proj.to_str().unwrap()]);
+        assert!(ok && out.contains("3 steps: 0 built, 3 cached"), "{out}");
+    }
+    assert_eq!(forge(&data, &["run", "tool", "--", "cat", "/src/in"]).1, "two");
+    let (ok, out) = build(&["--target", "nope"]);
+    assert!(!ok && out.contains("named: build, broken"), "{out}");
+
     let (ok, out) = forge(&data, &["cache", "prune"]);
     assert!(ok, "{out}");
     assert!(forge(&data, &["run", "app"]).0, "the image outlives the cache");

@@ -64,14 +64,15 @@ static TOOLS: &[Tool] = &[
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
             "dir": {"type": "string", "description": "Project directory (default: the server's working directory)."},
             "jobs": {"type": "integer", "minimum": 1, "maximum": 1024, "description": "Steps to run at once (default: CPU count)."},
+            "target": {"type": "string", "description": "Dockerfile only: build this stage (its AS name or number from 0), not the last."},
             "remote_cache": {"type": "string", "description": "Shared HTTP cache URL (bazel-remote layout), e.g. http://cache:8080."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds (default 1800)."}}}"#,
         call: build_tool,
     },
     Tool {
         name: "forge_up",
-        description: "Start the services of a forge.toml in the background (`forge up`), wait until every replica is healthy \
-                      or the timeout passes, and return `forge ps` plus the log tail. The project keeps running after this \
+        description: "Start the services of a forge.toml in the background (`forge up`), wait until every replica is healthy, \
+                      one keeps crashing or the timeout passes, and return `forge ps` plus the log tail. The project keeps running after this \
                       returns; stop it with forge_down. Read later logs with forge_logs.",
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
             "file": {"type": "string", "description": "Path to the services file (default forge.toml in the server's working directory)."},
@@ -303,6 +304,9 @@ fn build_tool(a: &Args) -> Result<Reply> {
         }
         argv.push(format!("--remote-cache={url}"));
     }
+    if let Some(stage) = opt_str(a, "target")? {
+        argv.push(format!("--target={stage}"));
+    }
     run(&argv, timeout(a, 1800)?)
 }
 
@@ -320,8 +324,13 @@ fn up_tool(a: &Args) -> Result<Reply> {
         }
         let (_, ps) = forge(&["ps".into(), format!("--file={}", file.display())], Duration::from_secs(10))?;
         let ready = ready(&cfg, &ps);
-        if ready || Instant::now() > deadline {
-            let note = if ready { "" } else { "\nnot all replicas healthy yet; the project is still running (forge_down stops it)" };
+        let looping = ps.contains(": crash loop: ");
+        if ready || looping || Instant::now() > deadline {
+            let note = if ready {
+                ""
+            } else if looping {
+                "\na service keeps failing to run; forge keeps retrying it. Fix its command, volumes or env in forge.toml: saving the file restarts it"
+            } else { "\nnot all replicas healthy yet; the project is still running (forge_down stops it)" };
             return Ok((format!("{ps}{note}\n--- log tail ---\n{}", tail(&log, 30)?), !ready));
         }
         thread::sleep(Duration::from_secs(1));

@@ -83,7 +83,8 @@ async fn restart(file: String, replica: String, console: Channel<String>) -> Rep
 
 /// `forge create`: a project that runs one image. Returns its services file.
 #[tauri::command]
-async fn create(name: String, image: String, ports: Vec<String>, volumes: Vec<String>, env: Vec<String>, cmd: Vec<String>) -> Reply {
+#[allow(clippy::too_many_arguments)] // the form's fields
+async fn create(name: String, image: String, ports: Vec<String>, volumes: Vec<String>, env: Vec<String>, cmd: Vec<String>, console: Channel<String>) -> Reply {
     let mut a = vec!["create".to_string()];
     a.extend(ports.iter().map(|v| arg("publish", v)));
     a.extend(volumes.iter().map(|v| arg("volume", v)));
@@ -93,7 +94,7 @@ async fn create(name: String, image: String, ports: Vec<String>, volumes: Vec<St
     }
     a.extend([name, image, "--".into()]);
     a.extend(cmd);
-    Ok(forge(a).await?.trim().to_string())
+    Ok(act(a, console).await?.trim().to_string()) // it may pull the image first
 }
 
 #[tauri::command]
@@ -120,12 +121,13 @@ async fn images() -> Reply {
 
 /// `forge build` of a Dockerfile's folder. Everything it prints goes to the console, with its steps' output.
 #[tauri::command]
-async fn build(dir: PathBuf, image: String, args: Vec<String>, fresh: bool, console: Channel<String>) -> Reply {
+async fn build(dir: PathBuf, image: String, stage: String, args: Vec<String>, fresh: bool, console: Channel<String>) -> Reply {
     if !dir.is_absolute() {
         return Err("Give the folder's full path, starting with /.".into());
     }
     let mut a = vec!["build".to_string(), arg("tag", &image)];
     a.extend(args.iter().map(|v| arg("build-arg", v)));
+    a.extend((!stage.is_empty()).then(|| arg("target", &stage)));
     a.extend(fresh.then(|| "--no-cache".into()));
     blocking(move || {
         // One pipe for both, so a step's output stays in order.
