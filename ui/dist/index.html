@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Forge</title>
+<link rel="stylesheet" href="style.css">
+<script src="main.js" defer></script>
+
+<nav aria-label="Projects">
+  <h1>Projects</h1>
+  <ul id="projects"></ul>
+  <button id="add">Add project…</button>
+</nav>
+
+<main>
+  <p id="app-error" class="error" role="alert" hidden></p>
+  <p id="empty" class="muted">Loading…</p>
+  <section id="project" aria-labelledby="name" hidden>
+    <header>
+      <div>
+        <h2 id="name"></h2>
+        <p id="file" class="muted"></p>
+      </div>
+      <button id="start">Start</button>
+      <button id="stop">Stop</button>
+    </header>
+    <p id="error" class="error" role="alert" hidden></p>
+    <p id="no-replicas" class="muted"></p>
+    <div id="replicas" class="scroll" tabindex="0" role="region" aria-label="Replicas">
+      <table>
+        <thead><tr><th scope="col">Service<th scope="col">Replica<th scope="col">State<th scope="col">PID<th scope="col">Ports</thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <h3>Log</h3>
+    <pre id="log" class="scroll" tabindex="0" role="region" aria-label="Log"></pre>
+  </section>
+</main>
+</html>

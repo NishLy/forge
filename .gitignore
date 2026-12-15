@@ -1,2 +1,4 @@
 /target
 /bench/results
+/ui/target
+/ui/gen

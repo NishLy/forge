@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The main window may open the file picker; nothing else.",
+  "windows": ["main"],
+  "permissions": ["dialog:allow-open"]
+}
