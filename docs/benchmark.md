@@ -152,12 +152,18 @@ numbers with the Linux table.
 Windows applies a permission change to every file in a folder, which is why a large folder starts slowly.
 Two runs of the suite 10 minutes apart differed by about 15%.
 
-37 of 40 checks pass, including Ctrl-C, read-only folders, blocked network access and killing forge. The
-three that fail are bugs in forge:
+All 40 checks pass, including Ctrl-C and Ctrl-Break, read-only folders, blocked network access and killing
+forge. The first run found three bugs in how forge grants and removes folder access, fixed since in
+`ac0894e`:
 
-- Ctrl-Break stops the container but leaves its access to the folder behind.
-- 20 containers started at once on the same folder can leave access behind.
-- Two containers with the same name: the first to finish cuts off the other's access.
+- Ctrl-Break stopped the container but left its access to the folder behind.
+- 20 containers started at once on the same folder could leave access behind.
+- Two containers with the same name: the first to finish cut off the other's access.
+
+The table above was measured before the fix. Run in turns with the old version (fixed, old, fixed), the
+fixed one takes 27.0 and 27.1 ms from start to exit, against 25.4 ms.
+
+Not covered: closing the console window, logging off and shutting down Windows while a container runs.
 
 ## What each benchmark does
 
