@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 mod image;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(all(feature = "cri", target_os = "linux"))]
+mod cri;
 mod build;
 mod config;
 mod k8s;
@@ -41,9 +43,10 @@ enum Cmd {
         #[arg(short, long = "env")]
         env: Vec<String>,
         /// Join the project network held by this `fastcon net` pid (used by `dev`/`up`). Linux only.
-        #[arg(long, requires = "ip")]
+        /// Without --ip, share the holder's network namespace itself (like a CRI pod's containers).
+        #[arg(long)]
         net: Option<u32>,
-        /// This container's address on that network.
+        /// This container's address on that network, on its own link.
         #[arg(long, requires = "net")]
         ip: Option<std::net::Ipv4Addr>,
         /// A local rootfs directory, or (Linux) an OCI image reference such as `alpine` or `ghcr.io/org/app:tag`.
@@ -156,6 +159,16 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ClusterCmd,
     },
+    /// Serve the Kubernetes CRI (runtime.v1) over gRPC until killed, for a kubelet or crictl. Linux only.
+    #[cfg(feature = "cri")]
+    Cri {
+        /// Socket to serve on [default: unix:///run/user/$UID/fastcon/cri.sock].
+        #[arg(long, value_name = "unix:///PATH")]
+        listen: Option<String>,
+        /// Internal: run one CRI container from this JSON, as the server's child.
+        #[arg(long, hide = true)]
+        launch: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -215,8 +228,8 @@ pub struct RunSpec {
     pub user: String,
     pub volumes: Vec<Volume>,
     pub ports: Vec<(SocketAddr, u16)>,
-    /// Project network to join: the holder's pid and our address on it.
-    pub net: Option<(u32, std::net::Ipv4Addr)>,
+    /// Project network to join: the holder's pid and our address on it (None: share the holder's netns).
+    pub net: Option<(u32, Option<std::net::Ipv4Addr>)>,
     /// Images run on a throwaway overlay here (upper/work/merged), so the cached image stays clean.
     pub scratch: Option<PathBuf>,
 }
@@ -255,7 +268,7 @@ fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
 
 fn main() -> Result<()> {
     let (name, volumes, publish, env, net, target, cmd) = match Cli::parse().cmd {
-        Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.zip(ip), target, cmd),
+        Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
         Cmd::Up { file } => return orch::up(&file),
         #[cfg(target_os = "linux")]
@@ -308,6 +321,13 @@ fn main() -> Result<()> {
             return dev::run(&file, only.as_deref(), debug.as_deref());
             #[cfg(not(target_os = "linux"))]
             bail!("dev is not supported on this OS yet ({}, {only:?}, {debug:?})", file.display());
+        }
+        #[cfg(feature = "cri")]
+        Cmd::Cri { listen, launch } => {
+            #[cfg(target_os = "linux")]
+            return cri::main(listen, launch);
+            #[cfg(not(target_os = "linux"))]
+            bail!("cri is Linux only ({listen:?}, {launch:?})");
         }
         Cmd::Exec { service, cmd } => {
             #[cfg(target_os = "linux")]

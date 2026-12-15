@@ -192,11 +192,13 @@ pub fn net_holder() -> Result<()> {
 /// Join the holder's user namespace (root there, like every container of the project), get our own
 /// netns and link it to the holder's with a veth pair: a /32 each way, the holder as gateway, so every
 /// packet passes the holder's firewall. Must run before CLONE_NEWPID: `ip` is our child.
-fn join_net(holder: u32, addr: std::net::Ipv4Addr) -> Result<()> {
+/// Without an address, share the holder's netns itself, like the containers of a CRI pod.
+fn join_net(holder: u32, addr: Option<std::net::Ipv4Addr>) -> Result<()> {
     use nix::sched::setns;
     let ns = |kind: &str| fs::File::open(format!("/proc/{holder}/ns/{kind}")).with_context(|| format!("network holder {holder} is gone"));
     let (user, net) = (ns("user")?, ns("net")?);
     setns(&user, CloneFlags::CLONE_NEWUSER).context("join the network's user namespace")?;
+    let Some(addr) = addr else { return setns(&net, CloneFlags::CLONE_NEWNET).context("join the network namespace") };
     unshare(CloneFlags::CLONE_NEWNET).context("unshare net")?;
     // The holder's firewall knows each container by this name: `fc` + our pid.
     let peer = format!("fc{}", nix::unistd::getpid());
