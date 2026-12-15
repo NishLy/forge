@@ -1,0 +1,20 @@
+<!-- Source of icon.png; regenerate with: rsvg-convert -w 256 icon.svg -o icon.png (Tauri embeds it uncompressed, so keep it small) -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#2c3550"/><stop offset="1" stop-color="#141824"/></linearGradient>
+    <!-- a container, from the centre of its top face -->
+    <g id="blue">
+      <path fill="#dbe8ff" d="M0-48L84 0L0 48L-84 0Z"/>
+      <path fill="#a9c8ff" d="M-84 0L0 48V144L-84 96Z"/>
+      <path fill="#7ba8f7" d="M84 0L0 48V144L84 96Z"/>
+    </g>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <use xlink:href="#blue" x="172" y="280"/>
+  <use xlink:href="#blue" x="340" y="280"/>
+  <g transform="translate(256 136)">
+    <path fill="#ffd27a" d="M0-48L84 0L0 48L-84 0Z"/>
+    <path fill="#ff9a3c" d="M-84 0L0 48V144L-84 96Z"/>
+    <path fill="#ee5f1f" d="M84 0L0 48V144L84 96Z"/>
+  </g>
+</svg>
