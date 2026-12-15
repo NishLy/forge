@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
 
 pub mod push;
 
@@ -100,10 +101,11 @@ impl Registry {
 
     /// One request, logging in and retrying once if the registry answers 401.
     fn send(&mut self, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<ureq::http::Response<ureq::Body>> {
-        let resp = self.send_once(method, url, headers, body)?;
+        let mut resp = self.send_once(method, url, headers, body)?;
         if resp.status() != 401 || self.auth.is_some() {
             return Ok(resp);
         }
+        let _ = resp.body_mut().with_config().limit(4096).read_to_string(); // an unread body costs the retry a new connection
         self.login(&resp)?;
         self.send_once(method, url, headers, body)
     }
@@ -276,22 +278,29 @@ fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
         fs::write(tmp.join("config.json"), serde_json::to_vec(&config)?)?;
 
         let layers = manifest["layers"].as_array().context("manifest without layers")?;
-        for (i, layer) in layers.iter().enumerate() {
-            let digest = layer["digest"].as_str().context("layer without digest")?;
+        let mut jobs = Vec::new();
+        for layer in layers {
+            let digest = layer["digest"].as_str().context("layer without digest")?.to_string();
             let media = layer["mediaType"].as_str().unwrap_or("");
-            eprintln!("  layer {}/{} {digest}", i + 1, layers.len());
-            let mut blob = tempfile_in(&tmp)?;
-            let mut hasher = Sha256::new();
-            let mut body = reg.get(&format!("blobs/{digest}"), "*/*")?;
-            io::copy(&mut body.body_mut().as_reader(), &mut HashWriter(&mut blob, &mut hasher))?;
-            verify(digest, &hasher.finalize())?;
             let gzip = if media.ends_with("gzip") {
                 true
-            } else if media.ends_with(".tar") || media.ends_with("tar") {
+            } else if media.ends_with("tar") {
                 false
             } else {
                 bail!("unsupported layer type {media}");
             };
+            // Opened here, not by the downloads: they all use the same temporary name.
+            jobs.push((digest, gzip, tempfile_in(&tmp)?));
+        }
+        let blobs = download(reg, jobs);
+        // Layers arrive in any order but must be applied in manifest order.
+        let mut ready: Vec<_> = layers.iter().map(|_| None).collect();
+        for next in 0..ready.len() {
+            while ready[next].is_none() {
+                let (i, blob) = blobs.recv().context("layer download stopped")?;
+                ready[i] = Some(blob?);
+            }
+            let (digest, gzip, mut blob) = ready[next].take().unwrap();
             apply_layer(&rootfs, &mut blob, gzip, owners).with_context(|| format!("unpack {digest}"))?;
         }
         Ok(())
@@ -303,6 +312,44 @@ fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
     let _ = fs::remove_dir_all(dest);
     fs::rename(&tmp, dest)?;
     Ok(())
+}
+
+/// Layers downloaded at once, as docker does.
+const DOWNLOADS: usize = 3;
+
+/// A layer's digest, whether it is gzipped, and the file its blob goes into.
+type Layer = (String, bool, File);
+
+/// Download and verify `layers` in the background; each arrives with its index once complete.
+/// Not joined, so a failed pull doesn't wait for the other downloads: they stop at their next send.
+fn download(reg: Registry, layers: Vec<Layer>) -> mpsc::Receiver<(usize, Result<Layer>)> {
+    let (tx, rx) = mpsc::channel();
+    let total = layers.len();
+    let reg = Arc::new(reg);
+    let queue = Arc::new(Mutex::new(layers.into_iter().enumerate()));
+    for _ in 0..DOWNLOADS.min(total) {
+        let (tx, reg, queue) = (tx.clone(), reg.clone(), queue.clone());
+        std::thread::spawn(move || {
+            loop {
+                let Some((i, (digest, gzip, mut blob))) = queue.lock().unwrap().next() else { break };
+                eprintln!("  layer {}/{total} {digest}", i + 1);
+                let result = fetch(&reg, &digest, &mut blob).map(|()| (digest, gzip, blob));
+                if tx.send((i, result)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    rx
+}
+
+/// One blob into `out`, digest checked. The manifest and config requests have already logged in.
+fn fetch(reg: &Registry, digest: &str, out: &mut File) -> Result<()> {
+    let url = reg.url(&format!("blobs/{digest}"));
+    let mut body = expect(reg.send_once("GET", &url, &[("Accept", "*/*")], &[])?, 200, &format!("GET {url}"))?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut body.body_mut().as_reader(), &mut HashWriter(out, &mut hasher)).with_context(|| format!("GET {url}"))?;
+    verify(digest, &hasher.finalize())
 }
 
 /// This machine's architecture as OCI names it.
@@ -489,6 +536,77 @@ mod tests {
         let mut l3 = layer(&blobs, |b| file(b, "link/.wh.layer0.tar", b""));
         assert!(apply_layer(&root, &mut l3, false, false).is_err());
         assert!(blobs.join("layer0.tar").exists());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Pull three layers that overwrite the same file from a fake registry; the first is served last.
+    fn pull_fake(name: &str, corrupt: bool) -> (Result<()>, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("forge-pull-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("blobs")).unwrap();
+        let sha = |b: &[u8]| format!("sha256:{}", Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let mut blobs: Vec<Vec<u8>> = ["1", "2", "3"]
+            .iter()
+            .map(|v| {
+                let mut data = Vec::new();
+                layer(&tmp.join("blobs"), |b| file(b, "version", v.as_bytes())).read_to_end(&mut data).unwrap();
+                data
+            })
+            .collect();
+        let config = b"{}".to_vec();
+        let layers: Vec<Value> = blobs
+            .iter()
+            .map(|b| serde_json::json!({"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": sha(b)}))
+            .collect();
+        let manifest = serde_json::json!({"config": {"digest": sha(&config)}, "layers": layers}).to_string().into_bytes();
+        let mut replies = vec![("/manifests/v1".to_string(), manifest), (sha(&config), config)];
+        replies.extend(blobs.iter().map(|b| (sha(b), b.clone())));
+        if corrupt {
+            blobs[1][600] ^= 1; // still a readable tar: only the digest gives it away
+            replies[3].1 = blobs[1].clone();
+        }
+
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let serving = server.clone();
+        let thread = std::thread::spawn(move || {
+            let mut first = None;
+            let mut layers = 0;
+            for req in serving.incoming_requests() {
+                let i = replies.iter().position(|(path, _)| req.url().ends_with(path.as_str())).unwrap();
+                let body = tiny_http::Response::from_data(replies[i].1.clone());
+                layers += usize::from(i >= 2);
+                if i == 2 {
+                    first = Some((req, body)); // answered only once the other two layers have been
+                } else {
+                    req.respond(body).unwrap();
+                }
+                if layers == 3 && let Some((req, body)) = first.take() {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let _ = req.respond(body);
+                }
+            }
+        });
+        let result = pull(&format!("127.0.0.1:{port}/app:v1"), &tmp.join("image"), false);
+        server.unblock();
+        thread.join().unwrap();
+        (result, tmp)
+    }
+
+    #[test]
+    fn layers_downloaded_out_of_order_are_unpacked_in_order() {
+        let (result, tmp) = pull_fake("order", false);
+        result.unwrap();
+        assert_eq!(fs::read(tmp.join("image/rootfs/version")).unwrap(), b"3");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_layer_fails_the_pull_and_leaves_nothing() {
+        let (result, tmp) = pull_fake("corrupt", true);
+        assert!(format!("{:#}", result.unwrap_err()).contains("digest mismatch"));
+        let left: Vec<_> = fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["blobs"]);
         fs::remove_dir_all(tmp).unwrap();
     }
 }
