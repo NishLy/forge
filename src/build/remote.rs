@@ -1,4 +1,6 @@
 //! HTTP remote cache in the bazel-remote layout: `GET`/`PUT {url}/cas/<sha256>` and `{url}/ac/<key>`.
+//! With `--remote-exec`, `POST {url}/exec` runs a step on the server (see `server.rs`).
+//! A bearer token, if the server wants one, comes from `FASTCON_REMOTE_TOKEN`.
 //! Every failure is a warning: the build falls back to local work and stops using the remote.
 
 use anyhow::Result;
@@ -7,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Remote {
     base: String,
     dead: AtomicBool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    token: Option<String>,
     #[cfg(target_os = "linux")]
     agent: ureq::Agent,
 }
@@ -16,6 +20,7 @@ impl Remote {
         Remote {
             base: url.trim_end_matches('/').to_string(),
             dead: AtomicBool::new(false),
+            token: std::env::var("FASTCON_REMOTE_TOKEN").ok().filter(|t| !t.is_empty()),
             #[cfg(target_os = "linux")]
             agent: ureq::Agent::config_builder()
                 .http_status_as_error(false)
@@ -38,6 +43,23 @@ impl Remote {
         !self.dead.load(Ordering::Relaxed) && self.send(path, body).map(|_| true).unwrap_or_else(|e| self.fail(e))
     }
 
+    /// true if the remote has it (HEAD); false on a miss or any error.
+    pub fn has(&self, path: &str) -> bool {
+        !self.dead.load(Ordering::Relaxed) && self.head(path).unwrap_or_else(|e| self.fail(e))
+    }
+
+    /// Run an action on the remote worker. Ok(false) = the worker is unreachable (warned once); Err = the step failed there.
+    pub fn exec(&self, action: &[u8]) -> Result<bool> {
+        if self.dead.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        match self.post("exec", action) {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(msg)) => anyhow::bail!("on the remote worker: {msg}"),
+            Err(e) => Ok(self.fail(e)),
+        }
+    }
+
     fn fail<T: Default>(&self, e: anyhow::Error) -> T {
         // One warning, then stop paying timeouts for a remote that is down.
         if !self.dead.swap(true, Ordering::Relaxed) {
@@ -47,9 +69,17 @@ impl Remote {
     }
 
     #[cfg(target_os = "linux")]
+    fn auth<B>(&self, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        match &self.token {
+            Some(t) => req.header("Authorization", format!("Bearer {t}")),
+            None => req,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let url = format!("{}/{path}", self.base);
-        let mut resp = self.agent.get(&url).call()?;
+        let mut resp = self.auth(self.agent.get(&url)).call()?;
         match resp.status().as_u16() {
             200 => Ok(Some(resp.body_mut().with_config().limit(u64::MAX).read_to_vec()?)),
             404 => Ok(None),
@@ -60,9 +90,33 @@ impl Remote {
     #[cfg(target_os = "linux")]
     fn send(&self, path: &str, body: &[u8]) -> Result<()> {
         let url = format!("{}/{path}", self.base);
-        let s = self.agent.put(&url).send(body)?.status().as_u16();
+        let s = self.auth(self.agent.put(&url)).send(body)?.status().as_u16();
         anyhow::ensure!((200..300).contains(&s), "PUT {url}: HTTP {s}");
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn head(&self, path: &str) -> Result<bool> {
+        let url = format!("{}/{path}", self.base);
+        match self.auth(self.agent.head(&url)).call()?.status().as_u16() {
+            200 => Ok(true),
+            404 => Ok(false),
+            s => anyhow::bail!("HEAD {url}: HTTP {s}"),
+        }
+    }
+
+    /// Outer Err = transport or server trouble; inner Err = the step's own failure (HTTP 422).
+    #[cfg(target_os = "linux")]
+    fn post(&self, path: &str, body: &[u8]) -> Result<Result<(), String>> {
+        let url = format!("{}/{path}", self.base);
+        // A step can run far longer than the 30s a cache transfer gets.
+        let req = self.auth(self.agent.post(&url)).config().timeout_global(None).build();
+        let mut resp = req.send(body)?;
+        match resp.status().as_u16() {
+            200 => Ok(Ok(())),
+            422 => Ok(Err(resp.body_mut().read_to_string()?)),
+            s => anyhow::bail!("POST {url}: HTTP {s}: {}", resp.body_mut().read_to_string().unwrap_or_default()),
+        }
     }
 
     // shortcut: ureq's TLS stack needs a C cross-compiler for the Windows target, so the remote cache is Linux only; upgrade by vendoring a plain-HTTP client or moving ureq to common deps.
@@ -74,5 +128,15 @@ impl Remote {
     #[cfg(not(target_os = "linux"))]
     fn send(&self, _path: &str, _body: &[u8]) -> Result<()> {
         anyhow::bail!("remote cache is Linux only for now")
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn head(&self, _path: &str) -> Result<bool> {
+        anyhow::bail!("remote cache is Linux only for now")
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn post(&self, _path: &str, _body: &[u8]) -> Result<Result<(), String>> {
+        anyhow::bail!("remote execution is Linux only for now")
     }
 }
