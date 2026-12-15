@@ -9,15 +9,36 @@ clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+tiny_http = "0.12"
 toml = "1.2.3"
 
+# Optional CRI gRPC server (`fastcon cri`); keeps tokio/tonic out of the default build.
+tonic = { version = "0.14", optional = true }
+tonic-prost = { version = "0.14", optional = true }
+prost = { version = "0.14", optional = true }
+tokio = { version = "1", features = ["rt", "net", "process", "io-util", "time", "macros"], optional = true }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
+# Only the CRI integration test's client uses these two; tonic already depends on them.
+hyper-util = { version = "0.1", optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+
+[build-dependencies]
+protox = { version = "0.10", optional = true }
+tonic-prost-build = { version = "0.14", default-features = false, features = ["transport"], optional = true }
+
+[features]
+cri = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:tokio", "dep:tokio-stream", "dep:hyper-util", "dep:tower", "dep:protox", "dep:tonic-prost-build"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
+base64 = "0.23"
 flate2 = "1.1.11"
 libc = "0.2.191"
 notify = { version = "8.2", default-features = false }
 nix = { version = "0.32.0", features = ["sched", "mount", "process", "signal", "hostname", "fs", "user", "socket", "uio", "net", "event"] }
 tar = "0.4.47"
+tiny_http = "0.12.0"
 ureq = "3.6.0"
+yaml_serde = "0.10"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Isolation", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading"] }

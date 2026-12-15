@@ -1,0 +1,32 @@
+# fastcon cluster sample: `fastcon cluster up --nodes nodes.toml` spreads these over node agents.
+# Run ./test.sh to start 3 local agents and check placement, failover and recovery end to end.
+
+# A replica per node at most is preferred; this one also keeps its data in a per-node named volume.
+[services.store]
+image = "redis:alpine"
+volumes = ["store:/data"]
+health = { cmd = ["redis-cli", "ping"], interval_secs = 1, retries = 3 }
+
+# Three replicas behind one port that the controller load-balances; each answers with its name.
+# No health cmd: healthy once port 8000 accepts.
+[services.greet]
+image = "python:3-alpine"
+cmd = ["python3", "-c", '''
+import http.server, os, socket
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = f"{os.environ['GREETING']} from {socket.gethostname()}\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer(("", 8000), H).serve_forever()
+''']
+ports = ["127.0.0.1:18291:8000"]
+env = { GREETING = "hello" }
+depends_on = ["store"]
+replicas = 3
+cpus = 0.5
+memory_mb = 128

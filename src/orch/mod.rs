@@ -1,6 +1,8 @@
 //! Local orchestration without a daemon: `fastcon up` is the foreground controller; `ps` and `down`
 //! work from other shells through the state file it keeps in `$XDG_DATA_HOME/fastcon/orch/<project>/`.
 
+mod agent;
+pub mod cluster;
 mod health;
 mod net;
 mod plan;
@@ -17,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub use net::{Member, Net, Policy, net_addr};
+pub use agent::agent;
 pub use up::up;
 
 /// What `up` writes after every reconcile pass: the desired state and every replica it owns.
@@ -48,7 +51,7 @@ pub fn project(file: &Path) -> Result<(PathBuf, String)> {
     Ok((dir, name.unwrap_or_else(|| "root".into())))
 }
 
-fn state_dir(project: &str) -> PathBuf {
+pub fn state_dir(project: &str) -> PathBuf {
     data_dir().join("orch").join(project)
 }
 
@@ -79,7 +82,7 @@ pub fn volume_arg(project: &str, v: &str) -> Result<String> {
     })
 }
 
-fn named_volume(v: &str) -> Result<Option<(&str, &str)>> {
+pub fn named_volume(v: &str) -> Result<Option<(&str, &str)>> {
     let Some((src, rest)) = v.split_once(':') else { return Ok(None) };
     if src.contains('/') || src == "." || src == ".." {
         return Ok(None);

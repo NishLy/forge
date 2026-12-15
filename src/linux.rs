@@ -94,7 +94,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
 pub fn enter_userns(extra: CloneFlags) -> Result<bool> {
     let (uid, gid) = (getuid(), getgid());
     let user = nix::unistd::User::from_uid(uid).ok().flatten().map(|u| u.name).unwrap_or_default();
-    let ranges = subid_range("/etc/subuid", &user, uid.as_raw()).zip(subid_range("/etc/subgid", &user, gid.as_raw()));
+    let ranges = subid_ranges();
     let flags = CloneFlags::CLONE_NEWUSER | extra;
 
     let Some(((su, sn), (sg, gn))) = ranges else {
@@ -135,6 +135,12 @@ pub fn enter_userns(extra: CloneFlags) -> Result<bool> {
         bail!("newuidmap/newgidmap failed for {user} (ranges {su}+{sn}, {sg}+{gn}){}", userns_hint());
     }
     Ok(true)
+}
+
+/// Our (start, count) ranges in /etc/subuid and /etc/subgid, if both exist.
+pub fn subid_ranges() -> Option<((u32, u32), (u32, u32))> {
+    let user = nix::unistd::User::from_uid(getuid()).ok().flatten().map(|u| u.name).unwrap_or_default();
+    subid_range("/etc/subuid", &user, getuid().as_raw()).zip(subid_range("/etc/subgid", &user, getgid().as_raw()))
 }
 
 /// First `name:start:count` line in /etc/subuid-style files for this user (by name or numeric id).
@@ -191,11 +197,13 @@ pub fn net_holder() -> Result<()> {
 /// Join the holder's user namespace (root there, like every container of the project), get our own
 /// netns and link it to the holder's with a veth pair: a /32 each way, the holder as gateway, so every
 /// packet passes the holder's firewall. Must run before CLONE_NEWPID: `ip` is our child.
-fn join_net(holder: u32, addr: std::net::Ipv4Addr) -> Result<()> {
+/// Without an address, share the holder's netns itself, like the containers of a CRI pod.
+fn join_net(holder: u32, addr: Option<std::net::Ipv4Addr>) -> Result<()> {
     use nix::sched::setns;
     let ns = |kind: &str| fs::File::open(format!("/proc/{holder}/ns/{kind}")).with_context(|| format!("network holder {holder} is gone"));
     let (user, net) = (ns("user")?, ns("net")?);
     setns(&user, CloneFlags::CLONE_NEWUSER).context("join the network's user namespace")?;
+    let Some(addr) = addr else { return setns(&net, CloneFlags::CLONE_NEWNET).context("join the network namespace") };
     unshare(CloneFlags::CLONE_NEWNET).context("unshare net")?;
     // The holder's firewall knows each container by this name: `fc` + our pid.
     let peer = format!("fc{}", nix::unistd::getpid());

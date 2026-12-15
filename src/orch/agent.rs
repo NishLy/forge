@@ -1,0 +1,447 @@
+//! `fastcon agent`: the opt-in node agent that `fastcon cluster up` drives over HTTP+JSON.
+//!
+//! - `GET /node`: name, capacity and current allocations ([`NodeInfo`]).
+//! - `GET /replicas`: every replica with pid, health and published host ports ([`Rep`]).
+//! - `POST /replicas`: start one ([`StartReq`]); the agent picks the host ports.
+//! - `DELETE /replicas/<project>/<name>`: SIGTERM, then SIGKILL after a grace period.
+//!
+//! Every request needs `Authorization: Bearer <token>`. Replicas are `fastcon run` children, probed
+//! and cgroup-limited the way `fastcon up` does it, and listed in `$XDG_DATA_HOME/fastcon/agent/state.json`.
+//!
+//! Restart: replicas run in their own process groups and log to `agent/logs/`, so they outlive the
+//! agent. A restarted agent adopts each listed replica whose pid is still its `fastcon run` (the
+//! [`alive`] check) and drops the rest. Adopted replicas keep their last health and are probed as
+//! before, since a probe needs only the run pid; their exit is seen by polling the pid, as they are
+//! no longer our children. A replica that was stopping is stopped again.
+
+use super::health;
+use super::up::{GRACE, Spec, cgroup, cgroup_parent, probe_for, run_command};
+use super::{alive, named_volume, volume_arg};
+use crate::image::data_dir;
+use anyhow::{Context, Result, anyhow, bail};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HealthReq {
+    /// Run in the container, exit 0 = healthy; None = TCP connect to the first port, or just running.
+    pub cmd: Option<Vec<String>>,
+    pub interval_secs: u64,
+    pub retries: u32,
+}
+
+/// `POST /replicas`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StartReq {
+    pub project: String,
+    pub service: String,
+    pub name: String,
+    /// Spec hash label: a restarted controller adopts replicas whose hash matches.
+    pub spec: String,
+    /// An OCI image reference (no local paths).
+    pub image: String,
+    pub cmd: Vec<String>,
+    /// `KEY=VALUE`.
+    pub env: Vec<String>,
+    /// Named volumes only, `name:/path[:ro]`; each lives on this node, under the agent's data dir.
+    pub volumes: Vec<String>,
+    /// Container ports to publish on the agent's listen address.
+    pub ports: Vec<u16>,
+    /// Requests, checked against the node's capacity; 0 = none (and no cgroup limit).
+    pub cpus: f64,
+    pub memory_mb: u64,
+    pub check: HealthReq,
+}
+
+/// One replica, as `GET /replicas` lists it and the state file keeps it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Rep {
+    #[serde(flatten)]
+    pub req: StartReq,
+    pub pid: u32,
+    /// (container port, host port).
+    pub published: Vec<(u16, u16)>,
+    /// starting | healthy | unhealthy | stopping
+    pub health: String,
+    /// Unix seconds; the start deadline survives an agent restart.
+    pub started: u64,
+    pub cgroup: Option<PathBuf>,
+}
+
+/// `GET /node`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NodeInfo {
+    pub name: String,
+    pub cpus: f64,
+    pub memory_mb: u64,
+    pub used_cpus: f64,
+    pub used_memory_mb: u64,
+    pub replicas: usize,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct AgentState {
+    pid: u32,
+    replicas: Vec<Rep>,
+}
+
+struct Agent {
+    name: String,
+    cpus: f64,
+    memory_mb: u64,
+    token: String,
+    ip: IpAddr,
+    exe: PathBuf,
+    dir: PathBuf,
+    cgroup: Option<(PathBuf, String)>,
+    cg_warned: Mutex<HashSet<&'static str>>,
+    reps: Mutex<Vec<Rep>>,
+    /// One pull at a time: two pulls of an image would share its temp dir.
+    pulls: Mutex<()>,
+}
+
+type Reply = std::result::Result<Value, (u16, String)>;
+
+pub fn agent(listen: SocketAddr, token_file: &Path, name: Option<String>, cpus: Option<f64>, memory_mb: Option<u64>) -> Result<()> {
+    let token = fs::read_to_string(token_file).with_context(|| format!("token file {}", token_file.display()))?.trim().to_string();
+    if token.len() < 16 {
+        bail!("{}: token must be at least 16 characters", token_file.display());
+    }
+    let dir = data_dir().join("agent");
+    fs::create_dir_all(dir.join("logs"))?;
+    let st: AgentState = fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if st.pid != std::process::id() && alive(st.pid, "agent") {
+        bail!("an agent (pid {}) already uses {}", st.pid, dir.display());
+    }
+    let (adopted, gone): (Vec<Rep>, Vec<Rep>) = st.replicas.into_iter().partition(|r| alive(r.pid, &r.req.name));
+    for r in gone.iter().filter_map(|r| r.cgroup.as_ref()) {
+        let _ = fs::remove_dir(r);
+    }
+    // shortcut: plain HTTP, so the token and requests can be read on the wire; keep agents on a trusted network, or add TLS before crossing untrusted links.
+    let server = tiny_http::Server::http(listen).map_err(|e| anyhow!("listen {listen}: {e}"))?;
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
+    let a = Arc::new(Agent {
+        name: name.unwrap_or(host),
+        cpus: cpus.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()) as f64),
+        memory_mb: memory_mb.unwrap_or_else(mem_total_mb),
+        token,
+        ip: listen.ip(),
+        exe: std::env::current_exe()?,
+        dir,
+        cgroup: cgroup_parent(),
+        cg_warned: Mutex::default(),
+        reps: Mutex::new(adopted),
+        pulls: Mutex::default(),
+    });
+    let reps = a.reps.lock().unwrap();
+    a.save(&reps);
+    for r in reps.iter() {
+        println!("fastcon agent: adopted {}/{} (pid {})", r.req.project, r.req.name, r.pid);
+        if r.health == "stopping" {
+            terminate(r.pid, r.req.name.clone());
+        }
+        let (a, p, n) = (a.clone(), r.req.project.clone(), r.req.name.clone());
+        thread::spawn(move || a.monitor(&p, &n));
+    }
+    drop(reps);
+    println!("fastcon agent {}: listening on {listen} ({} cpus, {} MiB)", a.name, a.cpus, a.memory_mb);
+    for req in server.incoming_requests() {
+        let a = a.clone();
+        thread::spawn(move || a.handle(req));
+    }
+    Ok(())
+}
+
+fn mem_total_mb() -> u64 {
+    let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    info.lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).unwrap_or(0) / 1024
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Does `Authorization` carry our bearer token? Constant time in the token's bytes.
+fn authorized(header: Option<&str>, token: &str) -> bool {
+    let Some(got) = header.and_then(|h| h.strip_prefix("Bearer ")) else { return false };
+    // Only the length leaks; the content is compared without an early exit.
+    got.len() == token.len() && std::hint::black_box(got.bytes().zip(token.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
+}
+
+/// A name that is safe as a file name, a cgroup name and a `fastcon run` argument.
+fn valid_name(s: &str) -> bool {
+    (1..=63).contains(&s.len()) && s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+/// Everything that comes from the network, before it reaches a path or an argv.
+fn validate(r: &StartReq) -> std::result::Result<(), String> {
+    for (what, v) in [("project", &r.project), ("service", &r.service), ("name", &r.name)] {
+        if !valid_name(v) {
+            return Err(format!("bad {what} {v:?}"));
+        }
+    }
+    if r.spec.len() != 16 || !r.spec.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("bad spec hash {:?}", r.spec));
+    }
+    // An image reference, never a directory: no leading `/`, `.` or `-`, no `..`.
+    let img = &r.image;
+    if !valid_name(img.split(['/', ':', '@']).next().unwrap_or("")) || img.contains("..") || !img.chars().all(|c| c.is_ascii_alphanumeric() || "_.-/:@".contains(c)) {
+        return Err(format!("bad image {img:?}"));
+    }
+    for v in &r.volumes {
+        if !matches!(named_volume(v), Ok(Some(_))) {
+            return Err(format!("volume {v:?}: only named volumes (name:/path) are allowed"));
+        }
+    }
+    if !r.cpus.is_finite() || r.cpus < 0.0 || r.ports.contains(&0) {
+        return Err("bad cpus or port".into());
+    }
+    Ok(())
+}
+
+impl Agent {
+    fn handle(self: &Arc<Self>, mut req: tiny_http::Request) {
+        let (code, body) = match self.route(&mut req) {
+            Ok(v) => (200, v),
+            Err((code, e)) => (code, json!({ "error": e })),
+        };
+        let header = tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
+        let _ = req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(code).with_header(header));
+    }
+
+    fn route(self: &Arc<Self>, req: &mut tiny_http::Request) -> Reply {
+        let auth = req.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str());
+        if !authorized(auth, &self.token) {
+            return Err((401, "missing or wrong bearer token".into()));
+        }
+        let ser = |v: serde_json::Result<Value>| v.map_err(|e| (500, e.to_string()));
+        let url = req.url().to_string();
+        let parts: Vec<&str> = url.split('/').collect();
+        match (req.method(), &parts[1..]) {
+            (tiny_http::Method::Get, ["node"]) => ser(serde_json::to_value(self.info())),
+            (tiny_http::Method::Get, ["replicas"]) => ser(serde_json::to_value(&*self.reps.lock().unwrap())),
+            (tiny_http::Method::Post, ["replicas"]) => {
+                let mut body = vec![];
+                req.as_reader().take(1 << 20).read_to_end(&mut body).map_err(|e| (400, e.to_string()))?;
+                let r: StartReq = serde_json::from_slice(&body).map_err(|e| (400, e.to_string()))?;
+                let rep = self.start(r)?;
+                ser(serde_json::to_value(rep))
+            }
+            (tiny_http::Method::Delete, ["replicas", project, name]) => self.stop(project, name),
+            _ => Err((404, format!("no route {} {url}", req.method()))),
+        }
+    }
+
+    fn info(&self) -> NodeInfo {
+        let reps = self.reps.lock().unwrap();
+        NodeInfo {
+            name: self.name.clone(),
+            cpus: self.cpus,
+            memory_mb: self.memory_mb,
+            used_cpus: reps.iter().map(|r| r.req.cpus).sum(),
+            used_memory_mb: reps.iter().map(|r| r.req.memory_mb).sum(),
+            replicas: reps.len(),
+        }
+    }
+
+    fn start(self: &Arc<Self>, r: StartReq) -> std::result::Result<Rep, (u16, String)> {
+        validate(&r).map_err(|e| (400, e))?;
+        let fail = |e: anyhow::Error| (500, format!("{e:#}"));
+        let volumes = r.volumes.iter().map(|v| volume_arg(&r.project, v)).collect::<Result<Vec<_>>>().map_err(fail)?;
+        // Pull before taking the replica lock, so listing stays fast during a pull.
+        {
+            let _one = self.pulls.lock().unwrap();
+            crate::image::get(&r.image, false).map_err(fail)?;
+        }
+        let mut reps = self.reps.lock().unwrap();
+        if reps.iter().any(|x| x.req.project == r.project && x.req.name == r.name) {
+            return Err((409, format!("{}/{} exists", r.project, r.name)));
+        }
+        let (cpus, mem) = (reps.iter().map(|x| x.req.cpus).sum::<f64>(), reps.iter().map(|x| x.req.memory_mb).sum::<u64>());
+        if cpus + r.cpus > self.cpus + 1e-9 || mem + r.memory_mb > self.memory_mb {
+            return Err((409, format!("no room: {cpus}/{} cpus, {mem}/{} MiB used", self.cpus, self.memory_mb)));
+        }
+        // shortcut: the port is free when we look but could be taken before the replica binds; the replica then crashes and is rescheduled.
+        let host_ports = r.ports.iter().map(|_| Ok(TcpListener::bind((self.ip, 0))?.local_addr()?.port())).collect::<Result<Vec<u16>>>().map_err(fail)?;
+        let spec = Spec {
+            target: r.image.clone(),
+            build: None,
+            cmd: r.cmd.clone(),
+            env: r.env.clone(),
+            volumes,
+            ports: r.ports.iter().map(|p| ((self.ip, 0).into(), *p)).collect(),
+            cpu_quota: (r.cpus > 0.0).then_some((r.cpus * 100_000.0) as u64),
+            memory_mb: (r.memory_mb > 0).then_some(r.memory_mb),
+        };
+        let cg = cgroup(self.cgroup.as_ref(), &mut self.cg_warned.lock().unwrap(), format!("fastcon-agent-{}-{}", r.project, r.name), &spec);
+        let log = fs::File::create(self.dir.join("logs").join(format!("{}-{}.log", r.project, r.name))).map_err(|e| fail(e.into()))?;
+        let mut cmd = run_command(&self.exe, &spec, &r.name, vec![], (self.ip, &host_ports), cg.as_deref()).map_err(fail)?;
+        cmd.current_dir(&self.dir).stdout(log.try_clone().map_err(|e| fail(e.into()))?).stderr(log);
+        let mut child = cmd.spawn().map_err(|e| fail(e.into()))?;
+        let pid = child.id();
+        thread::spawn(move || child.wait());
+        println!("fastcon agent: {}/{} starting (pid {pid})", r.project, r.name);
+        let rep = Rep { published: r.ports.iter().copied().zip(host_ports).collect(), req: r, pid, health: "starting".into(), started: now_secs(), cgroup: cg };
+        reps.push(rep.clone());
+        self.save(&reps);
+        let (a, p, n) = (self.clone(), rep.req.project.clone(), rep.req.name.clone());
+        thread::spawn(move || a.monitor(&p, &n));
+        Ok(rep)
+    }
+
+    fn stop(&self, project: &str, name: &str) -> Reply {
+        let mut reps = self.reps.lock().unwrap();
+        let r = reps.iter_mut().find(|r| r.req.project == project && r.req.name == name).ok_or((404, format!("no replica {project}/{name}")))?;
+        if r.health != "stopping" {
+            r.health = "stopping".into();
+            terminate(r.pid, r.req.name.clone());
+            self.save(&reps);
+        }
+        Ok(json!({ "stopping": name }))
+    }
+
+    /// Probe one replica until it exits, then forget it.
+    fn monitor(self: Arc<Self>, project: &str, name: &str) {
+        let mut next = Instant::now() + Duration::from_secs(1);
+        let mut fails = 0;
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            let Some(r) = self.reps.lock().unwrap().iter().find(|r| r.req.project == project && r.req.name == name).cloned() else { return };
+            if !alive(r.pid, name) {
+                let mut reps = self.reps.lock().unwrap();
+                reps.retain(|x| !(x.req.project == project && x.req.name == name));
+                self.save(&reps);
+                drop(reps);
+                println!("fastcon agent: {project}/{name} exited");
+                // The container's processes leave the cgroup a moment after `fastcon run`.
+                for _ in 0..20 {
+                    if r.cgroup.as_ref().is_none_or(|c| fs::remove_dir(c).is_ok() || !c.exists()) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+                return;
+            }
+            if r.health == "stopping" || r.health == "unhealthy" || Instant::now() < next {
+                continue;
+            }
+            let h = &r.req.check;
+            let interval = Duration::from_secs(h.interval_secs.max(1));
+            let ok = health::probe(r.pid, &probe_for(h.cmd.as_ref(), r.req.ports.first().copied()), interval);
+            let starting = r.health == "starting";
+            let new = match (starting, ok) {
+                (true, true) => "healthy",
+                // Generous, as in `up`: the first start of an image also sets up its overlay.
+                (true, false) if now_secs() > r.started + 30 + h.interval_secs * u64::from(h.retries) => "unhealthy",
+                (true, false) => "starting",
+                (false, true) => {
+                    fails = 0;
+                    "healthy"
+                }
+                (false, false) => {
+                    fails += 1;
+                    if fails >= h.retries.max(1) { "unhealthy" } else { "healthy" }
+                }
+            };
+            next = Instant::now() + if new == "starting" { Duration::from_secs(1) } else { interval };
+            let mut reps = self.reps.lock().unwrap();
+            if let Some(x) = reps.iter_mut().find(|x| x.req.project == project && x.req.name == name && x.health == r.health)
+                && x.health != new
+            {
+                println!("fastcon agent: {project}/{name} {new}");
+                x.health = new.into();
+                self.save(&reps);
+            }
+        }
+    }
+
+    /// Write then rename, so a restarted agent never reads half a file.
+    fn save(&self, reps: &[Rep]) {
+        let st = AgentState { pid: std::process::id(), replicas: reps.to_vec() };
+        let tmp = self.dir.join("state.json.tmp");
+        let res = serde_json::to_vec_pretty(&st).map_err(std::io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, self.dir.join("state.json")));
+        if let Err(e) = res {
+            eprintln!("fastcon agent: write state: {e}");
+        }
+    }
+}
+
+/// SIGTERM now, SIGKILL after the grace period if it's still the same process.
+fn terminate(pid: u32, name: String) {
+    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+    thread::spawn(move || {
+        let start = Instant::now();
+        while alive(pid, &name) {
+            if start.elapsed() > GRACE {
+                let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                return;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_the_bearer_token() {
+        let t = "0123456789abcdef";
+        assert!(authorized(Some("Bearer 0123456789abcdef"), t));
+        assert!(!authorized(Some("Bearer 0123456789abcdeX"), t));
+        assert!(!authorized(Some("Bearer 0123456789abcde"), t));
+        assert!(!authorized(Some("0123456789abcdef"), t));
+        assert!(!authorized(Some("Basic 0123456789abcdef"), t));
+        assert!(!authorized(None, t));
+    }
+
+    #[test]
+    fn rejects_requests_that_escape() {
+        let ok = StartReq {
+            project: "shop".into(),
+            service: "web".into(),
+            name: "web-1".into(),
+            spec: "00112233aabbccdd".into(),
+            image: "ghcr.io/org/app:1.2@sha256:ab".into(),
+            cmd: vec![],
+            env: vec![],
+            volumes: vec!["data:/data".into()],
+            ports: vec![80],
+            cpus: 0.5,
+            memory_mb: 64,
+            check: HealthReq { cmd: None, interval_secs: 5, retries: 3 },
+        };
+        assert_eq!(validate(&ok), Ok(()));
+        // The listing flattens the request into the replica: no field may collide.
+        let rep = Rep { req: ok.clone(), pid: 7, published: vec![(80, 4000)], health: "healthy".into(), started: 1, cgroup: None };
+        let back: Rep = serde_json::from_str(&serde_json::to_string(&rep).unwrap()).unwrap();
+        assert_eq!((back.req, back.health), (ok.clone(), rep.health));
+        let bad = |f: fn(&mut StartReq)| {
+            let mut r = ok.clone();
+            f(&mut r);
+            validate(&r).is_err()
+        };
+        assert!(bad(|r| r.project = "../x".into()));
+        assert!(bad(|r| r.name = "-x".into()));
+        assert!(bad(|r| r.name = "a/b".into()));
+        assert!(bad(|r| r.image = "/etc".into()));
+        assert!(bad(|r| r.image = "./rootfs".into()));
+        assert!(bad(|r| r.image = "a/../../b".into()));
+        assert!(bad(|r| r.image = "--privileged".into()));
+        assert!(bad(|r| r.volumes = vec!["/etc:/x".into()]));
+        assert!(bad(|r| r.volumes = vec!["..:/x".into()]));
+        assert!(bad(|r| r.spec = "zz".into()));
+        assert!(bad(|r| r.cpus = f64::NAN));
+    }
+}

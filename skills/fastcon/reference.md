@@ -1,0 +1,120 @@
+# fastcon reference
+
+## fastcon.toml
+
+The file has one table per service: `[services.NAME]`. Unknown keys are errors.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `image` | string | — | An OCI image reference, or a local rootfs directory. Set exactly one of `image` and `build`. |
+| `build` | string | — | A directory built with `fastcon build`. The build must produce `DIR/rootfs`, which becomes the container's root. |
+| `cmd` | [string] | image CMD | Replaces the image's CMD. The ENTRYPOINT is kept. |
+| `ports` | [string] | [] | `[IP:]HOST_PORT:CONTAINER_PORT` (TCP). A bare host port listens on all interfaces. In `up`, the controller owns the host port and balances it over the healthy replicas. |
+| `volumes` | [string] | [] | `SRC:/ctr/path[:ro]`. If SRC has no `/` and isn't `.` or `..`, it is a named volume (letters, digits, `._-`). Otherwise it is a host path, relative to the fastcon.toml directory. |
+| `env` | {string = string} | {} | Environment variables, added to the image's. |
+| `depends_on` | [string] | [] | Services that must be healthy before this one starts. Cycles and unknown names are errors. |
+| `replicas` | integer | 1 | Used by `up` only. `dev` runs one container per service. |
+| `watch` | [string] | [] | `dev` only: paths whose changes rebuild (if `build` is set) and restart this service and its dependents. The `build` dir is always watched. `target/`, `.git/` and `node_modules/` are ignored. |
+| `health.cmd` | [string] | — | Runs inside the container. Exit 0 = healthy. |
+| `health.interval_secs` | integer | 5 | Time between checks. |
+| `health.retries` | integer | 3 | Consecutive failures before a replica counts as unhealthy (`up` replaces it). |
+| `cpus` | float > 0 | none | CPU cores per replica. Used by `up` only, and needs cgroup v2 delegation. |
+| `memory_mb` | integer | none | Memory limit per replica in MiB. Used by `up` only, and needs cgroup v2 delegation. |
+| `internet` | bool | true | Outbound internet. `false` keeps the project network and refuses DNS for outside names. |
+| `egress` | [string] | [] (all) | If set, the only outside destinations allowed. Needs `internet = true`. |
+| `ingress` | [string] | [] (all) | If set, the only services whose containers may connect to this one. |
+
+**Health without `health.cmd`.** In `up`, a service with published ports is healthy once something
+accepts connections on its first container port. A service without ports is healthy once it is
+running. `dev` does the same, and waits for the port to hold a connection open. In `up`, a replica that
+isn't healthy within 30s + interval × retries is replaced.
+
+**`egress` entries:**
+- `host[:port]` matches that exact DNS name.
+- `*.domain[:port]` matches subdomains only, not the domain itself.
+- `ip[/prefix][:port]` matches an address or a range, e.g. `10.0.0.0/8` or `0.0.0.0/0:443`.
+
+Leaving the port out allows every port. Name rules match the addresses that DNS returned to that
+container for that name, so the container has to resolve the name through the project's DNS first. A
+hard-coded IP never matches a name rule.
+
+## fastcon.build.toml
+
+Steps are detected from Cargo.toml, package.json, pyproject.toml/requirements.txt and go.mod. A step
+in `fastcon.build.toml` with the same name replaces the detected step; other names add new steps.
+
+```toml
+[build.gen]
+cmd = "./gen.sh > gen/out.txt"          # run with sh -c in the project dir, on the host
+inputs = ["gen.sh", "templates/**/*.tmpl"]   # files, dirs or globs (*, ?, **); they form the cache key
+outputs = ["gen/out.txt"]               # cached and restored on a hit
+[build.app]
+cmd = "make app"
+inputs = ["src/**/*.c", "Makefile"]
+outputs = ["app"]
+deps = ["gen"]                          # steps that run first
+env = { CC = "cc" }
+```
+
+For a `build` service, the steps must produce `rootfs/`. `examples/demo/api/fastcon.build.toml`
+replaces the detected Go step to do that:
+
+```toml
+[build.go]
+cmd = "mkdir -p rootfs && go build -o rootfs/api ."
+inputs = ["go.mod", "*.go"]
+outputs = ["rootfs"]
+env = { CGO_ENABLED = "0" }
+```
+
+The local cache is in `$XDG_DATA_HOME/fastcon/cache`. `--remote-cache URL` reads from and writes to a
+shared HTTP cache in the bazel-remote layout.
+
+## Where things live (`$XDG_DATA_HOME/fastcon`)
+
+| Path | Contents |
+|---|---|
+| `images/<ref>/` | Pulled images: a rootfs and config.json. |
+| `containers/<name>-<pid>/` | The overlay of a running image container, removed when it exits. |
+| `volumes/<project>/<name>/` | Named volumes. |
+| `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `mcp-up.log` holds the log of a project started with `fastcon_up`. |
+| `dev/<svc>.pid` | The pid of a `dev` service, used by `exec`. |
+| `cache/` | The build cache. |
+
+Files under `images`, `containers` and `volumes` can belong to subuids. Delete them with
+`fastcon unshare -- rm -rf PATH`.
+
+## Troubleshooting
+
+**AppArmor blocks user namespaces** (Ubuntu 23.10+, `kernel.apparmor_restrict_unprivileged_userns=1`).
+fastcon's error ends with a hint. The fix is a profile for the fastcon binary (needs root, once; use
+the real path to fastcon):
+
+```sh
+printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile fastcon /path/to/fastcon flags=(unconfined) {\n  userns,\n}\n' \
+  | sudo tee /etc/apparmor.d/fastcon && sudo apparmor_parser -r /etc/apparmor.d/fastcon
+```
+
+**No subuid range.** Without a line for the user in `/etc/subuid` and `/etc/subgid`, plus the setuid
+`newuidmap`/`newgidmap`, fastcon falls back to a single-uid mapping: only uid 0 exists in the
+container. Most images work. An image whose `User` is not root fails, and so does any command that
+switches users. The fix needs root:
+`sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $USER` (and the uidmap package).
+With a range but broken helpers, the error is `newuidmap/newgidmap failed`.
+
+**cgroup limits.** `cpus` and `memory_mb` need a cgroup v2 subtree delegated to the user, with the
+`cpu`/`memory` controllers. Without it, `up` warns once and runs the replicas without limits. Run it
+in a delegated scope: `systemd-run --user --scope -p Delegate=yes fastcon up`.
+
+**Internet path.** `dev`/`up` log `internet via pasta` or `internet via the built-in relay (TCP and DNS
+only)`. With pasta, services without `egress` rules get full IP access. Services with `egress` rules
+always go through the relay, which checks each connection. Without pasta, everything goes through the
+relay: TCP and DNS only, so no UDP (other than DNS) and no ICMP/ping.
+
+**Egress denials.** Each blocked connection is logged as `fastcon: egress denied: SVC -> IP:PORT`.
+Either add a rule, or check that the container resolved the name itself: a rule for `example.com`
+does not cover an IP the app got some other way.
+
+**Stale state.** `project X is already up` means a controller is running: use `fastcon ps`. `replicas
+left from a controller that died` means old replicas are still running: `fastcon down -f FILE` kills
+them and cleans up.

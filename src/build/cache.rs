@@ -24,6 +24,11 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A lowercase sha256 hex digest; also what makes blob and action names safe as file names.
+pub fn is_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// A relative path that stays inside the project (no `..`, no root, no drive prefix).
 pub fn safe_rel(p: &str) -> Result<PathBuf> {
     let path: PathBuf = Path::new(p).components().filter(|c| *c != Component::CurDir).collect();
@@ -123,7 +128,7 @@ fn collect_outputs(root: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> 
     Ok(())
 }
 
-fn is_exec(meta: &fs::Metadata) -> bool {
+pub fn is_exec(meta: &fs::Metadata) -> bool {
     #[cfg(unix)]
     return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
     #[cfg(not(unix))]
@@ -256,6 +261,9 @@ impl Cache {
         for line in manifest.lines() {
             let mut f = line.splitn(3, ' ');
             let (Some(kind), Some(sha), Some(rel)) = (f.next(), f.next(), f.next()) else { bail!("bad manifest line {line:?}") };
+            if !is_digest(sha) {
+                bail!("bad digest in manifest line {line:?}");
+            }
             let relp = safe_rel(rel)?;
             // Guards against a poisoned (remote) manifest writing outside the step's outputs.
             if !allowed.iter().any(|a| relp.starts_with(a)) {
@@ -325,6 +333,27 @@ impl Cache {
         }
         write_atomic(&self.manifest_path(key), |tmp| Ok(fs::write(tmp, &manifest)?)).ok()?;
         Some(manifest)
+    }
+
+    /// A remote step's input tree in manifest form: the step's input files, then the outputs of `dep_keys` (already in the local cache).
+    pub fn input_tree(&self, inputs: &[(String, String)], dep_keys: &[String]) -> Result<String> {
+        let mut tree = String::new();
+        for (rel, sha) in inputs {
+            let kind = if is_exec(&fs::metadata(self.root.join(rel))?) { 'x' } else { 'f' };
+            tree.push_str(&format!("{kind} {sha} {rel}\n"));
+        }
+        for k in dep_keys {
+            tree.push_str(&self.lookup(k).with_context(|| format!("dependency {k} not in the local cache"))?);
+        }
+        Ok(tree)
+    }
+
+    /// Upload the tree's blobs the remote lacks. false = the remote is down or a file changed.
+    pub fn upload(&self, remote: &Remote, tree: &str) -> bool {
+        tree.lines().filter_map(|l| l.split_once(' ')?.1.split_once(' ')).all(|(sha, rel)| {
+            let path = format!("cas/{sha}");
+            remote.has(&path) || fs::read(self.blob(sha)).or_else(|_| fs::read(self.root.join(rel))).is_ok_and(|d| remote.put(&path, &d))
+        })
     }
 
     pub fn push(&self, remote: &Remote, key: &str, manifest: &str) {
@@ -400,10 +429,12 @@ pub mod tests {
         let root = d.join("proj");
         fs::create_dir_all(&root).unwrap();
         let cache = Cache::open(&d.join("cache"), &root).unwrap();
-        cache.put_blob("ab", b"x").unwrap();
-        assert!(cache.restore("f ab ../evil\n", &["out".into()]).is_err());
-        assert!(cache.restore("f ab other/file\n", &["out".into()]).is_err());
-        cache.restore("f ab out/file\n", &["out".into()]).unwrap();
+        let ab = hex(&Sha256::digest(b"x"));
+        cache.put_blob(&ab, b"x").unwrap();
+        assert!(cache.restore(&format!("f {ab} ../evil\n"), &["out".into()]).is_err());
+        assert!(cache.restore(&format!("f {ab} other/file\n"), &["out".into()]).is_err());
+        assert!(cache.restore("f ../../etc/passwd out/file\n", &["out".into()]).is_err(), "digest is a file name");
+        cache.restore(&format!("f {ab} out/file\n"), &["out".into()]).unwrap();
         assert_eq!(fs::read(root.join("out/file")).unwrap(), b"x");
     }
 }

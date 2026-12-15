@@ -9,10 +9,15 @@ mod fwd;
 mod image;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(all(feature = "cri", target_os = "linux"))]
+mod cri;
 mod build;
 mod config;
+mod k8s;
 #[cfg(target_os = "linux")]
 mod dev;
+#[cfg(target_os = "linux")]
+mod mcp;
 #[cfg(target_os = "linux")]
 mod orch;
 mod win_native;
@@ -42,9 +47,10 @@ enum Cmd {
         #[arg(short, long = "env")]
         env: Vec<String>,
         /// Join the project network held by this `fastcon net` pid (used by `dev`/`up`). Linux only.
-        #[arg(long, requires = "ip")]
+        /// Without --ip, share the holder's network namespace itself (like a CRI pod's containers).
+        #[arg(long)]
         net: Option<u32>,
-        /// This container's address on that network.
+        /// This container's address on that network, on its own link.
         #[arg(long, requires = "net")]
         ip: Option<std::net::Ipv4Addr>,
         /// A local rootfs directory, or (Linux) an OCI image reference such as `alpine` or `ghcr.io/org/app:tag`.
@@ -58,6 +64,17 @@ enum Cmd {
     Net,
     /// Download (or refresh) an OCI image. Linux only for now.
     Pull { image: String },
+    /// Package a rootfs dir, or a fastcon.toml service (built first), as a one-layer OCI image and push it. Linux only.
+    Push {
+        #[arg(short, long, default_value = "fastcon.toml")]
+        file: PathBuf,
+        /// Push this service of FILE, with its cmd and env, instead of a SOURCE dir.
+        #[arg(long)]
+        service: Option<String>,
+        /// SOURCE (omitted with --service) and REF, e.g. `./rootfs localhost:5000/app:v1`.
+        #[arg(required = true, num_args = 1..=2, value_names = ["SOURCE", "REF"])]
+        args: Vec<String>,
+    },
     /// Run a host command as root of fastcon's user namespace (e.g. `rm -rf` image files owned by subuids). Linux only.
     Unshare {
         #[arg(last = true, required = true)]
@@ -71,8 +88,17 @@ enum Cmd {
         #[arg(short, long)]
         jobs: Option<usize>,
         /// Shared HTTP cache in the bazel-remote layout, e.g. http://cache:8080. Linux only for now.
+        /// Bearer token: set FASTCON_REMOTE_TOKEN.
         #[arg(long)]
         remote_cache: Option<String>,
+        /// Run uncached steps on a `fastcon cache serve --exec` worker at URL, which is also the remote cache. Linux only for now.
+        #[arg(long, conflicts_with = "remote_cache")]
+        remote_exec: Option<String>,
+    },
+    /// The shared build cache server.
+    Cache {
+        #[command(subcommand)]
+        cmd: CacheCmd,
     },
     /// Run fastcon.toml's services in the foreground: dependency order, merged logs, hot reload. Linux only for now.
     Dev {
@@ -101,6 +127,11 @@ enum Cmd {
         #[arg(short, long, default_value = "fastcon.toml")]
         file: PathBuf,
     },
+    /// Deploy fastcon.toml to a Kubernetes cluster: render manifests, apply, track rollouts. Linux only.
+    K8s {
+        #[command(subcommand)]
+        cmd: k8s::Cmd,
+    },
     /// Stop a project's replicas; named volumes are kept unless --volumes. Linux only.
     Down {
         #[arg(short, long, default_value = "fastcon.toml")]
@@ -108,6 +139,82 @@ enum Cmd {
         /// Also delete the project's named volumes.
         #[arg(long)]
         volumes: bool,
+    },
+    /// Run a node agent for `fastcon cluster`: an HTTP+JSON API that runs replicas on this machine. Linux only.
+    Agent {
+        /// Address to serve on, e.g. 10.0.0.5:7700; published replica ports bind to its IP.
+        #[arg(long)]
+        listen: SocketAddr,
+        /// File holding the bearer token every request must carry.
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Node name (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// CPUs to offer (default: all).
+        #[arg(long)]
+        cpus: Option<f64>,
+        /// Memory to offer in MiB (default: all).
+        #[arg(long)]
+        memory_mb: Option<u64>,
+    },
+    /// Run a fastcon.toml's services across node agents. Linux only.
+    Cluster {
+        #[command(subcommand)]
+        cmd: ClusterCmd,
+    },
+    /// Serve the Kubernetes CRI (runtime.v1) over gRPC until killed, for a kubelet or crictl. Linux only.
+    #[cfg(feature = "cri")]
+    Cri {
+        /// Socket to serve on [default: unix:///run/user/$UID/fastcon/cri.sock].
+        #[arg(long, value_name = "unix:///PATH")]
+        listen: Option<String>,
+        /// Internal: run one CRI container from this JSON, as the server's child.
+        #[arg(long, hide = true)]
+        launch: Option<String>,
+    },
+    /// Serve fastcon's commands as Model Context Protocol tools over stdio, for Claude and other MCP clients. Linux only.
+    Mcp,
+}
+
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// Start the services on the nodes and keep them running, in the foreground, until Ctrl-C.
+    Up(ClusterArgs),
+    /// Show the project's replicas on every node.
+    Ps(ClusterArgs),
+    /// Stop the project's replicas on every node; named volumes are kept.
+    Down(ClusterArgs),
+}
+
+#[derive(clap::Args)]
+struct ClusterArgs {
+    #[arg(short, long, default_value = "fastcon.toml")]
+    file: PathBuf,
+    /// Agent addresses and token file.
+    #[arg(long, default_value = "nodes.toml")]
+    nodes: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum CacheCmd {
+    /// Serve a build cache over HTTP in the bazel-remote layout, for `fastcon build --remote-cache`.
+    Serve {
+        /// Address to listen on, e.g. 0.0.0.0:9090.
+        #[arg(long)]
+        listen: String,
+        #[arg(long)]
+        dir: PathBuf,
+        /// Require `Authorization: Bearer <token>` with the token in this file (clients set FASTCON_REMOTE_TOKEN).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Evict least recently used objects above this size.
+        #[arg(long)]
+        max_size_mb: Option<u64>,
+        /// Also run build steps for `fastcon build --remote-exec`. They run as this user on this host, so this
+        /// needs --token-file: anyone holding the token can run any command here.
+        #[arg(long)]
+        exec: bool,
     },
 }
 
@@ -127,8 +234,8 @@ pub struct RunSpec {
     pub user: String,
     pub volumes: Vec<Volume>,
     pub ports: Vec<(SocketAddr, u16)>,
-    /// Project network to join: the holder's pid and our address on it.
-    pub net: Option<(u32, std::net::Ipv4Addr)>,
+    /// Project network to join: the holder's pid and our address on it (None: share the holder's netns).
+    pub net: Option<(u32, Option<std::net::Ipv4Addr>)>,
     /// Images run on a throwaway overlay here (upper/work/merged), so the cached image stays clean.
     pub scratch: Option<PathBuf>,
 }
@@ -167,13 +274,23 @@ fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
 
 fn main() -> Result<()> {
     let (name, volumes, publish, env, net, target, cmd) = match Cli::parse().cmd {
-        Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.zip(ip), target, cmd),
+        Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
         Cmd::Up { file } => return orch::up(&file),
         #[cfg(target_os = "linux")]
         Cmd::Ps { file } => return orch::ps(&file),
         #[cfg(target_os = "linux")]
         Cmd::Down { file, volumes } => return orch::down(&file, volumes),
+        #[cfg(target_os = "linux")]
+        Cmd::Agent { listen, token_file, name, cpus, memory_mb } => return orch::agent(listen, &token_file, name, cpus, memory_mb),
+        #[cfg(target_os = "linux")]
+        Cmd::Cluster { cmd: ClusterCmd::Up(a) } => return orch::cluster::up(&a.file, &a.nodes),
+        #[cfg(target_os = "linux")]
+        Cmd::Cluster { cmd: ClusterCmd::Ps(a) } => return orch::cluster::ps(&a.file, &a.nodes),
+        #[cfg(target_os = "linux")]
+        Cmd::Cluster { cmd: ClusterCmd::Down(a) } => return orch::cluster::down(&a.file, &a.nodes),
+        #[cfg(not(target_os = "linux"))]
+        Cmd::Agent { .. } | Cmd::Cluster { .. } => bail!("agent/cluster are Linux only for now"),
         #[cfg(not(target_os = "linux"))]
         Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Down { .. } => bail!("up/ps/down are Linux only for now"),
         Cmd::Unshare { cmd } => {
@@ -182,7 +299,11 @@ fn main() -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!("unshare is Linux only ({cmd:?})");
         }
-        Cmd::Build { dir, jobs, remote_cache } => return build::run(&dir, jobs, remote_cache),
+        Cmd::K8s { cmd } => return k8s::run(cmd),
+        Cmd::Build { dir, jobs, remote_cache, remote_exec } => return build::run(&dir, jobs, remote_cache, remote_exec),
+        Cmd::Cache { cmd: CacheCmd::Serve { listen, dir, token_file, max_size_mb, exec } } => {
+            return build::serve(&listen, &dir, token_file.as_deref(), max_size_mb, exec);
+        }
         Cmd::Net => {
             #[cfg(target_os = "linux")]
             return linux::net_holder();
@@ -195,11 +316,30 @@ fn main() -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!("pull: images need the Linux VM backend, not built yet ({image})");
         }
+        Cmd::Push { file, service, args } => {
+            #[cfg(target_os = "linux")]
+            return image::push::run(&file, service.as_deref(), &args);
+            #[cfg(not(target_os = "linux"))]
+            bail!("push is Linux only for now ({}, {service:?}, {args:?})", file.display());
+        }
         Cmd::Dev { file, only, debug } => {
             #[cfg(target_os = "linux")]
             return dev::run(&file, only.as_deref(), debug.as_deref());
             #[cfg(not(target_os = "linux"))]
             bail!("dev is not supported on this OS yet ({}, {only:?}, {debug:?})", file.display());
+        }
+        #[cfg(feature = "cri")]
+        Cmd::Cri { listen, launch } => {
+            #[cfg(target_os = "linux")]
+            return cri::main(listen, launch);
+            #[cfg(not(target_os = "linux"))]
+            bail!("cri is Linux only ({listen:?}, {launch:?})");
+        }
+        Cmd::Mcp => {
+            #[cfg(target_os = "linux")]
+            return mcp::serve();
+            #[cfg(not(target_os = "linux"))]
+            bail!("mcp is Linux only for now");
         }
         Cmd::Exec { service, cmd } => {
             #[cfg(target_os = "linux")]

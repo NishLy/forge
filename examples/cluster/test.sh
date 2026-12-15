@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# End-to-end test of `fastcon cluster` on one machine: 3 agents, each its own "node" (own
+# XDG_DATA_HOME), and a controller. Checks placement, failover, agent and controller restarts,
+# a rolling update and a clean shutdown. Works on a copy, so the repo is never edited.
+#   FASTCON=/path/to/fastcon ./test.sh      (default: fastcon on PATH)
+# Needs: Linux, curl, free 127.0.0.1 ports 17801-17803 and 18291. Pulls redis:alpine and python:3-alpine.
+# Temp files go to $TMPDIR (default /tmp), which must not be NTFS/FAT (overlays need a Linux filesystem).
+# IMAGES=dir keeps the image cache there between runs (default: pulled into the temp dir each run).
+set -uo pipefail
+
+FASTCON=${FASTCON:-fastcon}
+URL=http://127.0.0.1:18291/
+work=$(mktemp -d "${TMPDIR:-/tmp}/fastcon-cluster.XXXXXX")
+cp -r "$(dirname "$0")"/. "$work"
+cd "$work"
+head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > token
+images=${IMAGES:-$work/images}
+fails=0 ctl="" agents=("" "" "" "")
+
+pass() { echo "PASS  $*"; }
+fail() { echo "FAIL  $*"; fails=$((fails + 1)); }
+check() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; fi; }
+
+# Node i keeps its data in node$i/ and shares one image cache, pulled once.
+start_agent() {
+  local i=$1
+  mkdir -p "node$i/fastcon"
+  [ -e "node$i/fastcon/images" ] || ln -s "$images/fastcon/images" "node$i/fastcon/images"
+  XDG_DATA_HOME=$work/node$i "$FASTCON" agent --listen "127.0.0.1:1780$i" --token-file token --name "node$i" --cpus 2 --memory-mb 1024 >> "agent$i.log" 2>&1 &
+  agents[$i]=$!
+  disown  # no "Killed" job notices when the test kills it
+}
+start_ctl() { XDG_DATA_HOME=$work/ctl "$FASTCON" cluster up >> ctl.log 2>&1 & ctl=$!; }
+cl() { XDG_DATA_HOME=$work/ctl "$FASTCON" cluster "$@"; }
+# `cluster ps` rows of a service: NODE SERVICE WANT REPLICA PID STATE ...
+rows() { cl ps | awk -v s="$1" '$2 == s'; }
+healthy() { [ "$(rows "$1" | awk '$6 == "healthy"' | wc -l)" = "$2" ] && [ "$(rows "$1" | wc -l)" = "$2" ]; }
+pids() { rows greet | awk '{print $5}' | sort | tr '\n' ' '; }
+# Exactly 3 greet replicas, all healthy and none on spec $1 (`ps` column 7).
+rolled() { [ "$(rows greet | awk -v old="$1" '$6 == "healthy" && $7 != old' | wc -l)" = 3 ] && [ "$(rows greet | wc -l)" = 3 ]; }
+not_on() { ! rows greet | grep -q "^127.0.0.1:$1 "; }
+gone() { for p in "$@"; do kill -0 "$p" 2>/dev/null && return 1; done; return 0; }
+replica_pids() { grep -o '"pid": [0-9]*' "node$1/fastcon/agent/state.json" | awk '{print $2}' | tail -n +2; }
+wait_until() { local secs=$1; shift; for _ in $(seq $((secs * 2))); do "$@" && return 0; sleep 0.5; done; return 1; }
+# Status of N requests: prints the number that failed.
+failed_requests() {
+  local n=$1 bad=0
+  for _ in $(seq "$n"); do curl -fs -m 2 "$URL" >/dev/null || bad=$((bad + 1)); sleep 0.05; done
+  echo "$bad"
+}
+# Requests in the background while a step runs; the count of failures lands in $1.
+load_start() { (failed_requests "$2" > "$1") & load=$!; }
+export work FASTCON
+export -f cl rows healthy pids rolled not_on gone
+cleanup() {
+  [ -n "$ctl" ] && kill "$ctl" 2>/dev/null && timeout 60 tail --pid="$ctl" -f /dev/null
+  cl down >/dev/null 2>&1
+  for p in "${agents[@]}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
+  sleep 0.5
+  "$FASTCON" unshare -- rm -rf "$work"
+}
+trap cleanup EXIT
+trap "exit 130" INT TERM
+
+echo "== setup: pull images once, start 3 agents and the controller"
+for img in redis:alpine python:3-alpine; do
+  [ -e "$images/fastcon/images/${img//[:\/]/_}/config.json" ] || XDG_DATA_HOME=$images "$FASTCON" pull "$img" >/dev/null 2>&1
+done
+for i in 1 2 3; do start_agent $i; done
+check "agent rejects a wrong token" bash -c "sleep 1; [ \$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer nope' http://127.0.0.1:17801/node) = 401 ]"
+start_ctl
+check "3 greet replicas healthy" wait_until 120 healthy greet 3
+check "store healthy (redis health check)" wait_until 30 healthy store 1
+nodes=$(rows greet | awk '{print $1}' | sort -u | wc -l)
+check "greet spread over 3 nodes (saw $nodes)" [ "$nodes" = 3 ]
+seen=$(for _ in $(seq 15); do curl -fs "$URL"; done | grep -o 'from greet-[0-9]*' | sort -u | wc -l)
+check "published port answers from all 3 replicas (saw $seen)" [ "$seen" = 3 ]
+
+echo "== node loss: kill -9 agent 2 and its replicas"
+victims=$(replica_pids 2)
+load_start bad1 200
+kill -9 "${agents[2]}" $victims
+check "controller marks node 2 lost" wait_until 20 grep -q "node 127.0.0.1:17802 lost" ctl.log
+check "its replicas are rescheduled onto nodes 1 and 3" wait_until 60 bash -c "healthy greet 3 && not_on 17802"
+wait "$load"; bad=$(cat bad1)
+check "requests answered throughout (failed: $bad)" [ "$bad" = 0 ]
+
+echo "== node 2 comes back (its replicas died with it)"
+start_agent 2
+check "node 2 rejoins" wait_until 20 grep -q "node node2 (127.0.0.1:17802) is back" ctl.log
+check "nothing duplicated: still 3 greet, 1 store" bash -c "sleep 3; healthy greet 3 && healthy store 1"
+
+echo "== agent 3 dies alone, its replica outlives it and becomes a stray"
+stray=$(replica_pids 3 | head -1)
+kill -9 "${agents[3]}"
+check "node 3 lost and its replica rescheduled" wait_until 60 bash -c "grep -q 'node 127.0.0.1:17803 lost' ctl.log && healthy greet 3 && not_on 17803"
+start_agent 3
+check "restarted agent adopts its running replica" wait_until 10 grep -q "adopted .*(pid $stray)" agent3.log
+check "controller stops the stray of the old placement" wait_until 30 bash -c "grep -q 'stopping stray' ctl.log && gone $stray"
+check "still 3 greet replicas" healthy greet 3
+
+echo "== quick agent restart: adopted, nothing rescheduled"
+before=$(pids)
+kill -9 "${agents[1]}"; sleep 1; start_agent 1
+sleep 4
+check "replicas keep running, same pids" [ "$(pids)" = "$before" ]
+check "node 1 never lost" bash -c "! grep -q 'node 127.0.0.1:17801 lost' ctl.log"
+
+echo "== controller restart adopts, no duplicates, no restarts"
+before=$(pids)
+kill -9 "$ctl"; wait "$ctl" 2>/dev/null
+start_ctl
+check "controller adopts the running replicas" wait_until 20 bash -c "[ \$(grep -c adopted ctl.log) -ge 4 ]"
+check "proxy serves again" wait_until 20 bash -c "curl -fs $URL | grep -q hello"
+sleep 3
+check "same greet pids after restart (no restarts, no duplicates)" [ "$(pids)" = "$before" ]
+check "still 1 store" healthy store 1
+
+echo "== rolling update on a config edit"
+old=$(rows greet | awk '{print $7}' | head -1)
+load_start bad2 400
+sed -i 's/GREETING = "hello"/GREETING = "hi"/' fastcon.toml
+check "update rolls out to all 3 replicas" wait_until 120 rolled "$old"
+wait "$load"; bad=$(cat bad2)
+check "rolling update: 0 failed requests (got $bad)" [ "$bad" = 0 ]
+check "update is live" bash -c "curl -fs $URL | grep -q '^hi from'"
+
+echo "== cluster down"
+procs=$(for i in 1 2 3; do replica_pids $i; done)
+cl down >/dev/null
+timeout 30 tail --pid="$ctl" -f /dev/null; ctl=""
+check "no replicas left on any agent" bash -c "[ \$(cl ps | awk 'NR > 2' | wc -l) = 0 ]"
+check "no replica processes left" gone $procs
+
+echo
+if [ "$fails" = 0 ]; then echo "ALL PASSED"; else echo "$fails FAILED (logs kept in $work)"; trap 'cl down >/dev/null 2>&1; for p in "${agents[@]}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done' EXIT; fi
+exit "$fails"
