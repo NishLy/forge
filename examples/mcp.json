@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "fastcon": {
+      "command": "fastcon",
+      "args": ["mcp"]
+    }
+  }
+}

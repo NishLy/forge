@@ -48,7 +48,7 @@ pub fn project(file: &Path) -> Result<(PathBuf, String)> {
     Ok((dir, name.unwrap_or_else(|| "root".into())))
 }
 
-fn state_dir(project: &str) -> PathBuf {
+pub fn state_dir(project: &str) -> PathBuf {
     data_dir().join("orch").join(project)
 }
 

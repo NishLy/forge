@@ -1,0 +1,121 @@
+---
+name: fastcon
+description: Use fastcon, a daemonless rootless container runtime for Linux. Use when running containers without root or Docker, writing or fixing a fastcon.toml, running services with `fastcon dev` (hot reload) or `fastcon up`/`ps`/`down`, setting per-service network rules (internet, egress, ingress), using `fastcon build` caching or fastcon.build.toml steps, or debugging fastcon errors (user namespaces, AppArmor, subuid, cgroups, egress denials).
+---
+
+# fastcon
+
+A daemonless, rootless container runtime. Every container is a `fastcon run` process; `dev` and `up`
+are foreground controllers that start those processes. The data (images, build cache, volumes, state)
+lives in `$XDG_DATA_HOME/fastcon` (default `~/.local/share/fastcon`). Everything except `run` on a
+rootfs dir and `build` is Linux only.
+
+## Prefer the MCP tools when they're available
+
+If `fastcon_*` tools are available (`fastcon mcp`), use them instead of the shell:
+
+- `fastcon_up` starts the project detached and waits for it to be healthy. Running `fastcon up` in a
+  shell blocks until Ctrl-C.
+- `fastcon_run` is for one-shot commands only, with a timeout.
+- `fastcon_validate_config` checks a fastcon.toml before you start anything.
+- `fastcon_logs` reads the log of a project that `fastcon_up` started.
+- `fastcon_down` with `volumes: true` deletes data. Use it only when the user asked for that.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `fastcon run [--name N] [-v HOST:CTR[:ro]] [-p [IP:]HOST:CTR] [-e K=V] IMAGE\|ROOTFS -- cmd...` | Run one container in the foreground. Pulls the image if it isn't cached. The cmd replaces the image CMD and keeps the ENTRYPOINT. Exit code = the command's. |
+| `fastcon pull IMAGE` | Download or refresh an image (`alpine`, `redis:alpine`, `ghcr.io/org/app:tag`). |
+| `fastcon build [DIR] [-j N] [--remote-cache URL]` | Incremental, content-addressed build (Cargo/npm/Python/Go detected, or `fastcon.build.toml` steps). |
+| `fastcon dev [-f FILE] [--only SVC] [--debug SVC]` | Run all services in the foreground, merged logs, hot reload on file changes. |
+| `fastcon exec SVC -- cmd...` | Run a command inside a service started by `fastcon dev` (not `up`). |
+| `fastcon up [-f FILE]` | Run the services with replicas, health checks and rolling updates. Foreground until Ctrl-C or `fastcon down`. |
+| `fastcon ps [-f FILE]` | Show the replicas of an `up` project, from any shell. |
+| `fastcon down [-f FILE] [--volumes]` | Stop an `up` project. `--volumes` also **deletes** its named volumes. |
+| `fastcon unshare -- cmd...` | Run a host command as root of fastcon's user namespace, e.g. to delete subuid-owned files. |
+| `fastcon mcp` | Serve the commands above as MCP tools over stdio. |
+
+`-f` defaults to `fastcon.toml`. The project name is the name of that file's directory.
+
+## fastcon.toml in brief
+
+```toml
+[services.db]
+image = "redis:alpine"                      # or build = "./dir" (exactly one of the two)
+cmd = ["redis-server", "--appendonly", "yes"]
+volumes = ["data:/data"]                    # name:/path is a named volume; ./x:/path or /abs:/path is a bind mount
+health = { cmd = ["redis-cli", "ping"], interval_secs = 1, retries = 5 }
+internet = false                            # project network only
+
+[services.api]
+build = "./api"                             # `fastcon build` must produce ./api/rootfs
+cmd = ["/api"]
+ports = ["127.0.0.1:8080:8080"]
+env = { DB = "db:6379" }                    # services reach each other by name
+depends_on = ["db"]
+replicas = 2                                # `up` only; `dev` runs one
+watch = ["api"]                             # `dev`: changes here rebuild and restart
+egress = ["api.github.com:443"]             # the only internet destinations allowed
+cpus = 0.5                                  # `up` only, needs cgroup delegation
+memory_mb = 256
+```
+
+[reference.md](reference.md) documents every field, the defaults, the rules and fastcon.build.toml.
+Run `fastcon_validate_config` (or `fastcon up`, which validates first) after you edit the file.
+Unknown keys are errors.
+
+## Workflows
+
+**Develop with hot reload.** Run `fastcon dev`. Services start in `depends_on` order, and each waits
+until its dependencies are healthy. A change under a service's `watch` paths or `build` dir rebuilds
+that service, then restarts it and everything that depends on it. If the build fails, the old version
+keeps running. Use `--only api` to filter the logs. `fastcon exec api -- sh` opens a shell inside a
+service. `--debug api` attaches stdin, for `breakpoint()`-style debuggers.
+
+**Run like production.** `fastcon up` (in its own terminal, or with `fastcon_up`), then `fastcon ps`
+from another shell, then `fastcon down`.
+- Replicas sit behind the published port. The controller listens on it and spreads connections over
+  the healthy replicas.
+- A replica that crashes is restarted with backoff (1s, 2s, 4s … up to 30s). One that fails its health
+  check `retries` times in a row is replaced.
+- **Rolling update:** edit and save fastcon.toml while `up` runs. It reloads the file, and each service
+  whose spec changed (image, cmd, env, ports, volumes, limits, build output) is replaced one replica at
+  a time. An old replica stops only after its replacement is healthy. If the new spec never gets
+  healthy, the update is aborted and the old replicas keep serving.
+- `up` builds `build` services when it starts and whenever fastcon.toml changes, but not when a source
+  file changes. Use `dev` for that, or touch fastcon.toml.
+
+**Named volumes.** `volumes = ["pgdata:/var/lib/postgresql/data"]`. The data lives in
+`$XDG_DATA_HOME/fastcon/volumes/<project>/pgdata`. Replicas share it, and it survives `down`. Only
+`down --volumes` deletes it.
+
+**Project network.** In `dev` and `up`, every service is on 10.88.0.0/16 and reachable by its service
+name (`redis://cache:6379`). `ingress = ["web"]` lets only `web` connect to a service.
+`internet = false` cuts a service off from outside, but it stays on the project network. `egress`
+allow-lists outside destinations.
+
+**Build caching.** `fastcon build DIR` hashes each step's inputs and restores the outputs of unchanged
+steps from the cache. `--remote-cache http://host:port` shares that cache (bazel-remote layout). A
+`fastcon.build.toml` adds steps or overrides detected ones (see the reference).
+
+## Troubleshooting (details in reference.md)
+
+- **`unshare: EPERM`, or `uid_map` errors with an AppArmor hint**: Ubuntu 23.10+ restricts
+  unprivileged user namespaces. The error prints a one-time AppArmor profile command. It needs root,
+  so ask the user to run it.
+- **`setuid ... (needs a /etc/subuid range)`**: the user has no `/etc/subuid`/`/etc/subgid` range, so
+  only uid 0 exists in containers, and images that switch user fail. Add a range and install
+  `newuidmap` (the uidmap package).
+- **Permission denied deleting files under `~/.local/share/fastcon`**: subuids own them. Use
+  `fastcon unshare -- rm -rf PATH`.
+- **`warning: cpu limits need cgroup v2 delegation`**: `cpus`/`memory_mb` were skipped. Run
+  `systemd-run --user --scope -p Delegate=yes fastcon up`.
+- **Internet works for TCP but not ping or UDP**: the log says `internet via the built-in relay (TCP
+  and DNS only)`. Install `pasta` (the passt package) for full internet.
+- **A connection fails and the log says `fastcon: egress denied: SVC -> IP:PORT`**: add the
+  destination to that service's `egress`. Name rules only match addresses that the container got from
+  DNS for that name.
+- **`project X is already up`** or **`replicas left from a controller that died`**: run
+  `fastcon down -f FILE` first.
+- **`X is not running under fastcon dev`**: `exec` only works with `dev` services.
