@@ -15,7 +15,7 @@
 //!
 //! Out of scope:
 //! - Container-to-container networking across nodes: replicas get no project network (and so no
-//!   internet); they are reached only through published ports. `internet`/`egress`/`ingress` are ignored.
+//!   internet); they are reached only through published ports. `internet`/`egress`/`ingress`/`autoscale` are ignored.
 //! - `build =` services: cluster mode needs `image`, pushed to a registry every node can pull from.
 //! - Volume data migration: a named volume lives on each node separately; a rescheduled replica
 //!   gets that node's (maybe empty) copy.
@@ -228,6 +228,9 @@ impl Ctl {
         let now = Instant::now();
         let mut svcs = BTreeMap::new();
         for (name, s) in &cfg.services {
+            if s.autoscale.is_some() {
+                eprintln!("forge: service {name}: autoscale works in `forge up` only; running {} here", s.replicas);
+            }
             let Some(image) = &s.image else { bail!("service {name}: cluster mode needs `image` (`build` is not supported: push the image to a registry the nodes can pull from)") };
             for v in &s.volumes {
                 if !matches!(named_volume(v), Ok(Some(_))) {

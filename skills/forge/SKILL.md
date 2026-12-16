@@ -38,7 +38,7 @@ If `forge_*` tools are available (`forge mcp`), use them instead of the shell:
 | `forge ps --json` | Every project's replicas as a JSON array (no `-f`). |
 | `forge logs [-f FILE] [-n LINES]` | The end of the log (default 100 lines, at most 16 KiB) of a project started with `up -d` or `forge_up`. |
 | `forge logs --replica api-1` | Only that replica's output. |
-| `forge scale [-f FILE] SVC N` | Run N replicas until the project stops; 0 stops the service. |
+| `forge scale [-f FILE] SVC N` | Run N replicas until the project stops; 0 stops the service. With `autoscale`, the count to go on from. |
 | `forge restart [-f FILE] REPLICA` | Restart one replica. |
 | `forge create NAME IMAGE [-p] [-v] [-e] [-- cmd]` | Write a one-image project and print its file for `up -d -f`. `forge rm NAME` stops and deletes it. |
 | `forge images`, `forge volumes`, `forge stats`, `forge search TERM` | JSON lists: images, named volumes, live counters, Docker Hub results. |

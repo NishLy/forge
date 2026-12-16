@@ -1,13 +1,14 @@
 //! `forge up`: the foreground controller. Each pass compares the services file with the live
 //! replicas (plan.rs) and applies the difference; replicas are `forge run` child processes.
 
+use super::autoscale::{self, Scaler};
 use super::health::{self, Probe};
 use super::detach::{follow, replica_log, tail};
 use super::manage::{read_scale, restart_marker, scale_file};
 use super::plan::{self, Action, Health, Seen, Want};
 use super::check::Runs;
 use super::{CRASH_LOOP, Failing, Member, Net, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, volume_arg};
-use crate::config::{Config, Service};
+use crate::config::{Autoscale, Config, Service};
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 use nix::unistd::Pid;
@@ -70,6 +71,7 @@ struct Svc {
     spec: Rc<Spec>,
     hash: u64,
     replicas: u32,
+    autoscale: Option<Autoscale>,
     depends_on: Vec<String>,
     /// (probe, interval, retries)
     health: (Option<Vec<String>>, Duration, u32),
@@ -136,7 +138,11 @@ struct Ctl {
     replicas: Vec<Replica>,
     next_id: u64,
     /// Replica counts from `forge scale`, over the file's.
-    scale: BTreeMap<String, u32>,
+    scale: BTreeMap<String, (u32, u64)>,
+    /// One per service with `autoscale`.
+    scalers: BTreeMap<String, Scaler>,
+    /// When the autoscaled replicas were last looked at, and the CPU time (µs) that each had used, by id.
+    cpu: (Instant, HashMap<u64, u64>),
     proxies: HashMap<SocketAddr, Backends>,
     /// cgroup v2 directory replica groups are created in, and the controllers it delegates.
     cgroup: Option<(PathBuf, String)>,
@@ -182,6 +188,8 @@ pub fn up(file: &Path) -> Result<()> {
         replicas: vec![],
         next_id: 1,
         scale: BTreeMap::new(),
+        scalers: BTreeMap::new(),
+        cpu: (Instant::now(), HashMap::new()),
         proxies: HashMap::new(),
         cgroup: cgroup_parent(),
         cg_warned: HashSet::new(),
@@ -195,6 +203,7 @@ pub fn up(file: &Path) -> Result<()> {
     println!("forge: project {} up; Ctrl-C (or `forge down`) stops it", c.project);
     while !STOP.load(Ordering::Relaxed) {
         c.reload_if_changed();
+        c.autoscale();
         c.reconcile();
         c.probe();
         c.write_state();
@@ -221,7 +230,48 @@ pub fn up(file: &Path) -> Result<()> {
 
 impl Ctl {
     fn wanted(&self, service: &str) -> u32 {
-        self.scale.get(service).copied().unwrap_or_else(|| self.svcs[service].replicas)
+        match (self.scale.get(service), self.scalers.get(service)) {
+            (Some((0, _)), _) => 0,
+            (_, Some(s)) => s.count,
+            (Some((n, _)), None) => *n,
+            (None, None) => self.svcs[service].replicas,
+        }
+    }
+
+    /// Set the count of services with `autoscale` from the CPU their replicas used since the last look.
+    fn autoscale(&mut self) {
+        let now = Instant::now();
+        let took = now - self.cpu.0;
+        if self.scalers.is_empty() || took < autoscale::EVERY {
+            return;
+        }
+        let stats = super::inspect::stats();
+        let used: HashMap<&str, u64> = stats
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["project"] == self.project.as_str())
+            .filter_map(|r| Some((r["name"].as_str()?, r["cpu_usec"].as_u64()?)))
+            .collect();
+        // Only healthy ones: what a replica uses to start says nothing about the load.
+        let healthy = self.replicas.iter().filter(|r| r.health == Health::Healthy && r.stopping.is_none());
+        let usec: HashMap<u64, u64> = healthy.filter_map(|r| Some((r.id, *used.get(r.name.as_str())?))).collect();
+        for (name, scaler) in &mut self.scalers {
+            let svc = &self.svcs[name];
+            let Some(a) = svc.autoscale.as_ref().filter(|_| self.scale.get(name).is_none_or(|s| s.0 > 0)) else { continue };
+            let cpus = svc.spec.cpu_quota.map_or(1.0, |q| q as f64 / 100_000.0);
+            let mine = self.replicas.iter().filter(|r| r.service == *name);
+            let each: Vec<f64> = mine
+                .filter_map(|r| Some(usec.get(&r.id)?.saturating_sub(*self.cpu.1.get(&r.id)?)))
+                .map(|u| u as f64 / took.as_micros() as f64 / cpus * 100.0)
+                .collect();
+            let (before, all) = (scaler.count, each.iter().sum::<f64>());
+            scaler.look(all, each.len() < before as usize, svc.replicas, a, now);
+            if scaler.count != before {
+                println!("forge: {name} uses {:.0}% CPU on average; scaling {before} to {}", all / f64::from(before), scaler.count);
+            }
+        }
+        self.cpu = (now, usec);
     }
 
     fn load(&mut self) -> Result<()> {
@@ -258,6 +308,7 @@ impl Ctl {
                     spec: Rc::new(spec),
                     hash: h.finish(),
                     replicas: s.replicas,
+                    autoscale: s.autoscale.clone(),
                     depends_on: s.depends_on.clone(),
                     health: (
                         hc.map(|h| h.cmd.clone()),
@@ -272,6 +323,14 @@ impl Ctl {
             );
         }
         self.policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), Policy::of(s)?))).collect::<Result<_>>()?;
+        self.scalers = svcs
+            .iter()
+            .filter_map(|(n, s)| {
+                let a = s.autoscale.as_ref()?;
+                let count = self.scalers.get(n).map_or(s.replicas, |old| old.count.clamp(s.replicas, a.max));
+                Some((n.clone(), Scaler::new(count, now)))
+            })
+            .collect();
         self.svcs = svcs;
         self.order = order;
         Ok(())
@@ -364,7 +423,14 @@ impl Ctl {
                 println!("forge: {} never became healthy", r.name);
             }
         }
-        self.scale = read_scale(&self.project);
+        let scale = read_scale(&self.project);
+        for (name, scaler) in &mut self.scalers {
+            let s = &self.svcs[name];
+            if let (Some(to), Some(a)) = (scale.get(name).filter(|to| to.0 > 0 && self.scale.get(name) != Some(to)), &s.autoscale) {
+                *scaler = Scaler::new(to.0.clamp(s.replicas, a.max), now);
+            }
+        }
+        self.scale = scale;
         for n in &self.order {
             let wanted = self.wanted(n);
             let well = self.replicas.iter().filter(|r| r.service == *n && r.stopping.is_none() && r.health == Health::Healthy && now - r.started >= plan::STABLE).count();

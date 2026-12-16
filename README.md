@@ -78,6 +78,7 @@ ports = ["127.0.0.1:8080:8080"]
 env = { REDIS = "cache:6379" }        # services reach each other by name
 depends_on = ["cache"]                # waits until cache is healthy
 replicas = 2
+autoscale = { max = 6, cpu = 70 }     # more, up to 6, while they use over 70% of their CPU
 egress = ["api.github.com:443"]       # the only outside address it may reach
 ```
 

@@ -14,6 +14,7 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 | `env` | {string = string} | {} | Environment variables, added to the image's. |
 | `depends_on` | [string] | [] | Services that must be healthy before this one starts. Cycles and unknown names are errors. |
 | `replicas` | integer | 1 | Used by `up` only. `dev` runs one container per service. |
+| `autoscale` | table | none | `{ max = 6, cpu = 70 }`: `up` runs from `replicas` to `max` replicas, as many as keep their average CPU use near `cpu` percent (default 70) of `cpus`, or of one core without it. See below. |
 | `watch` | [string] | [] | `dev` only: paths whose changes rebuild (if `build` is set) and restart this service and its dependents. The `build` dir is always watched. `target/`, `.git/` and `node_modules/` are ignored. |
 | `health.cmd` | [string] | — | Runs inside the container. Exit 0 = healthy. |
 | `health.interval_secs` | integer | 5 | Time between checks. |
@@ -28,6 +29,12 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 accepts connections on its first container port. A service without ports is healthy once it is
 running. `dev` does the same, and waits for the port to hold a connection open. In `up`, a replica that
 isn't healthy within 30s + interval × retries is replaced.
+
+**`autoscale`.** Every 5 seconds `up` looks at the CPU that the service's healthy replicas used. It starts more at
+once, and stops some only when fewer would have been enough for a minute. `forge scale SVC N` then sets the
+count to go on from, within the limits; 0 still stops the service. New replicas get new connections only, so
+a client that keeps one connection open stays on its replica. Give every service with `autoscale` a `cpus`, or one
+replica can use several cores. `dev`, `cluster` and `k8s` don't autoscale.
 
 **`egress` entries:**
 - `host[:port]` matches that exact DNS name.

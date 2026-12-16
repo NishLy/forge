@@ -2,6 +2,7 @@
 //! work from other shells through the state file it keeps in `$XDG_DATA_HOME/forge/orch/<project>/`.
 
 mod agent;
+mod autoscale;
 mod check;
 pub mod cluster;
 mod detach;

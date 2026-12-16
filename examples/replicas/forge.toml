@@ -1,0 +1,16 @@
+# An API behind one port that gets more replicas when it is busy, and k6 to load it:
+#   forge up -d
+#   forge exec -f forge.toml k6-1 -- k6 run -e TIME=60s /scripts/test.js
+#   forge logs        # "scaling 1 to 2"
+[services.api]
+build = "./api"
+ports = ["127.0.0.1:18200:8080"]
+replicas = 1                          # the least
+autoscale = { max = 6, cpu = 70 }
+cpus = 1.0
+health = { cmd = ["wget", "-qO-", "http://127.0.0.1:8080/health"], interval_secs = 1, retries = 5 }
+
+[services.k6]
+build = "./k6"
+volumes = ["./k6:/scripts:ro"]
+depends_on = ["api"]

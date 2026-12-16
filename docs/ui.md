@@ -100,7 +100,8 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
 - **Run** checks the command and volumes before it creates anything: the program must be in the image, host paths must
   exist, and a lone shell or interpreter such as `python3` is refused, since it needs a terminal. A wrong argument
   only shows once the container runs.
-- A service's replica count set here lasts until the project stops; then the file's count applies again.
+- A service's replica count set here lasts until the project stops; then the file's count applies again. With
+  `autoscale` in the file, forge goes on from the count you set.
 - Changes to files in a container are lost when it is replaced, unless they are in a volume.
 - Deleting a volume deletes its data for good. The app asks first, and forge refuses while the project runs.
 - Logs show the last 500 lines, at most 16 KiB. A container has its own log when its project was started
