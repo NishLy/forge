@@ -29,6 +29,9 @@ pub fn term_open(terms: State<Terminals>, file: String, replica: String, rows: u
     let mut cmd = CommandBuilder::new(forge_path());
     cmd.args(shell_args(&file, &replica));
     cmd.env("TERM", "xterm-256color");
+    if let Ok(dir) = std::env::current_dir() {
+        cmd.cwd(dir); // else it is the user's folder, which may be on a network drive
+    }
     let mut reader = pty.master.try_clone_reader().map_err(fail)?;
     let input = Arc::new(Mutex::new(pty.master.take_writer().map_err(fail)?));
     let mut child = pty.slave.spawn_command(cmd).map_err(fail)?;

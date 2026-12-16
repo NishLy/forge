@@ -166,9 +166,17 @@ fn frame(conn: &Mutex<UnixStream>, kind: u8, data: &[u8]) -> io::Result<()> {
     conn.lock().unwrap().write_all(&buf)
 }
 
+/// Where a command runs. Not `/` instead: `-v .:/x` would then give a container the VM's own files.
+fn folder(cwd: &str) -> Result<&str> {
+    if !Path::new(cwd).is_dir() {
+        bail!("{cwd} is not in the Linux VM, which has the disks that were in this PC when it started. Run forge in a folder on one of those");
+    }
+    Ok(cwd)
+}
+
 fn run(conn: &UnixStream, args: &[String], cwd: &str, env: Vec<(String, String)>, tty: Option<(u16, u16)>) -> Result<i32> {
     let mut cmd = Command::new("/usr/local/bin/engine");
-    cmd.args(args).envs(env).current_dir(if fs::metadata(cwd).is_ok_and(|m| m.is_dir()) { cwd } else { "/" });
+    cmd.args(args).envs(env).current_dir(folder(cwd)?);
     let mut console = None;
     if let Some((rows, cols)) = tty {
         let (mut master, mut slave) = (0, 0);
@@ -445,6 +453,12 @@ mod tests {
         assert!(busy.lock().unwrap().1.unwrap() > old);
         busy.lock().unwrap().0 = 1;
         assert!(super::unused(&busy, Duration::ZERO, || false).is_none(), "a command runs");
+    }
+
+    #[test]
+    fn refuses_a_folder_it_does_not_have() {
+        assert_eq!(super::folder("/proc").unwrap(), "/proc");
+        assert!(super::folder("/mnt/no-such-drive/app").unwrap_err().to_string().contains("/mnt/no-such-drive/app"));
     }
 
     #[test]

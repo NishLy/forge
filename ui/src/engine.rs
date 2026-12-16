@@ -1,8 +1,9 @@
 //! Which Linux engine the commands use on Windows: forge's own VM, or WSL.
 
+#[cfg(windows)]
 use crate::{vm, wsl};
-use anyhow::{Context, Result};
-use std::{env, fs, path::{Path, PathBuf}};
+use anyhow::{Context, Result, bail};
+use std::{env, fs, path::PathBuf};
 
 /// Where forge keeps its files on Windows.
 pub fn dir() -> Result<PathBuf> {
@@ -23,10 +24,29 @@ pub fn choose(engine: &str) -> Result<()> {
 }
 
 /// Runs this process's command line with the Linux forge; its exit code.
+#[cfg(windows)]
 pub fn run() -> Result<i32> {
     let args = env::args_os().skip(1).map(|a| a.into_string().map_err(|a| anyhow::anyhow!("{a:?}: not valid Unicode")));
-    let args = linux_args(args.collect::<Result<_>>()?, |p| Path::new(p).exists());
-    if choice() == "wsl" { wsl::run(args) } else { vm::run(args) }
+    let args = linux_args(args.collect::<Result<_>>()?, |p| std::path::Path::new(p).exists());
+    let cwd = env::current_dir().context("the current folder")?;
+    let cwd = linux_cwd(&cwd.to_string_lossy(), |root| {
+        let root: Vec<u16> = root.encode_utf16().chain([0]).collect();
+        unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) }
+    })?;
+    if choice() == "wsl" { wsl::run(args) } else { vm::run(args, cwd) }
+}
+
+/// The folder that commands run in, as the engine sees it. One that the engine can't see is refused: it would run in
+/// a folder of its own instead, and `-v .:/x` would mount that. `kind` is GetDriveTypeW.
+fn linux_cwd(cwd: &str, kind: impl Fn(&str) -> u32) -> Result<String> {
+    let cwd = cwd.strip_prefix(r"\\?\").filter(|c| is_drive(c)).unwrap_or(cwd);
+    let what = match is_drive(cwd).then(|| kind(&format!(r"{}:\", &cwd[..1]))) {
+        None | Some(4) => "a network folder",
+        Some(2) => "a removable disk",
+        Some(5) => "a CD or DVD",
+        Some(_) => return Ok(linux_path(cwd)),
+    };
+    bail!("{cwd} is on {what}, which Linux containers can't reach. Run forge in a folder on a disk of this PC, such as C:")
 }
 
 fn is_drive(p: &str) -> bool {
@@ -55,6 +75,18 @@ fn linux_args(mut args: Vec<String>, exists: impl Fn(&str) -> bool) -> Vec<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refuses_folders_that_linux_cannot_reach() {
+        let at = |cwd: &str, kind: u32| super::linux_cwd(cwd, |root| if root == r"Z:\" { kind } else { 3 }).map_err(|e| e.to_string());
+        assert_eq!(at(r"C:\a b\c", 4).unwrap(), "/mnt/c/a b/c");
+        assert_eq!(at(r"\\?\C:\a", 4).unwrap(), "/mnt/c/a");
+        assert_eq!(at(r"Z:\app", 3).unwrap(), "/mnt/z/app");
+        for (cwd, kind, what) in [(r"Z:\app", 4, "network"), (r"Z:\app", 2, "removable"), (r"\\server\share\app", 3, "network"), (r"\\?\UNC\server\share", 3, "network")] {
+            let e = at(cwd, kind).unwrap_err();
+            assert!(e.contains(cwd) && e.contains(what), "{e}");
+        }
+    }
+
     #[test]
     fn translates_paths() {
         let t = |args: &[&str]| super::linux_args(args.iter().map(|s| s.to_string()).collect(), |p| p == r"sub\forge.toml").join(" ");

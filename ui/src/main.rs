@@ -13,7 +13,8 @@ use tauri::{async_runtime::spawn_blocking, ipc::Channel};
 mod term;
 #[cfg(windows)]
 mod windows;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod engine;
 #[cfg(windows)]
 mod vm;
@@ -61,6 +62,9 @@ fn main() {
     }
     #[cfg(windows)]
     windows::hide_console();
+    // The commands we start inherit our folder, and would refuse one on a network drive. They get whole paths.
+    #[cfg(windows)]
+    let _ = engine::dir().and_then(|d| Ok(std::fs::create_dir_all(&d).and_then(|_| env::set_current_dir(d))?));
     // WebKit's GPU buffers add about half a second to the start and 30 MiB; =0 in the environment brings them back.
     #[cfg(target_os = "linux")]
     const DMABUF: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";

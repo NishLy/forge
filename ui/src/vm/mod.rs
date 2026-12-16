@@ -194,8 +194,7 @@ fn start(request: serde_json::Value) -> Result<TcpStream> {
 }
 
 /// Runs the Linux forge in the VM with these arguments; its exit code.
-pub fn run(args: Vec<String>) -> Result<i32> {
-    let cwd = env::current_dir().ok().and_then(|d| d.to_str().map(engine::linux_path)).filter(|d| d.starts_with('/')).unwrap_or("/".into());
+pub fn run(args: Vec<String>, cwd: String) -> Result<i32> {
     let vars: Vec<_> = ["TERM", "FORGE_REMOTE_TOKEN"].iter().filter_map(|k| Some((k, env::var(k).ok()?))).collect();
     let console = Console::new();
     let size = console.as_ref().map(|_| Console::size());

@@ -64,6 +64,8 @@ Published ports are on this PC's `localhost` only. Not working on Windows:
 - `build --remote-cache` and `--remote-exec` without a Dockerfile.
 - `run -p` and `--net` for Windows programs, and `run` of a folder that holds a Linux root filesystem.
 - `k8s deploy` and `status` don't find `%USERPROFILE%\.kube\config` by themselves: give it with `--kubeconfig`.
+- Network drives and removable disks: the Linux engines can't reach them, so forge refuses to run Linux containers
+  from a folder there. Work in a folder on a disk of the PC. The forge VM has the disks that were there when it started.
 - In the forge VM, symbolic links that containers make in folders of `C:\` are Linux links, like WSL's: containers
   follow them, Windows programs can't.
 
