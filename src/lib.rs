@@ -3,6 +3,14 @@ use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+/// std's panic when the output is closed or its disk is full, which must not end a project. These replace them in every module below.
+macro_rules! println {
+    ($($t:tt)*) => { $crate::say(std::io::stdout().lock(), 1, format_args!($($t)*)) };
+}
+macro_rules! eprintln {
+    ($($t:tt)*) => { $crate::say(std::io::stderr().lock(), 2, format_args!($($t)*)) };
+}
+
 #[cfg(target_os = "linux")]
 mod fwd;
 #[cfg(target_os = "linux")]
@@ -428,6 +436,24 @@ fn env_arg(e: String) -> Result<Option<String>> {
     Ok(Some(format!("{e}={v}")))
 }
 
+/// Set by commands that go on whether or not anyone reads what they print. What others print to stdout is their result.
+static GOES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Print a line to `to`, which is file descriptor `fd`.
+fn say(mut to: impl std::io::Write, fd: i32, line: std::fmt::Arguments) {
+    let Err(e) = to.write_fmt(format_args!("{line}\n")) else { return };
+    if fd == 1 && !GOES_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        panic!("failed printing to stdout: {e}");
+    }
+    #[cfg(target_os = "linux")]
+    if e.kind() == std::io::ErrorKind::BrokenPipe
+        && let Ok(null) = std::fs::File::options().write(true).open("/dev/null")
+    {
+        // As if detached: a command that inherits a closed pipe, such as a build step, would die of its first line.
+        unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), fd) };
+    }
+}
+
 /// What a live `forge run` process was started with: its image (or rootfs dir) and `-v` arguments.
 #[cfg(target_os = "linux")]
 fn run_args(pid: u32) -> Option<(String, Vec<String>)> {
@@ -453,7 +479,10 @@ pub fn needs_linux() -> bool {
 
 /// The whole command line program. A library so that the Windows desktop app can contain it.
 pub fn main() -> Result<()> {
-    let (name, volumes, publish, env, net, target, cmd) = match Cli::parse().cmd {
+    let cmd = Cli::parse().cmd;
+    let goes_on = matches!(cmd, Cmd::Up { .. } | Cmd::Dev { .. } | Cmd::Agent { .. } | Cmd::Cluster { cmd: ClusterCmd::Up(_) });
+    GOES_ON.store(goes_on, std::sync::atomic::Ordering::Relaxed);
+    let (name, volumes, publish, env, net, target, cmd) = match cmd {
         Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
         Cmd::Up { file, detach, keep } => {
