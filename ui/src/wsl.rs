@@ -25,7 +25,7 @@ fn wsl() -> Command {
 }
 
 /// Runs the Linux forge with these arguments; its exit code.
-pub fn run(args: Vec<String>) -> Result<i32> {
+pub fn run(args: Vec<String>, vars: Vec<(&str, String)>) -> Result<i32> {
     install()?;
     // Ctrl-C is for the Linux side, which answers with its exit code. A handler, as ignoring would be inherited.
     unsafe extern "system" fn ignore(_: u32) -> BOOL {
@@ -35,7 +35,8 @@ pub fn run(args: Vec<String>) -> Result<i32> {
     let status = wsl()
         .args(["-d", DISTRO, "-u", "root", "--exec", "/usr/local/bin/engine"])
         .args(args)
-        .env("WSLENV", "TERM/u:FORGE_REMOTE_TOKEN/u")
+        .env("WSLENV", vars.iter().map(|(k, _)| format!("{k}/u")).collect::<Vec<_>>().join(":"))
+        .envs(vars)
         .status()
         .context("start wsl.exe")?;
     Ok(status.code().unwrap_or(1))

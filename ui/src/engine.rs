@@ -33,7 +33,31 @@ pub fn run() -> Result<i32> {
         let root: Vec<u16> = root.encode_utf16().chain([0]).collect();
         unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) }
     })?;
-    if choice() == "wsl" { wsl::run(args) } else { vm::run(args, cwd) }
+    let vars = vars(&args, |k| env::var(k).ok().filter(|v| !v.is_empty()), |file| fs::read_to_string(file).ok());
+    if choice() == "wsl" { wsl::run(args, vars) } else { vm::run(args, cwd, vars) }
+}
+
+/// The variables of this process that the engine gets: the login of a registry only for a command that pushes, as
+/// forge uses it for nothing else, and for pulls the place of docker's file, not what is in it.
+fn vars(args: &[String], get: impl Fn(&str) -> Option<String>, read: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let mut names = vec!["TERM", "FORGE_REMOTE_TOKEN"];
+    let command = args.first().map_or("", |a| a);
+    if command == "push" || command == "k8s" && args.iter().any(|a| a == "--push" || a.starts_with("--push=")) {
+        names.extend(["FORGE_REGISTRY_USER", "FORGE_REGISTRY_PASSWORD"]);
+    }
+    let mut vars: Vec<_> = names.into_iter().filter_map(|k| Some((k, get(k)?))).collect();
+    // The engine has a home of its own, so it doesn't find the file by itself. Without a login in it, one there counts.
+    let docker = get("DOCKER_CONFIG").or_else(|| Some(format!(r"{}\.docker", get("USERPROFILE")?)));
+    if let Some(dir) = docker.filter(|d| is_drive(d) && read(&format!(r"{d}\config.json")).is_some_and(|c| has_login(&c))) {
+        vars.push(("DOCKER_CONFIG", linux_path(&dir)));
+    }
+    vars
+}
+
+/// Does this docker config.json hold a login itself? `credsStore` only says that Windows or Docker Desktop has it.
+fn has_login(config: &str) -> bool {
+    let config: serde_json::Value = serde_json::from_str(config).unwrap_or_default();
+    config["auths"].as_object().is_some_and(|auths| auths.values().any(|a| a["auth"].as_str().is_some_and(|a| !a.is_empty())))
 }
 
 /// The folder that commands run in, as the engine sees it. One that the engine can't see is refused: it would run in
@@ -75,6 +99,30 @@ fn linux_args(mut args: Vec<String>, exists: impl Fn(&str) -> bool) -> Vec<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn passes_logins_only_to_commands_that_need_them() {
+        let config = std::cell::Cell::new(r#"{"auths":{"ghcr.io":{"auth":"dTpw"}}}"#);
+        let set = |args: &[&str], own: Option<&str>| {
+            let get = |k: &str| match k {
+                "FORGE_REGISTRY_USER" | "FORGE_REGISTRY_PASSWORD" | "AWS_SECRET_ACCESS_KEY" => Some("secret".to_string()),
+                "USERPROFILE" => Some(r"C:\Users\me".into()),
+                "DOCKER_CONFIG" => own.map(Into::into),
+                _ => None,
+            };
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let vars = super::vars(&args, get, |f| f.ends_with(r"\config.json").then(|| config.get().to_string()));
+            vars.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+        };
+        let (file, login) = ("DOCKER_CONFIG=/mnt/c/Users/me/.docker", "FORGE_REGISTRY_USER=secret FORGE_REGISTRY_PASSWORD=secret");
+        assert_eq!(set(&["pull", "ghcr.io/me/app"], None), file);
+        assert_eq!(set(&["up"], Some(r"D:\docker")), "DOCKER_CONFIG=/mnt/d/docker");
+        assert_eq!(set(&["push", "web", "ghcr.io/me/app"], None), format!("{login} {file}"));
+        assert_eq!(set(&["k8s", "deploy", "--push=ghcr.io/me"], None), format!("{login} {file}"));
+        assert_eq!(set(&["k8s", "render"], None), file);
+        config.set(r#"{"auths":{"ghcr.io":{}},"credsStore":"desktop"}"#);
+        assert_eq!(set(&["run", "alpine"], None), "", "a login made in the engine still counts");
+    }
+
     #[test]
     fn refuses_folders_that_linux_cannot_reach() {
         let at = |cwd: &str, kind: u32| super::linux_cwd(cwd, |root| if root == r"Z:\" { kind } else { 3 }).map_err(|e| e.to_string());

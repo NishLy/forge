@@ -59,6 +59,11 @@ The VM is `Vmmem` in Task Manager. It takes memory as it needs it, up to half of
 restart Windows. forge sets up its own distro, `forge-engine`; `wsl --unregister forge-engine` deletes it with its
 images and volumes.
 
+Logins for private registries: the engine reads `%USERPROFILE%\.docker\config.json` (or the folder in `DOCKER_CONFIG`),
+if that file itself has one under `auths`. With `credsStore` in it, as Docker Desktop writes, the login is in Windows'
+credential store, which forge doesn't read. To push you can also set `FORGE_REGISTRY_USER` and
+`FORGE_REGISTRY_PASSWORD`; only commands that push pass them on.
+
 Published ports are on this PC's `localhost` only. When another program has a port already, the forge VM can't use it:
 `up`, `dev`, `run` and `ps` say so, and forge takes the port as soon as it is free. Not working on Windows:
 
