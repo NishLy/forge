@@ -150,6 +150,12 @@ pub struct Health {
     pub retries: u32,
 }
 
+/// Would both listen on the same port? `[::]` takes IPv4 connections too.
+fn same_port(a: &std::net::SocketAddr, b: &std::net::SocketAddr) -> bool {
+    let covers = |x: std::net::IpAddr, y: std::net::IpAddr| x == y || x.is_unspecified() && (x.is_ipv6() || y.is_ipv4());
+    a.port() == b.port() && a.port() != 0 && (covers(a.ip(), b.ip()) || covers(b.ip(), a.ip()))
+}
+
 fn yes() -> bool {
     true
 }
@@ -174,6 +180,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Config> {
         let cfg: Config = toml::from_str(text)?;
+        let mut published: Vec<(&str, std::net::SocketAddr)> = vec![];
         for (name, s) in &cfg.services {
             if s.image.is_some() == s.build.is_some() {
                 bail!("service {name}: set exactly one of `image` or `build`");
@@ -201,6 +208,13 @@ impl Config {
             }
             for e in &s.egress {
                 Egress::parse(e).with_context(|| format!("service {name}"))?;
+            }
+            for p in &s.ports {
+                let (addr, _) = crate::parse_port(p).with_context(|| format!("service {name}"))?;
+                if let Some((other, taken)) = published.iter().find(|(_, a)| same_port(a, &addr)) {
+                    bail!("service {name}: port {addr} is already published by service {other} ({taken})");
+                }
+                published.push((name, addr));
             }
         }
         cfg.start_order()?;
@@ -272,6 +286,15 @@ mod tests {
         assert!(err("[services.a]").contains("exactly one"));
         assert!(Config::parse("[services.a]\nimage='x'\ntypo=1").is_err());
         assert!(err("[services.a]\nimage='x'\ningress=['zz']").contains("unknown service"));
+        let ports = |a: &str, b: &str| Config::parse(&format!("[services.a]\nimage='x'\nports=['{a}']\n[services.b]\nimage='x'\nports=['{b}']"));
+        for (a, b) in [("127.0.0.1:80:1", "127.0.0.1:80:2"), ("80:1", "127.0.0.1:80:1"), ("[::1]:80:1", "[::]:80:1"), ("127.0.0.1:80:1", "[::]:80:1")] {
+            let e = ports(a, b).unwrap_err().to_string();
+            assert!(e.contains("already published by service a"), "{a} {b}: {e}");
+        }
+        for (a, b) in [("127.0.0.1:80:1", "127.0.0.2:80:1"), ("80:1", "81:1"), ("80:1", "[::1]:80:1"), ("127.0.0.1:0:1", "127.0.0.1:0:1")] {
+            ports(a, b).unwrap();
+        }
+        assert!(Config::parse("[services.a]\nimage='x'\nports=['80:1', '80:2']").is_err());
         assert!(err("[services.a]\nimage='x'\ninternet=false\negress=['a.com']").contains("internet"));
         assert!(Config::parse("[services.a]\nimage='x'\negress=['a.com:0']").is_err());
     }
