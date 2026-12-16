@@ -436,11 +436,11 @@ impl Ctl {
             .iter()
             .map(|n| {
                 let s = &self.svcs[n];
-                (n.clone(), Want { replicas: s.replicas, hash: s.hash, depends_on: s.depends_on.clone(), can_start: now >= s.next_start, aborted: s.aborted })
+                (n.clone(), Want { replicas: s.replicas, hash: s.hash, depends_on: s.depends_on.clone(), can_start: now >= s.next_start, aborted: s.aborted, good: None, crashed: false })
             })
             .collect();
         let seen: Vec<Seen> =
-            self.replicas.iter().filter(|r| r.stopping.is_none()).map(|r| Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health }).collect();
+            self.replicas.iter().filter(|r| r.stopping.is_none()).map(|r| Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health, settled: true }).collect();
         // A node not heard from yet may run some of what would be started.
         let hold = self.cut_off || self.nodes.iter().any(|n| n.state == NodeState::New);
         for a in if hold { vec![] } else { plan::plan(&desired, &seen) } {

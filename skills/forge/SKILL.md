@@ -102,8 +102,9 @@ from another shell, then `forge down`.
   mounted. On a running project such an edit is logged and the old config stays.
 - **Rolling update:** edit and save forge.toml while `up` runs. It reloads the file, and each service
   whose spec changed (image, cmd, env, ports, volumes, limits, build output) is replaced one replica at
-  a time. An old replica stops only after its replacement is healthy. If the new spec never gets
-  healthy, the update is aborted and the old replicas keep serving.
+  a time. An old replica stops only after its replacement has been healthy for 5 seconds. If a new replica
+  crashes or never gets healthy before the last old one is gone, the update is aborted and forge goes on with
+  the old spec until the service changes in the file.
 - `up` builds `build` services when it starts and whenever forge.toml changes, but not when a source
   file changes. Use `dev` for that, or touch forge.toml.
 

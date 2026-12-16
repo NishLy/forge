@@ -57,6 +57,17 @@ struct State {
     /// Services whose replicas keep ending, until they run well again.
     #[serde(default)]
     failing: BTreeMap<String, Failing>,
+    /// Services whose rollout was aborted: the file's spec isn't tried again.
+    #[serde(default)]
+    aborted: BTreeMap<String, Aborted>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Aborted {
+    /// Hash of the spec that failed.
+    hash: u64,
+    /// Hash and spec of what runs instead.
+    good: (u64, up::Spec),
 }
 
 #[derive(Serialize, Deserialize, Clone)]
