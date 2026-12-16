@@ -13,7 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,8 @@ enum Request {
 }
 
 /// Commands that run, and when the last one ended.
-static BUSY: Mutex<(usize, Option<Instant>)> = Mutex::new((0, None));
+type Busy = (usize, Option<Instant>);
+static BUSY: Mutex<Busy> = Mutex::new((0, None));
 
 fn check(r: libc::c_int) -> io::Result<libc::c_int> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
@@ -92,7 +93,8 @@ fn answer(mut conn: UnixStream) -> Result<()> {
     }
     match serde_json::from_slice(&line)? {
         Request::Run { args, cwd, env, tty } => {
-            BUSY.lock().unwrap().0 += 1;
+            BUSY.lock().unwrap().0 += 1; // waits for good when the VM is ending
+            let _ = frame(&Mutex::new(conn.try_clone()?), 4, &[]); // a host that is gone ends the command, in `run`
             let code = run(&conn, &args, &cwd, env, tty);
             let mut busy = BUSY.lock().unwrap();
             *busy = (busy.0 - 1, Some(Instant::now()));
@@ -127,10 +129,9 @@ fn answer(mut conn: UnixStream) -> Result<()> {
         }
         Request::Dns => dns(conn)?,
         Request::Retire => {
-            if projects() {
-                writeln!(conn, "busy")?;
-            } else {
-                power_off();
+            match unused(&BUSY, Duration::ZERO, projects) {
+                Some(unused) => power_off(unused),
+                None => writeln!(conn, "busy")?,
             }
         }
         Request::Mount { at } => {
@@ -155,7 +156,8 @@ impl Inherit for Command {
     }
 }
 
-/// A frame is a type, a little-endian length and the data. Types from us: 1 stdout, 2 stderr, 3 exit code.
+/// A frame is a type, a little-endian length and the data. Types from us: 1 stdout, 2 stderr, 3 exit code, and 4 first:
+/// the command is taken. Without that it never started, and the host may ask the next VM.
 fn frame(conn: &Mutex<UnixStream>, kind: u8, data: &[u8]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(data.len() + 5);
     buf.push(kind);
@@ -369,21 +371,29 @@ fn power_off_when_idle() {
         if cache.0.elapsed() > Duration::from_secs(20) {
             cache = (Instant::now(), drop_cache(cache.1));
         }
-        let (running, since) = *BUSY.lock().unwrap();
+        let since = BUSY.lock().unwrap().1;
         if trimmed.elapsed() > TRIM && since.is_some_and(|t| t > trimmed) {
             trimmed = Instant::now();
             trim();
         }
-        if running > 0 || since.is_none_or(|t| t.elapsed() < IDLE) {
-            continue;
+        if let Some(unused) = unused(&BUSY, IDLE, projects) {
+            println!("forge-vm: idle");
+            power_off(unused);
         }
-        if projects() {
-            BUSY.lock().unwrap().1 = Some(Instant::now());
-            continue;
-        }
-        println!("forge-vm: idle");
-        power_off();
     }
+}
+
+/// Whether nothing has used the VM for `idle`. No command can start as long as the answer is held.
+fn unused(busy: &Mutex<Busy>, idle: Duration, projects: impl Fn() -> bool) -> Option<MutexGuard<'_, Busy>> {
+    let mut busy = busy.lock().unwrap();
+    if busy.0 > 0 || busy.1.is_none_or(|t| t.elapsed() < idle) {
+        return None;
+    }
+    if projects() {
+        busy.1 = Some(Instant::now());
+        return None;
+    }
+    Some(busy)
 }
 
 /// Does a forge run here besides this one?
@@ -412,7 +422,7 @@ fn trim() {
     let _ = Command::new("fstrim").arg("/home/forge").status();
 }
 
-fn power_off() {
+fn power_off(_unused: MutexGuard<Busy>) {
     trim();
     unsafe { libc::sync() };
     let _ = Command::new("umount").arg("/home/forge").status();
@@ -421,6 +431,22 @@ fn power_off() {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Mutex, time::{Duration, Instant}};
+
+    #[test]
+    fn no_command_starts_while_the_vm_ends() {
+        let old = Instant::now();
+        let busy = Mutex::new((0, Some(old)));
+        assert!(super::unused(&busy, Duration::from_secs(60), || false).is_none(), "just used");
+        let ending = super::unused(&busy, Duration::ZERO, || false);
+        assert!(ending.is_some() && busy.try_lock().is_err(), "a command waits");
+        drop(ending);
+        assert!(super::unused(&busy, Duration::ZERO, || true).is_none(), "a project runs");
+        assert!(busy.lock().unwrap().1.unwrap() > old);
+        busy.lock().unwrap().0 = 1;
+        assert!(super::unused(&busy, Duration::ZERO, || false).is_none(), "a command runs");
+    }
+
     #[test]
     fn finds_listening_ports() {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue

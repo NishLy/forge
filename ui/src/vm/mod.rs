@@ -101,13 +101,13 @@ fn running(dir: &std::path::Path) -> Option<(GUID, String)> {
     held(dir).then(|| (vm, build.to_string()))
 }
 
-/// The VM's id, after starting it if it doesn't run.
-fn ensure() -> Result<GUID> {
+/// The VM's id, after starting it if it doesn't run, and whether it is of this build.
+fn ensure() -> Result<(GUID, bool)> {
     let dir = dir()?;
     if let Some((vm, build)) = running(&dir)
         && build == ID
     {
-        return Ok(vm);
+        return Ok((vm, true));
     }
     // The app starts several commands at once.
     let lock = File::create(dir.join("lock"))?;
@@ -115,7 +115,7 @@ fn ensure() -> Result<GUID> {
     if let Some((vm, build)) = running(&dir) {
         // Another version's VM goes, unless it has projects.
         if build == ID || !retire(&dir, &vm) {
-            return Ok(vm);
+            return Ok((vm, build == ID));
         }
     }
     // One may be on its way out.
@@ -138,7 +138,7 @@ fn ensure() -> Result<GUID> {
     let start = Instant::now();
     loop {
         if let Some((vm, _)) = running(&dir) {
-            return Ok(vm);
+            return Ok((vm, true));
         }
         let ended = holder.try_wait()?.is_some();
         if ended || start.elapsed() > Duration::from_secs(60) {
@@ -173,14 +173,33 @@ fn wait(most: Duration, done: impl Fn() -> bool) -> bool {
     true
 }
 
+/// Asks the VM to run a command, and once more if it was just ending: it says when it takes one.
+fn start(request: serde_json::Value) -> Result<TcpStream> {
+    let dir = dir()?;
+    let mut again = false;
+    loop {
+        let (vm, ours) = ensure()?;
+        let taken = connect(&vm, request.clone()).and_then(|mut conn| {
+            if ours {
+                read_frame(&mut conn)?; // an older version's VM doesn't say it
+            }
+            Ok(conn)
+        });
+        if taken.is_err() && !again && wait(Duration::from_secs(20), || !held(&dir)) {
+            again = true;
+            continue;
+        }
+        return taken.context("connect to the Linux VM");
+    }
+}
+
 /// Runs the Linux forge in the VM with these arguments; its exit code.
 pub fn run(args: Vec<String>) -> Result<i32> {
-    let vm = ensure()?;
     let cwd = env::current_dir().ok().and_then(|d| d.to_str().map(engine::linux_path)).filter(|d| d.starts_with('/')).unwrap_or("/".into());
     let vars: Vec<_> = ["TERM", "FORGE_REMOTE_TOKEN"].iter().filter_map(|k| Some((k, env::var(k).ok()?))).collect();
     let console = Console::new();
     let size = console.as_ref().map(|_| Console::size());
-    let conn = connect(&vm, serde_json::json!({ "do": "run", "args": args, "cwd": cwd, "env": vars, "tty": size })).context("connect to the Linux VM")?;
+    let conn = start(serde_json::json!({ "do": "run", "args": args, "cwd": cwd, "env": vars, "tty": size }))?;
 
     static CONN: OnceLock<Mutex<TcpStream>> = OnceLock::new();
     let _ = CONN.set(Mutex::new(conn.try_clone()?));
