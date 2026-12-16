@@ -52,9 +52,12 @@ check "a service that can't reach another still can't" bash -c "! timeout 20 '$F
 check "a name with no healthy replica refuses at once" refused down
 name=$(vip api)
 
+freed="$(addr api-2) $(addr api-3)"
 "$FORGE" scale api 1; check "scale down" until_ 20 eval '[ "$("$FORGE" ps | grep -c "^api ")" = 1 ]' # gone, not just stopping
 check "a replica reaches itself through its service's name" grep -q "30 api-1" <(ask api-1)
 "$FORGE" scale web 2; check "scale another service up" until_ 20 is web 2
+got=$(addr web-2)
+check "it doesn't get an address just freed ($got, not $freed)" [ -n "$got" -a "${freed/$got/}" = "$freed" ]
 
 (in_ web-1 sh -c '(sleep 12; echo) | nc api 7000' > open) & open=$!
 c=$(controller); kill -9 "$c"

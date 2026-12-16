@@ -8,7 +8,7 @@ use super::manage::{read_scale, restart_marker, scale_file};
 use super::plan::{self, Action, Health, Seen, Want};
 use super::check::Runs;
 use super::keep::Kept;
-use super::{CRASH_LOOP, Failing, Member, Net, Own, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, stop_left, volume_arg};
+use super::{CRASH_LOOP, Failing, Member, NET_ADDRS, Net, Own, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, stop_left, volume_arg};
 use crate::config::{Autoscale, Config, Service};
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -145,6 +145,8 @@ struct Ctl {
     svcs: BTreeMap<String, Svc>,
     replicas: Vec<Replica>,
     next_id: u64,
+    /// Where to look for the next replica's address: not at the one just freed, which clients may remember.
+    next_addr: u32,
     /// Replica counts from `forge scale`, over the file's.
     scale: BTreeMap<String, (u32, u64)>,
     /// One per service with `autoscale`.
@@ -203,6 +205,7 @@ pub fn up(file: &Path) -> Result<()> {
         svcs: BTreeMap::new(),
         replicas: vec![],
         next_id: 1,
+        next_addr: old.as_ref().map_or(0, |st| st.next_addr),
         scale: BTreeMap::new(),
         scalers: BTreeMap::new(),
         cpu: (Instant::now(), HashMap::new()),
@@ -614,9 +617,11 @@ impl Ctl {
         // shortcut: the port is free when we look but another process could take it before the replica binds; a failed bind just crashes and retries.
         let ports = spec.ports.iter().map(|_| Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())).collect::<Result<Vec<u16>>>()?;
 
-        // Replicas keep their address until they exit, so the lowest free one never collides.
-        let n = (2..).find(|n| !self.replicas.iter().any(|r| u32::from(r.addr) & 0xffff == *n)).unwrap();
-        let addr = net_addr(n)?;
+        // Replicas keep their address until they exit, so one that none of them has never collides.
+        let free = |n: &u32| !self.replicas.iter().any(|r| u32::from(r.addr) & 0xffff == n + 2);
+        let n = (0..NET_ADDRS).map(|i| (self.next_addr + i) % NET_ADDRS).find(free).context("the project network is full")?;
+        self.next_addr = n + 1;
+        let addr = net_addr(n + 2)?;
         let cgroup = cgroup(self.cgroup.as_ref(), &mut self.cg_warned, format!("forge-{}-{name}", self.project), &spec);
         let mut cmd = run_command(&self.exe, &spec, &name, self.net.args(addr), ([127, 0, 0, 1].into(), &ports), cgroup.as_deref())?;
         cmd.current_dir(&self.dir);
@@ -690,6 +695,7 @@ impl Ctl {
             keeper: self.kept.on().then(std::os::unix::process::parent_id),
             net: Some((self.net.holder(), self.net.pasta())),
             vips: self.net.vips().clone(),
+            next_addr: self.next_addr,
             file: self.file.clone(),
             desired: self.svcs.iter().map(|(n, s)| (n.clone(), (self.wanted(n), format!("{:016x}", s.hash)))).collect(),
             replicas: self
