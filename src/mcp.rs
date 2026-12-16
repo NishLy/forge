@@ -1,6 +1,7 @@
 //! `forge mcp`: a Model Context Protocol server over stdio (JSON-RPC 2.0, one message per line).
 //! Every tool runs this same binary with an argv (never a shell), so tools can only do what forge's
-//! own commands do. stdout carries protocol messages only; logs go to stderr.
+//! own commands do. Paths they are given must be below the directory the server was started in, unless the user
+//! allowed others; what a project's own files say (build commands, volumes in forge.toml) isn't limited. stdout carries protocol messages only; logs go to stderr.
 
 use crate::build::TOKEN_URL;
 use crate::config::Config;
@@ -9,13 +10,16 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// `--allow-host-paths`
+static HOST_PATHS: OnceLock<bool> = OnceLock::new();
 
 type Args = Map<String, Value>;
 
@@ -37,14 +41,15 @@ const FILE: &str = r#""file": {"type": "string", "description": "Path to the ser
 static TOOLS: &[Tool] = &[
     Tool {
         name: "forge_run",
-        description: "Run a one-shot command in a rootless container and return its output and exit code. For commands that finish \
+        description: "Run a one-shot command in a rootless container and return its output and exit code. It can change host files: everything in \
+                      the host directories given as volumes, and in a rootfs directory given as image. For commands that finish \
                       (tests, scripts, `echo`); not for servers or long-running services: use forge_up for those. \
                       Pulls the image first if it is not cached.",
         schema: r#"{"type": "object", "required": ["image", "cmd"], "additionalProperties": false, "properties": {
-            "image": {"type": "string", "description": "OCI image reference such as alpine or ghcr.io/org/app:tag, or an absolute path to a rootfs directory."},
+            "image": {"type": "string", "description": "OCI image reference such as alpine or ghcr.io/org/app:tag, or an absolute path to a rootfs directory, below the server's working directory."},
             "cmd": {"type": "array", "items": {"type": "string"}, "description": "Command and arguments; replaces the image's CMD (ENTRYPOINT is kept). Empty = image default."},
             "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment variables."},
-            "volumes": {"type": "array", "items": {"type": "string"}, "description": "Bind mounts, /abs/host/path:/container/path[:ro]."},
+            "volumes": {"type": "array", "items": {"type": "string"}, "description": "Bind mounts, /abs/host/path:/container/path[:ro]. The container can change the host files unless :ro. The host path must be below the server's working directory, unless the user started forge mcp with --allow-host-paths."},
             "ports": {"type": "array", "items": {"type": "string"}, "description": "Published TCP ports, [ip:]host_port:container_port."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds before the container is killed (default 60)."}}}"#,
         call: run_tool,
@@ -60,10 +65,10 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "forge_build",
         description: "Incrementally build a project directory (steps from its forge.build.toml, else its Dockerfile, else detected Cargo/npm/Python/Go). \
-                      Steps run on the host, as the project's own build commands do; a Dockerfile's run in containers and \
+                      Steps run on the host, not in a container, with all the user's rights: build only projects the user trusts. A Dockerfile's run in containers and \
                       give a local image, named on the last line. Unchanged steps are cache hits.",
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
-            "dir": {"type": "string", "description": "Project directory (default: the server's working directory)."},
+            "dir": {"type": "string", "description": "Project directory, in the server's working directory (default)."},
             "jobs": {"type": "integer", "minimum": 1, "maximum": 1024, "description": "Steps to run at once (default: CPU count)."},
             "target": {"type": "string", "description": "Dockerfile only: build this stage (its AS name or number from 0), not the last."},
             "remote_cache": {"type": "string", "description": "Shared HTTP cache URL (bazel-remote layout), e.g. http://cache:8080. Gets FORGE_REMOTE_TOKEN only if the user set FORGE_REMOTE_TOKEN_URL to this URL."},
@@ -73,7 +78,8 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "forge_up",
         description: "Start the services of a forge.toml in the background (`forge up`), wait until every replica is healthy, \
-                      one keeps crashing or the timeout passes, and return `forge ps` plus the log tail. The project keeps running after this \
+                      one keeps crashing or the timeout passes, and return `forge ps` plus the log tail. The file's volumes can give services \
+                      any host path, and its builds can run commands on the host. The project keeps running after this \
                       returns; stop it with forge_down. Read later logs with forge_logs.",
         schema: r#"{"type": "object", "additionalProperties": false, "properties": {
             "file": {"type": "string", "description": "Path to the services file (default forge.toml in the server's working directory)."},
@@ -143,7 +149,8 @@ fn schema(t: &Tool) -> Value {
     serde_json::from_str(&s).expect("tool schemas are valid JSON")
 }
 
-pub fn serve() -> Result<()> {
+pub fn serve(allow_host_paths: bool) -> Result<()> {
+    let _ = HOST_PATHS.set(allow_host_paths);
     if std::env::var_os(TOKEN_URL).is_none() {
         unsafe { std::env::set_var(TOKEN_URL, "") }; // no other thread yet; every tool's forge inherits it
     }
@@ -260,10 +267,20 @@ fn timeout(a: &Args, default: u64) -> Result<Duration> {
     Ok(Duration::from_secs(int(a, "timeout", 3600)?.unwrap_or(default)))
 }
 
+/// `path` without links and `..`, if tools may use it.
+// shortcut: checked before forge opens it, so what already runs in that directory could swap it meanwhile; pass an open directory on if such a container must be kept in too.
+fn allowed(path: &Path) -> Result<PathBuf> {
+    let real = fs::canonicalize(path).with_context(|| path.display().to_string())?;
+    let base = fs::canonicalize(".")?;
+    if !real.starts_with(&base) && !HOST_PATHS.get().is_some_and(|a| *a) {
+        bail!("{} is outside {}, the directory this server was started in; only the user can allow that, by starting it as `forge mcp --allow-host-paths`", real.display(), base.display());
+    }
+    Ok(real)
+}
+
 /// The services file, made absolute: it must exist.
 fn file(a: &Args) -> Result<PathBuf> {
-    let f = opt_str(a, "file")?.unwrap_or("forge.toml");
-    fs::canonicalize(f).with_context(|| format!("services file {f}"))
+    allowed(Path::new(opt_str(a, "file")?.unwrap_or("forge.toml"))).context("services file")
 }
 
 fn file_flag(a: &Args) -> Result<String> {
@@ -283,10 +300,13 @@ fn run_tool(a: &Args) -> Result<Reply> {
         if !v.starts_with('/') {
             bail!("volume {v:?}: host path must be absolute");
         }
-        argv.push(format!("--volume={v}"));
+        let v = crate::parse_volume(&v)?;
+        argv.push(format!("--volume={}:{}{}", allowed(&v.host).context("volume")?.display(), v.ctr, if v.ro { ":ro" } else { "" }));
     }
     argv.extend(strings(a, "ports")?.into_iter().map(|p| format!("--publish={p}")));
-    argv.push(word(a, "image")?);
+    let image = word(a, "image")?;
+    let path = Path::new(&image);
+    argv.push(if image.starts_with(['/', '.']) || path.is_dir() { allowed(path).context("image")?.display().to_string() } else { image });
     argv.push("--".into());
     argv.extend(strings(a, "cmd")?);
     run(&argv, timeout(a, 60)?)
@@ -294,7 +314,7 @@ fn run_tool(a: &Args) -> Result<Reply> {
 
 fn build_tool(a: &Args) -> Result<Reply> {
     let dir = opt_str(a, "dir")?.unwrap_or(".");
-    let dir = fs::canonicalize(dir).with_context(|| format!("dir {dir}"))?;
+    let dir = allowed(Path::new(dir)).context("dir")?;
     if !dir.is_dir() {
         bail!("dir {}: not a directory", dir.display());
     }
@@ -475,15 +495,6 @@ mod tests {
             let r = call_tool(name, args.clone());
             assert_eq!(r["isError"], true, "{name} {args}");
         }
-        let dir = std::env::temp_dir().join(format!("forge-mcp-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("forge.toml");
-        fs::write(&f, "[services.a]\nimage='x'\ndepends_on=['b']\n[services.b]\nimage='y'\n").unwrap();
-        let r = call_tool("forge_validate_config", json!({"file": f}));
-        assert_eq!((r["isError"].clone(), r["content"][0]["text"].clone()), (json!(false), json!("ok: 2 services; start order: b, a")));
-        fs::write(&f, "[services.a]\n").unwrap();
-        assert_eq!(call_tool("forge_validate_config", json!({"file": f}))["isError"], true);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

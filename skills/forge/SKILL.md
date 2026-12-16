@@ -17,6 +17,8 @@ If `forge_*` tools are available (`forge mcp`), use them instead of the shell:
 - `forge_up` starts the project detached and waits for it to be healthy. Running `forge up` in a
   shell blocks until Ctrl-C; `forge up -d` doesn't, but returns before the replicas are healthy.
 - `forge_run` is for one-shot commands only, with a timeout.
+- Volumes, rootfs directories, projects and services files must be below the directory the server was started in,
+  unless the user started it as `forge mcp --allow-host-paths`. Build steps and a forge.toml's volumes aren't limited.
 - `forge_validate_config` checks a forge.toml before you start anything.
 - `forge_logs` reads the log of a project that `forge_up` or `forge up -d` started.
 - `forge_down` with `volumes: true` deletes data. Use it only when the user asked for that.
@@ -47,7 +49,7 @@ If `forge_*` tools are available (`forge mcp`), use them instead of the shell:
 | `forge files --replica R \| --volume P/N [--cat \| --write \| --rm] PATH` | List a directory, or read, write (from stdin) or delete a file. |
 | `forge down [-f FILE] [--volumes]` | Stop an `up` project. `--volumes` also **deletes** its named volumes. |
 | `forge unshare -- cmd...` | Run a host command as root of forge's user namespace, e.g. to delete subuid-owned files. |
-| `forge mcp` | Serve the commands above as MCP tools over stdio. |
+| `forge mcp [--allow-host-paths]` | Serve the commands above as MCP tools over stdio. |
 
 `-f` defaults to `forge.toml`. The project name is the name of that file's directory.
 

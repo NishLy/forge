@@ -303,7 +303,13 @@ enum Cmd {
         launch: bool,
     },
     /// Serve forge's commands as Model Context Protocol tools over stdio, for Claude and other MCP clients. Linux only.
-    Mcp,
+    /// Containers get only host directories below the one this is started in. Build steps run on the host all the same,
+    /// and a forge.toml can mount what it likes.
+    Mcp {
+        /// Let the tools use any file or directory of yours: in volumes, as a project or as a rootfs.
+        #[arg(long)]
+        allow_host_paths: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -613,11 +619,11 @@ pub fn main() -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!("cri is Linux only ({listen:?}, {launch:?})");
         }
-        Cmd::Mcp => {
+        Cmd::Mcp { allow_host_paths } => {
             #[cfg(target_os = "linux")]
-            return mcp::serve();
+            return mcp::serve(allow_host_paths);
             #[cfg(not(target_os = "linux"))]
-            bail!("mcp is Linux only for now");
+            bail!("mcp is Linux only for now ({allow_host_paths})");
         }
         Cmd::Exec { file, service, cmd } => {
             #[cfg(target_os = "linux")]

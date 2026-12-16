@@ -91,3 +91,51 @@ fn remote_token_goes_only_to_its_server() {
     all(&seen, &None); // redirected there
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn tools_keep_to_the_servers_directory() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("forge-mcp-paths-{}", std::process::id()));
+    let (base, other) = (dir.join("base"), dir.join("base2"));
+    for d in [&base.join("data/forge"), &other] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("forge.toml"), "[services.a]\nimage='x'\ndepends_on=['b']\n[services.b]\nimage='y'\n").unwrap();
+    }
+    std::os::unix::fs::symlink(&other, base.join("link")).unwrap();
+    let call = |flags: &[&str], name: &str, args: Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .arg("mcp").args(flags).current_dir(&base).env("XDG_DATA_HOME", base.join("data"))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap();
+        let r: Value = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+        (r["result"]["isError"] == false, r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+    };
+    let validate = |flags: &[&str], file: &Path| call(flags, "forge_validate_config", json!({"file": file}));
+    let valid = (true, "ok: 2 services; start order: b, a".to_string());
+
+    let outside = [other.clone(), base.join("link"), base.join("../base2")];
+    for p in &outside {
+        // Fails before it runs anything, so the image need not exist.
+        let volume = |ro: &str| json!({"image": "127.0.0.1:1/none", "cmd": ["true"], "volumes": [format!("{}:/x{ro}", p.display())]});
+        for (tool, args) in [
+            ("forge_run", volume("")), ("forge_run", volume(":ro")), ("forge_run", json!({"image": p, "cmd": ["true"]})),
+            ("forge_build", json!({"dir": p})), ("forge_up", json!({"file": p.join("forge.toml")})), ("forge_down", json!({"file": p.join("forge.toml")})),
+        ] {
+            let (ok, text) = call(&[], tool, args.clone());
+            assert!(!ok && text.contains("--allow-host-paths"), "{tool} {args}: {text}");
+        }
+        assert_eq!(validate(&["--allow-host-paths"], &p.join("forge.toml")), valid);
+    }
+    assert_eq!(validate(&[], &base.join("data/forge/forge.toml")), valid);
+    std::fs::write(base.join("bad.toml"), "[services.a]\n").unwrap();
+    assert!(!validate(&[], Path::new("bad.toml")).0);
+
+    // A volume below the directory works, and changes host files as the tool says.
+    if let Ok(rootfs) = std::env::var("FORGE_TEST_ROOTFS") {
+        assert!(Command::new("cp").args(["-a", &rootfs]).arg(base.join("rootfs")).status().unwrap().success());
+        let args = json!({"image": base.join("rootfs"), "cmd": ["touch", "/x/made"], "volumes": [format!("{}:/x", base.join("data").display())]});
+        let (ok, text) = call(&[], "forge_run", args);
+        assert!(ok && base.join("data/made").exists(), "{text}");
+        assert!(Command::new(env!("CARGO_BIN_EXE_forge")).args(["unshare", "--", "rm", "-rf"]).arg(base.join("rootfs")).status().unwrap().success());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
