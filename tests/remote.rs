@@ -141,6 +141,25 @@ fn shared_cache_and_remote_exec() {
     }
     assert_eq!(fs::read_dir(worker_dir.join("exec")).unwrap().count(), 0, "worker cleaned its work dirs");
 
+    // An edit during a remote step doesn't reach the worker; the next build has it.
+    let slow = tmp.join("p6");
+    fs::create_dir_all(&slow).unwrap();
+    fs::write(slow.join("forge.build.toml"), "[build.a]\ncmd = \"sleep 1; cat in > out\"\ninputs = [\"in\"]\noutputs = [\"out\"]\n").unwrap();
+    fs::write(slow.join("in"), "old").unwrap();
+    let out = std::thread::scope(|s| {
+        let b = s.spawn(|| build(&slow, &tmp.join("d6"), &rx, Some(TOKEN)));
+        while fs::read_dir(worker_dir.join("exec")).unwrap().next().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fs::write(slow.join("in"), "new").unwrap();
+        b.join().unwrap().0
+    });
+    assert!(out.contains("1 remote-exec"), "{out}");
+    assert_eq!(fs::read(slow.join("out")).unwrap(), b"old");
+    let (out, _) = build(&slow, &tmp.join("d6"), &rx, Some(TOKEN));
+    assert!(out.contains("1 remote-exec"), "{out}");
+    assert_eq!(fs::read(slow.join("out")).unwrap(), b"new");
+
     // 5. Unreachable worker: one warning, then a local build.
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let (out, err) = build(&projects(&tmp.join("p5")).0, &tmp.join("d5"), &["--remote-exec", &format!("http://{dead}")], Some(TOKEN));
