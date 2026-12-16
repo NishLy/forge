@@ -274,6 +274,9 @@ enum Cmd {
         /// File holding the bearer token every request must carry.
         #[arg(long)]
         token_file: PathBuf,
+        /// Serve on a public address or all of them, although anyone on the way can read the token and the requests.
+        #[arg(long)]
+        insecure_http: bool,
         /// Node name (default: hostname).
         #[arg(long)]
         name: Option<String>,
@@ -515,7 +518,7 @@ pub fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         Cmd::Down { file, volumes } => return orch::down(&file, volumes),
         #[cfg(target_os = "linux")]
-        Cmd::Agent { listen, token_file, name, cpus, memory_mb } => return orch::agent(listen, &token_file, name, cpus, memory_mb),
+        Cmd::Agent { listen, token_file, insecure_http, name, cpus, memory_mb } => return orch::agent(listen, &token_file, insecure_http, name, cpus, memory_mb),
         #[cfg(target_os = "linux")]
         Cmd::Cluster { cmd: ClusterCmd::Up(a) } => return orch::cluster::up(&a.file, &a.nodes),
         #[cfg(target_os = "linux")]

@@ -112,7 +112,10 @@ struct Agent {
 
 type Reply = std::result::Result<Value, (u16, String)>;
 
-pub fn agent(listen: SocketAddr, token_file: &Path, name: Option<String>, cpus: Option<f64>, memory_mb: Option<u64>) -> Result<()> {
+pub fn agent(listen: SocketAddr, token_file: &Path, insecure_http: bool, name: Option<String>, cpus: Option<f64>, memory_mb: Option<u64>) -> Result<()> {
+    if !insecure_http && !private(listen.ip()) {
+        bail!("--listen {listen}: anyone who can reach that address or sits on the way could read the token, which is sent unencrypted; use a private or VPN (WireGuard, Tailscale) address, or accept it with --insecure-http");
+    }
     let token = fs::read_to_string(token_file).with_context(|| format!("token file {}", token_file.display()))?.trim().to_string();
     if token.len() < 16 {
         bail!("{}: token must be at least 16 characters", token_file.display());
@@ -160,6 +163,15 @@ pub fn agent(listen: SocketAddr, token_file: &Path, name: Option<String>, cpus: 
         thread::spawn(move || a.handle(req));
     }
     Ok(())
+}
+
+/// An address that only this machine, its own network or a VPN reaches.
+fn private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        // 100.64.0.0/10 is shared address space, which Tailscale uses.
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || u32::from(ip) >> 22 == 0x6440_0000 >> 22,
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
 }
 
 fn mem_total_mb() -> u64 {
@@ -404,6 +416,16 @@ mod tests {
         assert!(!authorized(Some("0123456789abcdef"), t));
         assert!(!authorized(Some("Basic 0123456789abcdef"), t));
         assert!(!authorized(None, t));
+    }
+
+    #[test]
+    fn plain_http_stays_on_private_addresses() {
+        for (ip, ok) in [("127.0.0.2", true), ("10.0.0.5", true), ("192.168.1.2", true), ("100.101.1.2", true), ("100.128.0.1", false), ("169.254.1.1", true), ("::1", true), ("fd00::1", true), ("fe80::1", true), ("::ffff:10.0.0.1", true),
+            ("0.0.0.0", false), ("::", false), ("8.8.8.8", false), ("100.63.0.1", false), ("2001:db8::1", false), ("::ffff:8.8.8.8", false)] {
+            assert_eq!(private(ip.parse().unwrap()), ok, "{ip}");
+        }
+        let err = agent("0.0.0.0:0".parse().unwrap(), Path::new("/no/token"), false, None, None, None).unwrap_err();
+        assert!(err.to_string().contains("--insecure-http"), "{err}");
     }
 
     #[test]
