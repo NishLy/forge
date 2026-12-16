@@ -55,3 +55,50 @@ fn second_build_is_all_cache_hits() {
     assert_eq!(fs::read_to_string(proj.join("greeting.txt")).unwrap(), "hi again\n");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// Needs a rootfs with busybox, e.g. alpine's: FORGE_TEST_ROOTFS=/path/to/alpine. Skipped when unset.
+#[cfg(target_os = "linux")]
+#[test]
+fn services_run_on_a_copy_of_the_build_output() {
+    let Ok(alpine) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    let tmp = std::env::temp_dir().join(format!("forge-build-up-{}", std::process::id()));
+    let proj = tmp.join(format!("buildup{}", std::process::id()));
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("v"), "one").unwrap();
+    let cmd = format!("rm -rf rootfs; mkdir -p rootfs/bin rootfs/lib; cp {alpine}/lib/ld-musl* rootfs/lib; for c in sh cat sleep; do cp {alpine}/bin/busybox rootfs/bin/$c; done; cp v rootfs/v");
+    fs::write(proj.join("forge.build.toml"), format!("[build.root]\ncmd = '{cmd}'\ninputs = ['v']\noutputs = ['rootfs']\n")).unwrap();
+    fs::write(proj.join("forge.toml"), "[services.web]\nbuild = '.'\nreplicas = 2\ncmd = ['sh', '-c', 'echo x >> /written; exec sleep 1000']\n").unwrap();
+    let forge = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_forge"));
+        c.args(args).current_dir(&proj).env("XDG_DATA_HOME", tmp.join("data"));
+        c
+    };
+    let read = |replica: &str, file: &str| String::from_utf8(forge(&["exec", "-f", "forge.toml", replica, "--", "cat", file]).output().unwrap().stdout).unwrap();
+
+    let mut up = forge(&["up"]).spawn().unwrap();
+    let written = || ["web-1", "web-2"].map(|r| read(r, "/written"));
+    for _ in 0..100 {
+        if written().iter().all(|w| !w.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let got = written();
+    fs::write(proj.join("v"), "two").unwrap();
+    let rebuilt = forge(&["build", "."]).status().unwrap().success();
+    let (old, output) = (read("web-1", "/v"), fs::read_to_string(proj.join("rootfs/v")).unwrap());
+    let in_output = proj.join("rootfs/written").exists();
+    assert!(Command::new("kill").args(["-INT", &up.id().to_string()]).status().unwrap().success());
+    up.wait().unwrap();
+    let scratch = fs::read_dir(tmp.join("data/forge/containers")).map_or(0, |d| d.count());
+    // A directory that is named is still the container's own root.
+    assert!(forge(&["run", "./rootfs", "--", "sh", "-c", "echo x > /written"]).status().unwrap().success());
+    let named = proj.join("rootfs/written").exists();
+    assert!(forge(&["unshare", "--", "rm", "-rf", tmp.to_str().unwrap()]).status().unwrap().success());
+
+    assert_eq!(got, ["x\n", "x\n"], "replicas share no files");
+    assert!(!in_output && named);
+    assert!(rebuilt && output == "two");
+    assert_eq!(old, "one", "a build changed the files of a running replica");
+    assert_eq!(scratch, 0);
+}

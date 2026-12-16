@@ -151,6 +151,64 @@ pub fn build(root: &Path, opts: &DockerArgs) -> Result<(String, String)> {
     result
 }
 
+/// Copies `root/rootfs`, what the steps of a service's build made, to an image named after its content.
+pub fn from_rootfs(root: &Path) -> Result<String> {
+    let hashes = Cache::open(&super::cache_dir(), root)?;
+    let mut fields = vec!["rootfs".to_string()];
+    let mut todo = vec!["rootfs".to_string()];
+    while let Some(rel) = todo.pop() {
+        let path = root.join(&rel);
+        let meta = if rel == "rootfs" { fs::metadata(&path)? } else { path.symlink_metadata()? };
+        // What only the container's users may read is known by its size and time.
+        let stat = || format!("{} {}.{}", meta.len(), meta.mtime(), meta.mtime_nsec());
+        let content = if meta.is_symlink() {
+            fs::read_link(&path)?.to_string_lossy().into_owned()
+        } else if meta.is_file() {
+            hashes.hash(&rel).unwrap_or_else(|_| stat())
+        } else if let Ok(entries) = fs::read_dir(&path) {
+            let mut names = entries.map(|e| e?.file_name().into_string().map_err(|n| anyhow::anyhow!("{}/{}: name is not UTF-8", path.display(), n.to_string_lossy()))).collect::<Result<Vec<_>>>()?;
+            names.sort();
+            todo.extend(names.into_iter().map(|n| format!("{rel}/{n}")));
+            String::new()
+        } else {
+            stat()
+        };
+        fields.extend([rel, format!("{:o}", meta.mode()), content]);
+    }
+    hashes.save_stats()?;
+    let id = digest(fields);
+    let prefix = default_name(root);
+    let name = format!("{prefix}:{}", &id[..12]);
+    let dest = image::dir(&name);
+    let lock = image::lock(&dest)?;
+    if let Ok(config) = File::options().append(true).open(dest.join("config.json")) {
+        config.set_modified(SystemTime::now())?; // last use
+    } else {
+        let new = image::aside(&dest)?;
+        let files = new.join("rootfs");
+        fs::create_dir_all(&files)?;
+        let filled = (|| {
+            // As the container's root, who may read all of it.
+            let copied = Command::new(std::env::current_exe()?).args(["unshare", "--", "cp", "-a", "--"]).args([&root.join("rootfs/."), &files]).status()?;
+            if !copied.success() {
+                bail!("could not copy {}", root.join("rootfs").display());
+            }
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
+            let config = json!({"config": {"Env": [format!("PATH={PATH}")]}, "created": image::rfc3339(now)});
+            fs::write(new.join("ref"), &name)?;
+            fs::write(new.join("config.json"), config.to_string())?;
+            image::publish(&new, &dest)
+        })();
+        if let Err(e) = filled {
+            let _ = list::remove_tree(&new);
+            return Err(e);
+        }
+    }
+    drop(lock);
+    remove_old(&prefix);
+    Ok(name)
+}
+
 impl Builder<'_> {
     fn image(&mut self) -> Result<(String, String)> {
         let count = self.file.stages.len();
