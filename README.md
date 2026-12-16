@@ -110,6 +110,7 @@ project it finds. Unchanged steps come from the cache. Only a Dockerfile gives a
   [what is supported](skills/forge/reference.md#dockerfile).
 - `forge.build.toml` and detected steps run **on the host**, not in a container, so build only code you trust.
 - `forge cache serve` shares a build cache between machines, and with `--exec` runs build steps too.
+  It needs a `--token-file` to listen on anything but loopback.
 
 ## More
 

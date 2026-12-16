@@ -334,6 +334,7 @@ enum CacheCmd {
         #[arg(long)]
         dir: PathBuf,
         /// Require `Authorization: Bearer <token>` with the token in this file (clients set FORGE_REMOTE_TOKEN).
+        /// Needed to listen on anything but loopback.
         #[arg(long)]
         token_file: Option<PathBuf>,
         /// Evict least recently used objects above this size.
