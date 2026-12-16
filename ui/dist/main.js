@@ -1,6 +1,6 @@
 // Shared state, polling, navigation and the Containers view.
 
-import { bytes, merge, plain, port, sample } from './lib.js'
+import { bytes, enginePath, merge, plain, port, sample } from './lib.js'
 import { MAX_SAMPLES } from './chart.js'
 import { detail } from './detail.js'
 import { hubView, imagesView } from './images.js'
@@ -123,7 +123,8 @@ function containersView() {
 
   async function add() {
     try {
-      const file = await pickFile({ title: 'Add a forge.toml', filters: [{ name: 'forge project', extensions: ['toml'] }] })
+      const picked = await pickFile({ title: 'Add a forge.toml', filters: [{ name: 'forge project', extensions: ['toml'] }] })
+      const file = picked && enginePath(picked)
       if (file && !app.project(file)) saveAdded([...added, file])
       draw()
     } catch (e) {

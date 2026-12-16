@@ -13,7 +13,8 @@ them all in reverse start order.
 - **Hot reload.** Changes under a service's `watch` paths or `build` dir (ignoring `target/`, `.git/`,
   `node_modules/`) are debounced for 200 ms, then that service is rebuilt (if it has `build`) and it and
   everything that depends on it are restarted. Other services keep running. If the build fails, the old
-  version keeps running.
+  version keeps running. On Windows, files on `C:\` and other drives are checked every half second or more,
+  depending on how many there are.
 - **Builds.** A `build` service's dir is built with `forge build` (steps from its
   `forge.build.toml`, else its `Dockerfile`, else a detected Cargo/npm/Python/Go project). A Dockerfile
   gives the image to run; steps must produce a `rootfs` directory there, which becomes the container's

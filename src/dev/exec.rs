@@ -43,9 +43,12 @@ pub fn app_pid(init: u32) -> Option<u32> {
 /// The environment of `app`. Call it inside the container: outside, we may not read that of another user's process.
 pub fn app_env(app: Option<u32>) -> Vec<CString> {
     let bytes = app.and_then(|p| fs::read(format!("/proc/{p}/environ")).ok()).unwrap_or_default();
-    let env: Vec<_> = bytes.split(|c| *c == 0).filter(|v| !v.is_empty()).filter_map(|v| CString::new(v).ok()).collect();
-    // Nothing there: it has not started yet.
-    if env.is_empty() { vec![c"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()] } else { env }
+    let mut env: Vec<_> = bytes.split(|c| *c == 0).filter(|v| !v.is_empty()).filter_map(|v| CString::new(v).ok()).collect();
+    // It has not started yet, or wrote its title over its environment, as nginx does.
+    if !env.iter().any(|v| v.to_bytes().starts_with(b"PATH=")) {
+        env.push(c"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    }
+    env
 }
 
 /// Join the container's namespaces named in `ns` (`user` first, so we hold capabilities over the rest) and its root.

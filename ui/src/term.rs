@@ -1,6 +1,6 @@
 //! Shells in containers: `forge exec` on a pseudo-terminal, its output streamed to the page.
 
-use crate::{Reply, arg, blocking, command, not_started};
+use crate::{Reply, blocking, command, not_started, shell_args};
 use std::{
     collections::HashMap,
     fs::File,
@@ -29,7 +29,7 @@ pub fn term_open(terms: State<Terminals>, file: String, replica: String, rows: u
     }
     let dup = || slave.try_clone().map_err(|e| e.to_string());
     let mut cmd = command();
-    cmd.args(["exec", &arg("file", &file), &replica, "--", "sh", "-c", "command -v bash >/dev/null && exec bash; exec sh"]);
+    cmd.args(shell_args(&file, &replica));
     cmd.env("TERM", "xterm-256color").stdin(dup()?).stdout(dup()?).stderr(slave);
     unsafe {
         cmd.pre_exec(|| if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 { Err(Error::last_os_error()) } else { Ok(()) })

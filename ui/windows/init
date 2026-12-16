@@ -1,0 +1,51 @@
+#!/bin/sh
+# PID 1 of forge's own VM: the disk, the network and the agent that ui/src/vm talks to.
+if [ "$1" != ready ]; then
+    # Containers need pivot_root, which the kernel refuses on an initramfs.
+    mkdir /new && mount -t tmpfs -o size=80% root /new
+    for d in bin etc home init lib opt root sbin srv usr var; do cp -a /$d /new/; done
+    mkdir -p /new/dev /new/proc /new/sys /new/run /new/mnt && mkdir -m 1777 /new/tmp
+    exec switch_root /new /init ready
+fi
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o mode=620,ptmxmode=666 devpts /dev/pts
+mount -t tmpfs -o mode=1777 shm /dev/shm
+mount -t cgroup2 cgroup /sys/fs/cgroup
+mount --make-rshared /
+exec </dev/console >/dev/console 2>&1
+for m in $(cat /etc/forge-modules); do modprobe "$m" 2>/dev/null; done
+echo 1 > /proc/sys/net/ipv4/ip_forward
+chmod 666 /dev/net/tun # as udev does; pasta needs it
+ip link set lo up
+
+arg() { sed -n "s/.*\bforge\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+if [ -n "$(arg ip)" ]; then
+    for i in $(seq 100); do [ -e /sys/class/net/eth0 ] && break; sleep 0.02; done
+    ip addr add "$(arg ip)" dev eth0 && ip link set eth0 up && ip route add default via "$(arg gw)"
+    # The agent, which asks Windows. Not by 127.0.0.1, which pasta warns about.
+    echo "nameserver $(arg ip | cut -d/ -f1)" > /etc/resolv.conf
+fi
+
+for i in $(seq 250); do [ -b /dev/sda ] && break; sleep 0.02; done
+# Only a disk that was never used: one that doesn't mount may still have the user's data.
+if cmp -s -n 65536 /dev/sda /dev/zero; then
+    mkfs.ext4 -q -E lazy_itable_init=1,lazy_journal_init=1 /dev/sda
+else
+    e2fsck -p /dev/sda
+fi
+if ! mount -o noatime /dev/sda /home/forge; then
+    echo "forge-vm: error: cannot mount the disk"
+    poweroff -f
+fi
+chown forge:forge /home/forge
+if [ -x /usr/local/bin/vm-test ]; then # put in by test-vm.sh
+    vm-test
+    echo "forge-vm: exit $?"
+    sync
+    poweroff -f
+fi
+while true; do forge vm-agent; echo "forge-vm: agent ended ($?)"; sleep 1; done

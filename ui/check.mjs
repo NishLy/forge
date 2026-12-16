@@ -2,11 +2,13 @@
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { ICONS } from './dist/icons.js'
-import { bytes, ceiling, merge, mount, plain, port, sample, words } from './dist/lib.js'
+import { bytes, ceiling, enginePath, merge, mount, plain, port, sample, words } from './dist/lib.js'
 
 assert.equal(plain('\x1b[1;32mapi |\x1b[0m ok\r\n'), 'api | ok\n')
 assert.equal(plain('\x1b]0;title\x07a\x1b]8;;http://x\x1b\\b\x1b(Bc\x1b[?25ld'), 'abcd')
 assert.equal(plain('[1m] <b>é</b>'), '[1m] <b>é</b>')
+
+assert.deepEqual(['C:\\a b\\forge.toml', 'D:/p/forge.toml', '/a\\b/forge.toml'].map(enginePath), ['/mnt/c/a b/forge.toml', '/mnt/d/p/forge.toml', '/a\\b/forge.toml'])
 
 const demo = { project: 'demo', file: '/a/forge.toml', running: true, replicas: [] }
 const list = merge([demo], ['/a/forge.toml', '/b/shop/forge.toml'])

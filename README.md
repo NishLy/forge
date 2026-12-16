@@ -21,7 +21,7 @@ forge is at version 0.1.0, and its commands and file formats may still change.
 | Start to first output, `echo hi` | 4.7 ms | 204 ms | 132 ms |
 | Three-container demo up, all healthy | 409 ms | 2,659 ms | 868 ms |
 | Cold build of a small Go service | 5.2 s | 6.5 s | 6.8 s |
-| HTTP through a published port, 8 clients | 39,624 req/s | 27,503 req/s | 28,522 req/s |
+| HTTP through a published port on localhost, 8 clients | 39,624 req/s | 27,503 req/s | 28,522 req/s |
 | Memory always in use | 0 | 164 MiB | 0.6 MiB |
 
 These are medians from one machine under WSL2 (one 10 s run for HTTP). Image pulls, disk speed and
@@ -125,8 +125,9 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 - **Several machines:** `forge agent` runs on each node and `forge cluster up` spreads the services over them,
   over plain HTTP. See [examples/cluster](examples/cluster).
 - **Kubelet:** `forge cri` serves the Kubernetes CRI. Build with `--features cri`.
-- **Windows:** `forge run` runs Windows programs from a folder in an AppContainer, and `forge build` works
-  without Dockerfiles. Linux images and projects don't work on Windows yet.
+- **Windows:** `forge.exe` is the command and the desktop app in one file. It runs Linux images and projects in
+  a small VM of its own or in WSL 2, and Windows programs from a folder in an AppContainer. See
+  [how, and what doesn't work yet](docs/ui.md#windows).
 
 ## Limits
 

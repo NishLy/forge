@@ -500,6 +500,7 @@ fn remount_ro(target: &Path) -> Result<()> {
         (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
         (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
         (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
+        #[cfg(not(target_env = "musl"))] // not in its statvfs; a remount without an atime flag keeps the old one
         (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
     ] {
         if have.contains(fs) {
@@ -541,7 +542,7 @@ fn loopback_up() {
             *d = *s as libc::c_char;
         }
         ifr.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        libc::ioctl(fd, libc::SIOCSIFFLAGS, &ifr);
+        libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifr);
         libc::close(fd);
     }
 }
