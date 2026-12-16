@@ -67,7 +67,14 @@ struct Peer {
     /// Address -> the names DNS gave it under, for name rules.
     // shortcut: kept for the container's life, TTLs ignored; expire entries if long-lived containers resolve a lot.
     resolved: Resolved,
+    /// Names that DNS refused it because of its `egress`: each is logged once.
+    denied: Vec<String>,
+    /// The project's own names, which every container may ask for.
+    own: Arc<Vec<String>>,
 }
+
+/// So many refused names are logged per container: one that tunnels through DNS makes up new ones all the time.
+const DENIED: usize = 50;
 
 /// Service -> the address its name stands for, whichever replicas serve it.
 pub type Vips = BTreeMap<String, Ipv4Addr>;
@@ -197,7 +204,7 @@ impl Net {
 
     /// The same from an earlier controller; `update` fills in the rest.
     pub fn restore(&self, addr: Ipv4Addr, run_pid: u32, resolved: Resolved) {
-        let peer = Peer { name: String::new(), link: format!("fc{run_pid}"), policy: Policy::default(), resolved };
+        let peer = Peer { name: String::new(), link: format!("fc{run_pid}"), policy: Policy::default(), resolved, denied: vec![], own: Arc::default() };
         self.peers.lock().unwrap().insert(addr, peer);
     }
 
@@ -223,13 +230,15 @@ impl Net {
             self.hosts_text = hosts;
         }
 
+        let own = policies.keys().chain(members.iter().map(|m| &m.name)).map(|n| n.to_ascii_lowercase()).collect();
+        let own: Arc<Vec<String>> = Arc::new(own);
         {
             let mut peers = self.peers.lock().unwrap();
             let mut old = std::mem::take(&mut *peers);
             for (m, p) in &with {
                 let link = format!("fc{}", m.run_pid);
-                let resolved = old.remove(&m.addr).filter(|o| o.link == link).map(|o| o.resolved).unwrap_or_default();
-                peers.insert(m.addr, Peer { name: m.name.clone(), link, policy: (*p).clone(), resolved });
+                let (resolved, denied) = old.remove(&m.addr).filter(|o| o.link == link).map(|o| (o.resolved, o.denied)).unwrap_or_default();
+                peers.insert(m.addr, Peer { name: m.name.clone(), link, policy: (*p).clone(), resolved, denied, own: own.clone() });
             }
         }
 
@@ -237,7 +246,7 @@ impl Net {
             let peers = self.peers.clone();
             thread::spawn(move || serve_relay(relay, peers));
             let peers = self.peers.clone();
-            thread::spawn(move || serve_dns(dns, peers));
+            thread::spawn(move || serve_dns(dns, peers, upstream_resolver()));
         }
 
         let rules = ruleset(&with, &self.vips, self.pasta.is_some());
@@ -440,19 +449,39 @@ fn allowed(p: &Peer, dst: SocketAddrV4) -> bool {
     p.policy.egress.is_empty() || p.policy.egress.iter().any(|e| e.allows(ip, dst.port(), names))
 }
 
-/// DNS on the gateway: forwarded to the host's resolver for containers with internet, REFUSED otherwise.
+/// May the container send this query to the host's resolver? With `egress` rules only for a name they allow, or
+/// one of the project's: whoever runs a domain sees the names asked for in it, and they can carry data.
+fn may_ask(p: &mut Peer, query: &[u8]) -> bool {
+    if !p.policy.internet || p.policy.egress.is_empty() {
+        return p.policy.internet;
+    }
+    let name = question(query).map(|(name, _)| name);
+    if name.as_ref().is_some_and(|n| p.own.contains(n) || p.policy.egress.iter().any(|e| e.names(n))) {
+        return true;
+    }
+    let name = name.unwrap_or_else(|| "an unreadable name".into());
+    if p.denied.len() < DENIED && !p.denied.contains(&name) {
+        eprintln!("forge: egress denied: {} -> DNS for {}", p.name, name.escape_debug());
+        p.denied.push(name);
+        if p.denied.len() == DENIED {
+            eprintln!("forge: egress denied: {} asks for many names; the rest are refused without a word", p.name);
+        }
+    }
+    false
+}
+
+/// DNS on the gateway: forwarded to the host's resolver if the container may ask, REFUSED otherwise.
 /// Answers are remembered per container, so `egress` name rules can match the addresses they produced.
 // shortcut: UDP only; a truncated answer's TCP retry fails. Add TCP on port 53 if large answers matter.
-fn serve_dns(sock: UdpSocket, peers: Peers) {
-    let upstream = upstream_resolver();
+fn serve_dns(sock: UdpSocket, peers: Peers, upstream: SocketAddr) {
     let mut buf = [0u8; 1500];
     loop {
         let Ok((n, SocketAddr::V4(src))) = sock.recv_from(&mut buf) else { continue };
         let query = buf[..n].to_vec();
-        let internet = peers.lock().unwrap().get(src.ip()).is_some_and(|p| p.policy.internet);
+        let forward = peers.lock().unwrap().get_mut(src.ip()).is_some_and(|p| may_ask(p, &query));
         let (Ok(sock), peers) = (sock.try_clone(), peers.clone()) else { continue };
         thread::spawn(move || {
-            let reply = if internet { ask(&query, upstream).ok() } else { None };
+            let reply = if forward { ask(&query, upstream).ok() } else { None };
             let Some(reply) = reply.or_else(|| refused(&query)) else { return };
             if let Some((name, ips)) = answers(&reply)
                 && let Some(p) = peers.lock().unwrap().get_mut(src.ip())
@@ -494,10 +523,13 @@ fn refused(query: &[u8]) -> Option<Vec<u8>> {
     Some(r)
 }
 
-/// The question's name (lowercase) and the A records of a DNS response.
-fn answers(msg: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
-    let u16_at = |i: usize| Some(u16::from_be_bytes([*msg.get(i)?, *msg.get(i + 1)?]));
-    if u16_at(4)? != 1 {
+fn u16_at(msg: &[u8], i: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*msg.get(i)?, *msg.get(i + 1)?]))
+}
+
+/// The name (lowercase) of a DNS message's only question, and where the question ends.
+fn question(msg: &[u8]) -> Option<(String, usize)> {
+    if u16_at(msg, 4)? != 1 {
         return None;
     }
     let mut i = 12;
@@ -511,12 +543,21 @@ fn answers(msg: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
         if len > 63 {
             return None; // questions aren't compressed
         }
-        labels.push(std::str::from_utf8(msg.get(i..i + len)?).ok()?.to_ascii_lowercase());
+        let label = std::str::from_utf8(msg.get(i..i + len)?).ok()?;
+        if label.contains('.') {
+            return None; // it would read as two labels, and pass for a name in another domain
+        }
+        labels.push(label.to_ascii_lowercase());
         i += len;
     }
-    i += 4; // type, class
+    Some((labels.join("."), i + 4)) // type, class
+}
+
+/// The question's name and the A records of a DNS response.
+fn answers(msg: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
+    let (name, mut i) = question(msg)?;
     let mut ips = Vec::new();
-    for _ in 0..u16_at(6)? {
+    for _ in 0..u16_at(msg, 6)? {
         // Owner name: labels, ended by a zero byte or a 2-byte compression pointer.
         loop {
             let len = *msg.get(i)?;
@@ -529,7 +570,7 @@ fn answers(msg: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
                 break;
             }
         }
-        let (kind, len) = (u16_at(i)?, u16_at(i + 8)? as usize);
+        let (kind, len) = (u16_at(msg, i)?, u16_at(msg, i + 8)? as usize);
         i += 10;
         if kind == 1 && len == 4 {
             let d = msg.get(i..i + 4)?;
@@ -537,7 +578,7 @@ fn answers(msg: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
         }
         i += len;
     }
-    Some((labels.join("."), ips))
+    Some((name, ips))
 }
 
 #[cfg(test)]
@@ -562,6 +603,61 @@ mod tests {
         assert_eq!(answers(&m[..m.len() - 2]), None);
         let r = refused(&m[..12]).unwrap();
         assert_eq!((r[0], r[2] & 0x80, r[3] & 0x0f), (0x12, 0x80, 5));
+    }
+
+    #[test]
+    fn asks_upstream_only_for_names_that_egress_allows() {
+        let wait = Some(Duration::from_millis(500));
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        upstream.set_read_timeout(wait).unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_read_timeout(wait).unwrap();
+        let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.connect(dns.local_addr().unwrap()).unwrap();
+        let peers = Peers::default();
+        let (p, to) = (peers.clone(), upstream.local_addr().unwrap());
+        thread::spawn(move || serve_dns(dns, p, to));
+
+        let policy = |rules: &[&str]| {
+            let egress = rules.iter().map(|r| Egress::parse(r).unwrap()).collect();
+            let own = Arc::new(vec!["db".to_string()]);
+            let peer = Peer { name: "app-1".into(), link: String::new(), policy: Policy { internet: true, egress, ..Default::default() }, resolved: Resolved::new(), denied: vec![], own };
+            peers.lock().unwrap().insert(Ipv4Addr::LOCALHOST, peer);
+        };
+        // Does a query for these labels reach the upstream? If not, it is refused.
+        let asks = |labels: &[&str]| {
+            let mut q = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            labels.iter().for_each(|l| q.extend([&[l.len() as u8], l.as_bytes()].concat()));
+            q.extend([0, 0, 1, 0, 1]);
+            client.send(&q).unwrap();
+            let mut b = [0u8; 600];
+            if let Ok((n, from)) = upstream.recv_from(&mut b) {
+                assert_eq!(b[..n], q);
+                // www.example.com is a CNAME there: the answer has another name's address.
+                b[7] = 2;
+                let rr = b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x07\x04edge\xc0\x0c\x04edge\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x05\x06\x07\x08";
+                upstream.send_to(&[&b[..n], rr].concat(), from).unwrap();
+                assert_eq!(client.recv(&mut b).unwrap(), n + rr.len());
+                return true;
+            }
+            client.recv(&mut b).unwrap();
+            assert_eq!((b[0], b[3] & 0xf), (0x12, 5));
+            false
+        };
+        policy(&["www.example.com:443", "*.cdn.net", "10.0.0.0/8"]);
+        assert!(asks(&["WWW", "example", "com"]) && asks(&["a", "cdn", "net"]) && asks(&["db"]));
+        assert!(allowed(&peers.lock().unwrap()[&Ipv4Addr::LOCALHOST], "5.6.7.8:443".parse().unwrap()), "through the CNAME");
+        assert!(!asks(&["secret", "evil", "example"]) && !asks(&["secret", "www", "example", "com"]) && !asks(&["cdn", "net"]));
+        assert!(!asks(&["secret.www", "example", "com"]) && !asks(&["www.example", "com"]) && !asks(&["a.cdn", "net"]), "a dot in a label");
+        assert!(!asks(&["4", "3", "2", "1", "in-addr", "arpa"]) && !asks(&["api"]));
+        assert!(!asks(&["secret", "evil", "example"]));
+        assert_eq!(peers.lock().unwrap()[&Ipv4Addr::LOCALHOST].denied.len(), 6, "each name is logged once");
+        policy(&["10.0.0.0/8"]);
+        assert!(!asks(&["www", "example", "com"]));
+        policy(&["0.0.0.0/0:443"]);
+        assert!(asks(&["www", "example", "com"]));
+        policy(&[]);
+        assert!(asks(&["any", "thing"]));
     }
 
     #[test]
