@@ -112,7 +112,8 @@ from another shell, then `forge down`.
 `down --volumes` deletes it.
 
 **Project network.** In `dev` and `up`, every service is on 10.88.0.0/16 and reachable by its service
-name (`redis://cache:6379`). `ingress = ["web"]` lets only `web` connect to a service.
+name (`redis://cache:6379`). In `up` that name is one fixed address, and each new connection to it goes to the next
+healthy replica (per connection, not per request: an HTTP/2 client stays on one); `cache-1` names one replica. `ingress = ["web"]` lets only `web` connect to a service.
 `internet = false` cuts a service off from outside, but it stays on the project network. `egress`
 allow-lists outside destinations.
 

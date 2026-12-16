@@ -43,6 +43,9 @@ struct State {
     /// The network holder's and pasta's pids, for that new one.
     #[serde(default)]
     net: Option<(u32, Option<u32>)>,
+    /// Services' addresses: they stay when the controller changes.
+    #[serde(default)]
+    vips: net::Vips,
     file: PathBuf,
     /// service -> (wanted replicas, spec hash)
     desired: BTreeMap<String, (u32, String)>,

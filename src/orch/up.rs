@@ -170,7 +170,7 @@ pub fn up(file: &Path) -> Result<()> {
     if let Some(st) = old.as_ref().filter(|st| alive(st.controller, "up")) {
         bail!("project {project} is already up (controller pid {})", st.controller);
     }
-    let net = old.as_ref().and_then(|st| Net::adopt(&project, "up", st.net?, &mut kept));
+    let net = old.as_ref().and_then(|st| Net::adopt(&project, "up", st.net?, st.vips.clone(), &mut kept));
     if net.is_none() && let Some(st) = old.take() {
         if st.replicas.iter().any(|r| alive(r.pid, &r.name)) {
             println!("forge: stopping what an earlier controller of project {project} left");
@@ -425,6 +425,7 @@ impl Ctl {
             );
         }
         self.policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), Policy::of(s)?))).collect::<Result<_>>()?;
+        self.net.add_vips(svcs.keys())?;
         self.scalers = svcs
             .iter()
             .filter_map(|(n, s)| {
@@ -688,6 +689,7 @@ impl Ctl {
             controller: std::process::id(),
             keeper: self.kept.on().then(std::os::unix::process::parent_id),
             net: Some((self.net.holder(), self.net.pasta())),
+            vips: self.net.vips().clone(),
             file: self.file.clone(),
             desired: self.svcs.iter().map(|(n, s)| (n.clone(), (self.wanted(n), format!("{:016x}", s.hash)))).collect(),
             replicas: self
