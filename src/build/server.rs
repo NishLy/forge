@@ -2,7 +2,7 @@
 //! (`GET`/`HEAD`/`PUT /cas/<sha256>` and `/ac/<key>`), and with `--exec` a remote build worker:
 //!
 //! `POST /exec` with JSON `{"key", "cmd", "env": {..}, "inputs": "<manifest>", "outputs": [..]}`, where
-//! `inputs` is the step's input tree as manifest lines (`f|x|l <sha256> <path>`) whose blobs the client
+//! `inputs` is the step's input tree as manifest lines (see `cache.rs`) whose blobs the client
 //! has already uploaded to `/cas`. The worker materializes them in a fresh dir under `DIR/exec`, runs
 //! `cmd` there, stores the outputs in its CAS and the manifest in `/ac/<key>`, then answers 200 (the body
 //! is the manifest), or 422 with the command's output if it failed. The client then pulls `ac/<key>`
@@ -183,7 +183,7 @@ impl State {
             let cache = Cache::open(&self.dir, &work)?;
             // Every tree path is allowed; restore still rejects unsafe paths, bad digests and symlinked parents.
             let paths: Vec<String> = a.inputs.lines().filter_map(|l| l.splitn(3, ' ').nth(2)).map(String::from).collect();
-            if let Err(e) = cache.restore(&a.inputs, &paths) {
+            if let Err(e) = cache.restore(&cache::no_setuid(&a.inputs), &paths) {
                 return Ok(Reply::Status(400, format!("input tree: {e:#}\n")));
             }
             let step = Step { cmd: a.cmd, env: a.env, outputs: a.outputs, ..Default::default() };
@@ -196,7 +196,11 @@ impl State {
             self.added(size + manifest.len() as u64)?;
             Ok(Reply::Status(200, manifest))
         })();
-        let _ = fs::remove_dir_all(&work);
+        if fs::remove_dir_all(&work).is_err() {
+            // Directories that the step or its inputs made read-only.
+            let _ = std::process::Command::new("chmod").args(["-R", "u+rwX"]).arg(&work).status();
+            let _ = fs::remove_dir_all(&work);
+        }
         res
     }
 
@@ -344,18 +348,18 @@ mod tests {
         st.handle("PUT", &format!("/cas/{}", sha(input)), None, &mut &input[..]);
         let key = sha(b"key");
         let action = serde_json::json!({
-            "key": key, "cmd": "mkdir out && ./run.sh > out/o", "env": {},
-            "inputs": format!("x {} run.sh\n", sha(input)), "outputs": ["out"],
+            "key": key, "cmd": "mkdir -p out/closed/d && ./run.sh > out/o && chmod 555 out/closed", "env": {},
+            "inputs": format!("f755 {} run.sh\n", sha(input)), "outputs": ["out"],
         })
         .to_string();
         let Reply::Status(200, manifest) = st.handle("POST", "/exec", None, &mut action.as_bytes()) else { panic!("exec failed") };
-        assert!(manifest.contains(&format!("f {} out/o", sha(b"hi\n"))), "{manifest}");
+        assert!(manifest.contains(&format!(" {} out/o", sha(b"hi\n"))), "{manifest}");
         assert_eq!(fs::read_to_string(d.join("ac").join(&key)).unwrap(), manifest);
         assert_eq!(fs::read_dir(d.join("exec")).unwrap().count(), 0, "work dir removed");
         let fail = serde_json::json!({"key": key, "cmd": "echo boom; exit 3", "inputs": "", "outputs": []}).to_string();
         let Reply::Status(422, msg) = st.handle("POST", "/exec", None, &mut fail.as_bytes()) else { panic!() };
         assert!(msg.contains("boom"), "{msg}");
-        let evil = serde_json::json!({"key": key, "cmd": "true", "inputs": format!("f {} ../x\n", sha(input)), "outputs": []}).to_string();
+        let evil = serde_json::json!({"key": key, "cmd": "true", "inputs": format!("f644 {} ../x\n", sha(input)), "outputs": []}).to_string();
         assert_eq!(status(st.handle("POST", "/exec", None, &mut evil.as_bytes())), 400);
     }
 }

@@ -295,23 +295,22 @@ fn run_step(root: &Path, step: &Step, dep_keys: &[String], tree_keys: &[String],
     let (remote, remote_exec) = (remote.map(|r| r.0), remote.is_some_and(|r| r.1));
     let inputs = cache.inputs(&step.inputs, skip)?;
     let key = cache::key(step, &inputs, dep_keys);
-    if let Some(m) = cache.lookup(&key) {
-        cache.restore(&m, &step.outputs)?;
+    // An entry that can't be restored is no hit: running the step replaces it.
+    let restored = |m: &String| cache.restore(m, &step.outputs).inspect_err(|e| eprintln!("warning: cache entry {key}: {e:#}; not used")).is_ok();
+    if cache.lookup(&key).as_ref().is_some_and(restored) {
         return Ok((key, Outcome::Cached));
     }
-    if let Some(m) = remote.and_then(|r| cache.pull(r, &key)) {
-        match cache.restore(&m, &step.outputs) {
-            Ok(()) => return Ok((key, Outcome::Remote)),
-            Err(e) => eprintln!("warning: remote cache entry {key}: {e:#}; building locally"),
-        }
+    if remote.and_then(|r| cache.pull(r, &key)).as_ref().is_some_and(restored) {
+        return Ok((key, Outcome::Remote));
     }
     if let Some(r) = remote.filter(|_| remote_exec) {
         let tree = cache.input_tree(&inputs, tree_keys)?;
         let action = serde_json::json!({ "key": key, "cmd": step.cmd, "env": step.env, "inputs": tree, "outputs": step.outputs });
         if cache.upload(r, &tree) && r.exec(action.to_string().as_bytes())? {
             let m = cache.pull(r, &key).context("the remote worker ran the step but its result is not in the remote cache")?;
-            cache.restore(&m, &step.outputs)?;
-            return Ok((key, Outcome::Exec));
+            if restored(&m) {
+                return Ok((key, Outcome::Exec));
+            }
         }
     }
     exec(root, step)?;
@@ -414,6 +413,28 @@ mod tests {
         assert_eq!(build(), expect([("a", Cached), ("b", Cached), ("c", Cached)]));
         assert_eq!(fs::read_to_string(root.join("out_b/f")).unwrap(), "AB");
         assert_eq!(fs::read_to_string(root.join("log")).unwrap().lines().count(), 6, "3 + 1 + 2 commands ran");
+    }
+
+    #[test]
+    fn a_damaged_entry_is_built_again_and_replaced() {
+        let d = tmpdir("damaged");
+        let root = d.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let (s, o) = (steps("[build.a]\ncmd = \"mkdir -p out && echo a > out/f\"\noutputs = [\"out\"]\n"), opts(&d.join("cache"), 1, None));
+        let run = || {
+            let _ = fs::remove_dir_all(root.join("out"));
+            let outcome = build(&root, &s, &o).unwrap()["a"];
+            (outcome, fs::read_to_string(root.join("out/f")).unwrap())
+        };
+        let file = |sub: &str| fs::read_dir(d.join("cache").join(sub)).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(run(), (Outcome::Built, "a\n".into()));
+        fs::write(file("cas"), "b\n").unwrap();
+        assert_eq!(run(), (Outcome::Built, "a\n".into()));
+        fs::remove_file(file("cas")).unwrap();
+        assert_eq!(run(), (Outcome::Built, "a\n".into()));
+        fs::write(file("ac"), "").unwrap();
+        assert_eq!(run(), (Outcome::Built, "a\n".into()));
+        assert_eq!(run(), (Outcome::Cached, "a\n".into()));
     }
 
     #[test]

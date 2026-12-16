@@ -77,7 +77,8 @@ env = { CGO_ENABLED = "0" }
 ```
 
 The local cache is in `$XDG_DATA_HOME/forge/cache`. `--remote-cache URL` reads from and writes to a
-shared HTTP cache in the bazel-remote layout.
+shared HTTP cache in the bazel-remote layout. A cached step's files, links and empty directories come back with
+their modes, but setuid and setgid bits only from the local cache.
 
 ## Dockerfile
 
