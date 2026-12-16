@@ -108,7 +108,7 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
   here, with `up -d`, or with output that isn't a terminal. A log file that grows past 10 MB becomes `NAME.log.1` and starts afresh; stopping a project
   deletes them.
 - Memory is the sum of the processes' resident memory, or the cgroup's figure for services with limits.
-- Containers of `forge dev` and `forge run` are not listed.
+- Containers of `forge dev` and of `forge run` without `-d` are not listed.
 - A project you added, or stopped here, stays listed; **Remove** only takes it off the list.
 - The bar at the bottom shows the CPU and memory of all running containers together; 100% CPU is one core.
 - The **Console** shows what you asked forge to do and what it printed, such as the progress of a pull. It opens

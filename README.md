@@ -32,25 +32,54 @@ has the method, rootless Docker, Windows and the caveats.
 
 ## Install
 
-Build it from source with a recent stable Rust (edition 2024):
+There are no ready-made binaries yet, so you build forge from source. These steps start from a bare Ubuntu or
+Debian, also one in WSL 2. Run them in one terminal, in this order.
 
-```sh
-git clone https://github.com/NishLy/forge.git
-cd forge
-cargo install --path .
-```
+1. Install the build tools, and the programs forge uses when it runs:
 
-On Linux, forge also uses these tools:
+   ```sh
+   sudo apt update
+   sudo apt install -y build-essential curl git ca-certificates iproute2 nftables uidmap
+   ```
 
-| Tool | Package | Needed for |
-|---|---|---|
-| `ip`, `nft` | iproute2, nftables | `forge dev` and `forge up` |
-| `newuidmap`, `newgidmap` | uidmap | Images that switch to a non-root user. Your user also needs a range in `/etc/subuid` and `/etc/subgid`. |
-| `pasta` | passt | Optional: UDP and ping from `dev` and `up` services. Without it they get TCP and DNS only. |
+2. Install Rust, and let this terminal find it (and later `forge`) at once. New terminals do so by themselves:
 
-**Ubuntu 23.10 and later** block unprivileged user namespaces until you add an AppArmor profile for forge.
-The error shows how, and so does
-[the troubleshooting section](skills/forge/reference.md#troubleshooting).
+   ```sh
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+   . "$HOME/.cargo/env"
+   ```
+
+3. Build and install forge:
+
+   ```sh
+   git clone https://github.com/NishLy/forge.git
+   cd forge
+   cargo install --locked --path .
+   ```
+
+4. Give your user a range of user ids, if it has none (root usually doesn't). Images that switch to another user,
+   such as databases, need it:
+
+   ```sh
+   me=$(id -un)
+   grep -q "^$me:" /etc/subuid || sudo usermod --add-subuids 300000-365535 "$me"
+   grep -q "^$me:" /etc/subgid || sudo usermod --add-subgids 300000-365535 "$me"
+   ```
+
+5. Check it:
+
+   ```sh
+   forge run alpine -- echo it works
+   ```
+
+If a terminal that was already open says `forge: command not found`, run `. "$HOME/.cargo/env"` in it.
+
+**Ubuntu 23.10 and later**, outside WSL, block unprivileged user namespaces until you add an AppArmor profile for
+forge. The error shows how, and so does [the troubleshooting section](skills/forge/reference.md#troubleshooting).
+
+On other distributions, install the same programs: a C compiler, `curl`, `git`, `ip` and `nft` (for `forge dev`,
+`forge up` and `forge run -d`), and `newuidmap` and `newgidmap`. Optional: `pasta`, from the package `passt`, gives
+services UDP and ping; without it they get TCP and DNS only.
 
 ## Run a container
 
@@ -59,8 +88,34 @@ forge run alpine -- sh
 forge run -p 127.0.0.1:8080:8000 -v ./site:/site:ro python:3-alpine -- python -m http.server -d /site
 ```
 
-The image is pulled on first use. Containers started with `forge run` can take connections on published
-ports but have no outbound internet; services in a project do.
+The image is pulled on first use. In the foreground, a container can take connections on published ports but has no
+outbound internet.
+
+`-d` runs it in the background, as a project of its own named after `--name`. It then has internet access and is
+restarted if it crashes. It prints how to read its log. `forge rm NAME` stops and deletes it.
+
+`-v data:/path`, with no `/` before the colon, is a named volume. It belongs to that `--name` and is kept after
+`forge rm`; `forge volume-rm NAME/data` deletes it. For a folder here, write `-v ./data:/path`.
+
+### MariaDB in WSL, DBeaver on Windows
+
+In the WSL terminal:
+
+```sh
+forge run -d --name mariadb11 -p 127.0.0.1:3306:3306 \
+  -e MARIADB_ROOT_PASSWORD=root -e MARIADB_DATABASE=app \
+  -e MARIADB_USER=app -e MARIADB_PASSWORD=secret \
+  -v mariadb_data:/var/lib/mysql mariadb:11.4
+```
+
+The first start sets up the database, which takes a few seconds. Then, in DBeaver on Windows, make a new **MariaDB**
+connection with host `127.0.0.1`, port `3306`, database `app`, user `app` and password `secret`.
+
+- Keep a WSL terminal open: Windows stops WSL, and the database with it, soon after the last one closes.
+- After that, or after a restart, start it again: `forge up -d -f ~/.local/share/forge/apps/mariadb11/forge.toml`.
+- If MySQL or MariaDB already runs on Windows, use another port, such as `-p 127.0.0.1:3307:3306`, and 3307 in DBeaver.
+
+`tests/mariadb.sh` checks all of this, also that Windows reaches the port.
 
 ## Run a project
 
@@ -149,6 +204,7 @@ files there belong to other user ids; delete them with `forge unshare -- rm -rf 
 ```sh
 cargo test
 FORGE=$PWD/target/release/forge examples/demo/test.sh   # end to end, after cargo build --release
+FORGE=$PWD/target/release/forge tests/mariadb.sh        # run -d, a named volume and, on WSL, a connection from Windows
 FORGE=$PWD/target/release/forge tests/images.sh         # 20 popular images, pulls several GB
 ```
 
