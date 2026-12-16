@@ -112,7 +112,7 @@ fn cache_dir() -> PathBuf {
 }
 
 /// Is `root` built from its Dockerfile? `forge.build.toml` goes first, detected languages after.
-fn uses_dockerfile(root: &Path) -> bool {
+pub fn uses_dockerfile(root: &Path) -> bool {
     !root.join("forge.build.toml").is_file() && root.join("Dockerfile").is_file()
 }
 

@@ -21,7 +21,7 @@ forge is at version 0.1.0, and its commands and file formats may still change.
 | Start to first output, `echo hi` | 4.7 ms | 204 ms | 132 ms |
 | Three-container demo up, all healthy | 409 ms | 2,659 ms | 868 ms |
 | Cold build of a small Go service | 5.2 s | 6.5 s | 6.8 s |
-| HTTP through a published port, 8 clients | 39,624 req/s | 27,503 req/s | 28,522 req/s |
+| HTTP through a published port on localhost, 8 clients | 39,624 req/s | 27,503 req/s | 28,522 req/s |
 | Memory always in use | 0 | 164 MiB | 0.6 MiB |
 
 These are medians from one machine under WSL2 (one 10 s run for HTTP). Image pulls, disk speed and
@@ -78,6 +78,7 @@ ports = ["127.0.0.1:8080:8080"]
 env = { REDIS = "cache:6379" }        # services reach each other by name
 depends_on = ["cache"]                # waits until cache is healthy
 replicas = 2
+autoscale = { max = 6, cpu = 70 }     # more, up to 6, while they use over 70% of their CPU
 egress = ["api.github.com:443"]       # the only outside address it may reach
 ```
 
@@ -85,6 +86,7 @@ egress = ["api.github.com:443"]       # the only outside address it may reach
 |---|---|
 | `forge dev` | Runs every service in the foreground with merged logs. Saving a file rebuilds and restarts what depends on it. |
 | `forge up -d` | Runs the project in the background. Restarts crashed replicas, and rolls out changes when you save `forge.toml`. |
+| `forge enable` | Starts the project when the machine starts (Linux with systemd). `forge disable` undoes it. |
 | `forge ps`, `forge logs` | Show the replicas and the log of a project started with `up -d`. |
 | `forge exec -f forge.toml api-1 -- sh` | Opens a shell in a replica. For a `forge dev` service: `forge exec api -- sh`. |
 | `forge down` | Stops the project and keeps its volumes. `--volumes` deletes them too. |
@@ -125,8 +127,9 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 - **Several machines:** `forge agent` runs on each node and `forge cluster up` spreads the services over them,
   over plain HTTP. See [examples/cluster](examples/cluster).
 - **Kubelet:** `forge cri` serves the Kubernetes CRI. Build with `--features cri`.
-- **Windows:** `forge run` runs Windows programs from a folder in an AppContainer, and `forge build` works
-  without Dockerfiles. Linux images and projects don't work on Windows yet.
+- **Windows:** `forge.exe` is the command and the desktop app in one file. It runs Linux images and projects in
+  a small VM of its own or in WSL 2, and Windows programs from a folder in an AppContainer. See
+  [how, and what doesn't work yet](docs/ui.md#windows).
 
 ## Limits
 

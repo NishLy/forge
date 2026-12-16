@@ -5,10 +5,23 @@ use std::{
     path::PathBuf,
     process::{Command, Output, Stdio},
 };
+#[cfg(target_os = "linux")]
 use gtk::prelude::CssProviderExt;
 use tauri::{async_runtime::spawn_blocking, ipc::Channel};
 
+#[cfg_attr(windows, path = "term_windows.rs")]
 mod term;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod engine;
+#[cfg(windows)]
+mod vm;
+#[cfg(windows)]
+mod wsl;
+
+#[cfg(all(windows, panic = "abort"))]
+compile_error!("the engine needs unwinding: build with --profile windows");
 
 type Reply = Result<String, String>;
 
@@ -16,6 +29,7 @@ type Reply = Result<String, String>;
 const MAX_TEXT: u64 = 256 * 1024;
 
 /// The title bar in the logo's orange; it is GTK's, so the page's styles don't reach it.
+#[cfg(target_os = "linux")]
 const TITLE_BAR: &str = "
     .titlebar { background: #ff9a3c; border-color: #e07b1f; box-shadow: none; }
     .titlebar:backdrop { background: #e3a168; }
@@ -23,8 +37,26 @@ const TITLE_BAR: &str = "
 ";
 
 fn main() {
+    #[cfg(windows)]
+    if env::args_os().len() > 1 {
+        let done = if env::args_os().nth(1).is_some_and(|a| a == vm::HOLD) {
+            vm::hold()
+        } else if forge::needs_linux() {
+            engine::run()
+        } else {
+            forge::main().map(|_| 0)
+        };
+        std::process::exit(done.unwrap_or_else(|e| {
+            eprintln!("Error: {e:?}");
+            1
+        }));
+    }
+    #[cfg(windows)]
+    windows::hide_console();
     // WebKit's GPU buffers add about half a second to the start and 30 MiB; =0 in the environment brings them back.
+    #[cfg(target_os = "linux")]
     const DMABUF: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+    #[cfg(target_os = "linux")]
     if std::env::var_os(DMABUF).is_none() {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::set_var(DMABUF, "1") };
@@ -33,15 +65,18 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(term::Terminals::default())
         .invoke_handler(tauri::generate_handler![
-            about, ps, up, down, scale, restart, create, remove, logs, stats, images, build, pull, rmi, search, volumes, volume_rm,
+            about, engine, choose_engine, set_up_vm, ps, up, down, scale, restart, create, remove, logs, stats, images, build, pull, rmi, search, volumes, volume_rm,
             open_port, files, file_read, file_write, file_delete, file_export, file_import,
             term::term_open, term::term_write, term::term_resize, term::term_close
         ])
         .setup(|_| {
-            let css = gtk::CssProvider::new();
-            css.load_from_data(TITLE_BAR.as_bytes())?;
-            if let Some(screen) = gtk::gdk::Screen::default() {
-                gtk::StyleContext::add_provider_for_screen(&screen, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            #[cfg(target_os = "linux")]
+            {
+                let css = gtk::CssProvider::new();
+                css.load_from_data(TITLE_BAR.as_bytes())?;
+                if let Some(screen) = gtk::gdk::Screen::default() {
+                    gtk::StyleContext::add_provider_for_screen(&screen, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+                }
             }
             Ok(())
         })
@@ -60,6 +95,31 @@ struct About {
 async fn about() -> Result<About, String> {
     let version = forge(["--version"]).await?;
     Ok(About { app: env!("CARGO_PKG_VERSION"), forge: version.trim().trim_start_matches("forge ").into(), path: forge_path() })
+}
+
+/// Which Linux engine is used, and whether this user may run the VM. None where there is no choice.
+#[tauri::command]
+fn engine() -> Option<(String, bool)> {
+    #[cfg(windows)]
+    return Some((engine::choice(), vm::allowed()));
+    #[cfg(not(windows))]
+    None
+}
+
+#[tauri::command]
+fn choose_engine(engine: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    return engine::choose(engine).map_err(|e| format!("{e:#}"));
+    #[cfg(not(windows))]
+    Err(format!("{engine}: there is no other engine here"))
+}
+
+#[tauri::command]
+async fn set_up_vm() -> Reply {
+    #[cfg(windows)]
+    return blocking(|| vm::set_up().map(|_| String::new()).map_err(|e| format!("{e:#}"))).await;
+    #[cfg(not(windows))]
+    Err("only Windows needs this".into())
 }
 
 #[tauri::command]
@@ -129,7 +189,7 @@ async fn images() -> Reply {
 #[tauri::command]
 async fn build(dir: PathBuf, image: String, stage: String, args: Vec<String>, fresh: bool, console: Channel<String>) -> Reply {
     if !dir.is_absolute() {
-        return Err("Give the folder's full path, starting with /.".into());
+        return Err(if cfg!(windows) { "Give the folder's full path, such as C:\\app." } else { "Give the folder's full path, starting with /." }.into());
     }
     let mut a = vec!["build".to_string(), arg("tag", &image)];
     a.extend(args.iter().map(|v| arg("build-arg", v)));
@@ -205,7 +265,8 @@ fn open_port(mut addr: std::net::SocketAddr) -> Result<(), String> {
     if addr.ip().is_unspecified() {
         addr.set_ip([127, 0, 0, 1].into());
     }
-    let mut child = Command::new("xdg-open").arg(format!("http://{addr}")).spawn().map_err(|e| format!("Cannot run xdg-open: {e}"))?;
+    let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let mut child = Command::new(opener).arg(format!("http://{addr}")).spawn().map_err(|e| format!("Cannot run {opener}: {e}"))?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }
@@ -314,14 +375,30 @@ fn arg(name: &str, value: &str) -> String {
     format!("--{name}={value}")
 }
 
+/// `forge exec` of the best shell the image has.
+fn shell_args(file: &str, replica: &str) -> [String; 7] {
+    ["exec", &arg("file", file), replica, "--", "sh", "-c", "command -v bash >/dev/null && exec bash; exec sh"].map(Into::into)
+}
+
+/// On Windows, this app itself.
+#[cfg(windows)]
+fn forge_path() -> PathBuf {
+    env::current_exe().unwrap_or_else(|_| "forge".into())
+}
+
 /// The forge next to this app, else the one on PATH.
+#[cfg(not(windows))]
 fn forge_path() -> PathBuf {
     let next = env::current_exe().map(|e| e.with_file_name("forge")).ok().filter(|f| f.is_file());
     next.or_else(|| env::split_paths(&env::var_os("PATH")?).map(|d| d.join("forge")).find(|f| f.is_file())).unwrap_or_else(|| "forge".into())
 }
 
 fn command() -> Command {
-    Command::new(forge_path())
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(forge_path());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    cmd
 }
 
 fn not_started(e: std::io::Error) -> String {

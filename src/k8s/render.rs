@@ -105,6 +105,9 @@ pub fn render(cfg: &Config, project: &str, ns: &str, images: &[String], service_
                 })
                 .collect();
         }
+        if s.autoscale.is_some() {
+            warnings.push(format!("service {name}: autoscale isn't rendered; the Deployment has {} replicas, so add a HorizontalPodAutoscaler for more", s.replicas));
+        }
         let mut spec = json!({
             "replicas": s.replicas,
             "selector": {"matchLabels": pods(name)},

@@ -75,7 +75,7 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
     };
     dev.prepare()?;
     let roots = dev.watch_roots()?;
-    let (_watcher, events) = watch::watcher(&roots.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
+    let mut watch = watch::Watch::new(&roots.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
 
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         unsafe { libc::signal(sig, on_stop as *const () as libc::sighandler_t) };
@@ -86,14 +86,14 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
         // ignored `rootfs`, so anything seen now is a real edit (e.g. one saved while services started).
         let mut pending = watch::Debounce::default();
         while !STOP.load(Ordering::Relaxed) {
-            if let Ok(p) = events.recv_timeout(TICK) {
+            for p in watch.changes(TICK) {
                 let hit = roots.iter().filter(|(_, r)| watch::matches(r, &p)).map(|(s, _)| s.to_string());
                 pending.add(hit, Instant::now());
             }
             if let Some(changed) = pending.take(Instant::now()) {
                 dev.restart(&changed);
                 // Builds and restarts write into watched dirs; those writes are not edits.
-                drain(&events);
+                watch.skip();
             }
             dev.reap();
         }
@@ -104,10 +104,6 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
     }
     // Ctrl-C during start-up is a normal way out, not an error.
     res.or_else(|e| if STOP.load(Ordering::Relaxed) { Ok(()) } else { Err(e) })
-}
-
-fn drain<T>(rx: &std::sync::mpsc::Receiver<T>) {
-    while rx.try_recv().is_ok() {}
 }
 
 /// `changed` plus everything that depends on it, directly or not, in start order.

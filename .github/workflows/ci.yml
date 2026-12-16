@@ -19,6 +19,8 @@ jobs:
         name: Allow rootless containers
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # The runner's extra Microsoft repository is sometimes down, and nothing here comes from it.
+          grep -rlZ packages.microsoft.com /etc/apt/sources.list.d | xargs -0r sudo rm
           sudo apt-get update
           sudo apt-get install -y uidmap nftables iproute2
           grep -q "^$USER:" /etc/subuid || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
@@ -34,6 +36,7 @@ jobs:
       - run: cargo test --locked
       - run: FORGE=$PWD/target/release/forge examples/demo/test.sh
       - run: FORGE=$PWD/target/release/forge examples/firewall/test.sh
+      - run: FORGE=$PWD/target/release/forge tests/crash.sh
 
   images:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

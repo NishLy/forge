@@ -5,11 +5,15 @@
 //! Each container hangs off the holder on its own veth (`fc<pid of its forge run>`), so every packet,
 //! container to container included, passes the holder's nftables ruleset, which we regenerate whole.
 
+use super::keep::Kept;
 use super::{alive, state_dir};
 use crate::config::{Egress, Service};
 use crate::linux::{GATEWAY, RELAY_PORT, splice};
 use anyhow::{Context, Result, bail};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, getsockopt, recvmsg, sockopt};
+use nix::sys::signal::{Signal, kill};
+use nix::sys::wait::waitpid;
+use nix::unistd::Pid;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Write};
@@ -18,7 +22,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -57,13 +61,16 @@ struct Peer {
     policy: Policy,
     /// Address -> the names DNS gave it under, for name rules.
     // shortcut: kept for the container's life, TTLs ignored; expire entries if long-lived containers resolve a lot.
-    resolved: HashMap<Ipv4Addr, Vec<String>>,
+    resolved: Resolved,
 }
 
+pub type Resolved = HashMap<Ipv4Addr, Vec<String>>;
 type Peers = Arc<Mutex<HashMap<Ipv4Addr, Peer>>>;
 
 pub struct Net {
-    holder: Child,
+    holder: u32,
+    /// Leave it running: the next controller takes it over.
+    pub stays: bool,
     /// pasta's pid when it gives the holder internet; else every internet connection goes through our relay.
     pasta: Option<u32>,
     hosts: PathBuf,
@@ -71,47 +78,74 @@ pub struct Net {
     hosts_text: String,
     rules_text: String,
     peers: Peers,
+    /// The relay's and DNS's sockets until the first `update`, so that nobody is refused for being unknown yet.
+    idle: Option<(TcpListener, UdpSocket)>,
 }
 
 impl Net {
     /// `kind` keeps `dev`'s and `up`'s files apart in the project's state dir.
     pub fn start(project: &str, kind: &str) -> Result<Net> {
+        Net::open(project, kind, &Kept::default())
+    }
+
+    /// The same for a controller, whose keeper gets the sockets.
+    pub fn open(project: &str, kind: &str, kept: &Kept) -> Result<Net> {
         let dir = state_dir(project);
         fs::create_dir_all(&dir)?;
         let (ours, theirs) = UnixStream::pair()?;
         let holder = Command::new(std::env::current_exe()?)
             .arg("net")
+            .args(kept.on().then_some("--keep"))
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(theirs)))
             .process_group(0) // Ctrl-C is ours to handle; the network goes last
             .spawn()
             .context("start network holder")?;
         let (relay, dns) = receive_sockets(&ours).context("network holder failed (see its error above)")?;
-        let mut net = Net {
+        kept.send("relay", Some(&relay));
+        kept.send("dns", Some(&dns));
+        let pasta = std::env::var_os("FORGE_NO_PASTA").is_none().then(|| start_pasta(holder.id(), &dir.join(format!("{kind}.pasta.pid")))).flatten();
+        eprintln!("forge: internet via {}", if pasta.is_some() { "pasta" } else { "the built-in relay (TCP and DNS only)" });
+        fs::write(dir.join(format!("{kind}.resolv")), format!("nameserver {GATEWAY}\n"))?;
+        let mut net = Net::serve(project, kind, (holder.id(), pasta), relay, dns);
+        net.update(&[], &BTreeMap::new())?; // firewall up before the first container
+        Ok(net)
+    }
+
+    /// Go on with the network of a controller that died, if its holder still runs.
+    pub fn adopt(project: &str, kind: &str, (holder, pasta): (u32, Option<u32>), kept: &mut Kept) -> Option<Net> {
+        let (relay, dns) = (kept.get("relay")?, kept.get("dns")?);
+        let pasta = pasta.filter(|p| alive(*p, "pasta"));
+        if !alive(holder, "net") {
+            return None;
+        }
+        let mut net = Net::serve(project, kind, (holder, pasta), relay.into(), dns.into());
+        net.stays = true; // even if the services file no longer loads: the keeper tries again
+        Some(net)
+    }
+
+    fn serve(project: &str, kind: &str, (holder, pasta): (u32, Option<u32>), relay: TcpListener, dns: UdpSocket) -> Net {
+        let dir = state_dir(project);
+        Net {
             holder,
-            pasta: None,
+            stays: false,
+            pasta,
             hosts: dir.join(format!("{kind}.hosts")),
             resolv: dir.join(format!("{kind}.resolv")),
             hosts_text: "-".into(),
             rules_text: String::new(),
             peers: Arc::default(),
-        };
-        if std::env::var_os("FORGE_NO_PASTA").is_none() {
-            net.pasta = start_pasta(net.holder.id(), &dir.join(format!("{kind}.pasta.pid")));
+            idle: Some((relay, dns)),
         }
-        eprintln!("forge: internet via {}", if net.pasta.is_some() { "pasta" } else { "the built-in relay (TCP and DNS only)" });
-        fs::write(&net.resolv, format!("nameserver {GATEWAY}\n"))?;
-        net.update(&[], &BTreeMap::new())?; // firewall up before the first container
-        let peers = net.peers.clone();
-        thread::spawn(move || serve_relay(relay, peers));
-        let peers = net.peers.clone();
-        thread::spawn(move || serve_dns(dns, peers));
-        Ok(net)
     }
 
     /// What a container's `net` names to join.
     pub fn holder(&self) -> u32 {
-        self.holder.id()
+        self.holder
+    }
+
+    pub fn pasta(&self) -> Option<u32> {
+        self.pasta
     }
 
     /// Files to mount read-only in a container on the network, and where.
@@ -124,6 +158,17 @@ impl Net {
         let mut args = vec!["--net".into(), self.holder().to_string(), "--ip".into(), addr.to_string()];
         args.extend(self.files().iter().flat_map(|(f, at)| ["-v".into(), format!("{}:{at}:ro", f.display())]));
         args
+    }
+
+    /// What DNS has told the container at `addr`.
+    pub fn resolved(&self, addr: Ipv4Addr) -> Resolved {
+        self.peers.lock().unwrap().get(&addr).map(|p| p.resolved.clone()).unwrap_or_default()
+    }
+
+    /// The same from an earlier controller; `update` fills in the rest.
+    pub fn restore(&self, addr: Ipv4Addr, run_pid: u32, resolved: Resolved) {
+        let peer = Peer { name: String::new(), link: format!("fc{run_pid}"), policy: Policy::default(), resolved };
+        self.peers.lock().unwrap().insert(addr, peer);
     }
 
     /// Bring hosts file, firewall and relays in line with the containers now on the network.
@@ -155,6 +200,13 @@ impl Net {
             }
         }
 
+        if let Some((relay, dns)) = self.idle.take() {
+            let peers = self.peers.clone();
+            thread::spawn(move || serve_relay(relay, peers));
+            let peers = self.peers.clone();
+            thread::spawn(move || serve_dns(dns, peers));
+        }
+
         let rules = ruleset(&with, self.pasta.is_some());
         if rules != self.rules_text {
             self.nft(&rules)?;
@@ -165,7 +217,7 @@ impl Net {
 
     /// `nft -f -` inside the holder's namespaces.
     fn nft(&self, rules: &str) -> Result<()> {
-        let ns = |kind| fs::File::open(format!("/proc/{}/ns/{kind}", self.holder.id())).context("network holder is gone");
+        let ns = |kind| fs::File::open(format!("/proc/{}/ns/{kind}", self.holder)).context("network holder is gone");
         let (user, net) = (ns("user")?, ns("net")?);
         let (u, n) = (user.as_raw_fd(), net.as_raw_fd());
         let mut cmd = Command::new("nft");
@@ -191,11 +243,14 @@ impl Net {
 
 impl Drop for Net {
     fn drop(&mut self) {
-        if let Some(pid) = self.pasta.filter(|p| alive(*p, "pasta")) {
-            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGTERM);
+        if self.stays {
+            return;
         }
-        let _ = self.holder.kill();
-        let _ = self.holder.wait();
+        if let Some(pid) = self.pasta.filter(|p| alive(*p, "pasta")) {
+            let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+        }
+        let _ = kill(Pid::from_raw(self.holder as i32), Signal::SIGKILL);
+        let _ = waitpid(Pid::from_raw(self.holder as i32), None); // fails for one we took over
         let _ = fs::remove_file(&self.hosts);
         let _ = fs::remove_file(&self.resolv);
     }

@@ -1,6 +1,6 @@
 # forge desktop app
 
-`ui/` is a small Tauri 2 window over the `forge` command, for Linux. It lists projects, starts and stops
+`ui/` is a small Tauri 2 window over the `forge` command, for Linux and [Windows](#windows). It lists projects, starts and stops
 them, and manages their containers, images and volumes. It has no daemon and keeps no state of its own
 beyond the list of `forge.toml` files you added and your settings.
 
@@ -26,6 +26,51 @@ binaries together is the safe choice.
 
 The app turns off WebKit's GPU buffers, because it then starts faster and uses less memory. If scrolling is
 slow on your machine, start it with `WEBKIT_DISABLE_DMABUF_RENDERER=0` to turn them on again.
+
+## Windows
+
+On Windows the app and the `forge` command are one file. Build it with Docker, which is all it needs:
+
+```sh
+ui/build-windows.sh    # writes ui/forge.exe
+```
+
+`forge.exe` without arguments opens the window; with arguments it is the command, such as `forge.exe build .`.
+The window needs the Microsoft Edge WebView2 Runtime, which Windows 11 has. A console window may flash when
+you open the app from Explorer.
+
+`run` of a folder of Windows programs, `build` without a Dockerfile and `cache serve` run on Windows itself.
+Everything else runs in a Linux engine, which you choose in Settings (or with `FORGE_ENGINE=vm` or `wsl` for one
+command). Each engine has its own images, volumes and projects.
+
+**forge VM**, the default, is a small virtual machine of forge's own and needs no WSL. It starts with the first
+command, in about a second, and ends when nothing has run in it for a minute; the open window counts as use. It
+needs Windows 11 with virtualization on in the firmware, and the right to run virtual machines: *Set up* in Settings
+turns on Virtual Machine Platform and adds you to the Hyper-V Administrators group, once, as administrator. Programs
+you run then have that right too, which is close to being an administrator. Its files are in
+`%LOCALAPPDATA%\forge\vm`: `disk.vhdx` has the images and volumes, and `vm.log` says what went wrong. The
+space of what you delete goes back to Windows within a few minutes. Names resolve as they do on Windows, also those
+that only a VPN knows; on older builds of Windows, only Windows' first DNS server is asked.
+
+The VM is `Vmmem` in Task Manager. It takes memory as it needs it, up to half of the PC's and at most 8 GB;
+`FORGE_VM_MEMORY=16` in your environment variables makes that 16 GB from its next start, and an empty VM a bit larger.
+
+**WSL 2** needs no such right. Without WSL, install it with `wsl --install --no-distribution` as administrator and
+restart Windows. forge sets up its own distro, `forge-engine`; `wsl --unregister forge-engine` deletes it with its
+images and volumes.
+
+Published ports are on this PC's `localhost` only. Not working on Windows:
+
+- `build --remote-cache` and `--remote-exec` without a Dockerfile.
+- `run -p` and `--net` for Windows programs, and `run` of a folder that holds a Linux root filesystem.
+- `k8s deploy` and `status` don't find `%USERPROFILE%\.kube\config` by themselves: give it with `--kubeconfig`.
+- In the forge VM, symbolic links that containers make in folders of `C:\` are Linux links, like WSL's: containers
+  follow them, Windows programs can't.
+
+`ui/windows/test-vm.sh` checks the VM's Linux side on a Linux machine with KVM.
+
+`ui/windows/WebView2Loader.dll` is Microsoft's, from the `webview2-com-sys` crate. It is inside the exe, which
+writes it to `%LOCALAPPDATA%\dev.forge.ui` when the window opens.
 
 ## What it does
 
@@ -55,11 +100,12 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
 - **Run** checks the command and volumes before it creates anything: the program must be in the image, host paths must
   exist, and a lone shell or interpreter such as `python3` is refused, since it needs a terminal. A wrong argument
   only shows once the container runs.
-- A service's replica count set here lasts until the project stops; then the file's count applies again.
+- A service's replica count set here lasts until the project stops; then the file's count applies again. With
+  `autoscale` in the file, forge goes on from the count you set.
 - Changes to files in a container are lost when it is replaced, unless they are in a volume.
 - Deleting a volume deletes its data for good. The app asks first, and forge refuses while the project runs.
 - Logs show the last 500 lines, at most 16 KiB. A container has its own log when its project was started
-  here, with `up -d`, or with output that isn't a terminal. Log files are not rotated; stopping a project
+  here, with `up -d`, or with output that isn't a terminal. A log file that grows past 10 MB becomes `NAME.log.1` and starts afresh; stopping a project
   deletes them.
 - Memory is the sum of the processes' resident memory, or the cgroup's figure for services with limits.
 - Containers of `forge dev` and `forge run` are not listed.

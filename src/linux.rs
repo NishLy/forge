@@ -191,12 +191,14 @@ pub const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 88, 0, 1);
 pub const RELAY_PORT: u16 = 15001;
 
 /// `forge net`: own a user + network namespace that `run --net` containers link into, and wait to be
-/// killed (our parent's death kills us too). Hands its parent (over stdout, a unix socket) the relay's
+/// killed (our parent's death kills us too, unless `keep`: the next controller goes on with this one). Hands its parent (over stdout, a unix socket) the relay's
 /// TCP listener and the DNS socket, both living in this namespace; the parent serves them from the host.
-pub fn net_holder() -> Result<()> {
+pub fn net_holder(keep: bool) -> Result<()> {
     use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
     use std::os::fd::AsRawFd;
-    nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).context("pdeathsig")?;
+    if !keep {
+        nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).context("pdeathsig")?;
+    }
     enter_userns(CloneFlags::CLONE_NEWNET)?;
     loopback_up();
     // Containers' traffic is routed through us, to each other and (with pasta) to the internet.
@@ -500,6 +502,7 @@ fn remount_ro(target: &Path) -> Result<()> {
         (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
         (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
         (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
+        #[cfg(not(target_env = "musl"))] // not in its statvfs; a remount without an atime flag keeps the old one
         (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
     ] {
         if have.contains(fs) {
@@ -541,7 +544,7 @@ fn loopback_up() {
             *d = *s as libc::c_char;
         }
         ifr.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        libc::ioctl(fd, libc::SIOCSIFFLAGS, &ifr);
+        libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifr);
         libc::close(fd);
     }
 }

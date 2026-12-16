@@ -11,18 +11,19 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Replica counts set by `forge scale`; the controller reads them on every pass, and `forge up` starts without them.
+/// Replica counts set by `forge scale`, and when (Unix nanoseconds, so the same count again is news); the controller reads them on every pass, and `forge up` starts without them.
 pub fn scale_file(project: &str) -> PathBuf {
     state_dir(project).join("scale.json")
 }
 
-pub fn read_scale(project: &str) -> BTreeMap<String, u32> {
+pub fn read_scale(project: &str) -> BTreeMap<String, (u32, u64)> {
     fs::read(scale_file(project)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Run `n` replicas of a service until the project stops, whatever its file says; 0 stops the service.
+/// Run `n` replicas of a service until the project stops, whatever its file says; 0 stops the service. One with
+/// `autoscale` goes on from `n`, within its limits.
 pub fn scale(file: &Path, service: &str, n: u32) -> Result<()> {
     let (_, project) = project(file)?;
     let st = read_state(&project).filter(|s| alive(s.controller, "up")).with_context(|| format!("project {project} is not running"))?;
@@ -30,7 +31,8 @@ pub fn scale(file: &Path, service: &str, n: u32) -> Result<()> {
         bail!("project {project} has no service {service}");
     }
     let mut all = read_scale(&project);
-    all.insert(service.into(), n);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    all.insert(service.into(), (n, now));
     let path = scale_file(&project);
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     fs::write(&tmp, serde_json::to_vec(&all)?)?;

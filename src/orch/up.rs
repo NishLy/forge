@@ -1,28 +1,31 @@
 //! `forge up`: the foreground controller. Each pass compares the services file with the live
 //! replicas (plan.rs) and applies the difference; replicas are `forge run` child processes.
 
+use super::autoscale::{self, Scaler};
 use super::health::{self, Probe};
-use super::detach::{follow, replica_log, tail};
+use super::detach::{self, follow, replica_log, tail};
 use super::manage::{read_scale, restart_marker, scale_file};
 use super::plan::{self, Action, Health, Seen, Want};
 use super::check::Runs;
-use super::{CRASH_LOOP, Failing, Member, Net, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, volume_arg};
-use crate::config::{Config, Service};
+use super::keep::Kept;
+use super::{CRASH_LOOP, Failing, Member, Net, Own, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, stop_left, volume_arg};
+use crate::config::{Autoscale, Config, Service};
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 use nix::unistd::Pid;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
-use std::io::{IsTerminal, Read, Seek, SeekFrom};
-use std::os::fd::IntoRawFd;
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -50,7 +53,7 @@ pub(super) extern "C" fn on_stop(_: libc::c_int) {
 }
 
 /// Everything that makes a replica: when it changes, replicas are replaced.
-#[derive(Debug, Hash)]
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub(super) struct Spec {
     pub(super) target: String,
     /// Build digest for `build` services: a new build changes the spec, which rolls it out.
@@ -70,6 +73,7 @@ struct Svc {
     spec: Rc<Spec>,
     hash: u64,
     replicas: u32,
+    autoscale: Option<Autoscale>,
     depends_on: Vec<String>,
     /// (probe, interval, retries)
     health: (Option<Vec<String>>, Duration, u32),
@@ -123,6 +127,12 @@ enum Event {
     Stop,
 }
 
+/// How to wait for a replica: those of an earlier controller aren't our children.
+enum Proc {
+    Child(Child),
+    Adopted(u32),
+}
+
 pub(super) type Backends = Arc<Mutex<Vec<SocketAddr>>>;
 
 struct Ctl {
@@ -136,13 +146,18 @@ struct Ctl {
     replicas: Vec<Replica>,
     next_id: u64,
     /// Replica counts from `forge scale`, over the file's.
-    scale: BTreeMap<String, u32>,
+    scale: BTreeMap<String, (u32, u64)>,
+    /// One per service with `autoscale`.
+    scalers: BTreeMap<String, Scaler>,
+    /// When the autoscaled replicas were last looked at, and the CPU time (µs) that each had used, by id.
+    cpu: (Instant, HashMap<u64, u64>),
     proxies: HashMap<SocketAddr, Backends>,
     /// cgroup v2 directory replica groups are created in, and the controllers it delegates.
     cgroup: Option<(PathBuf, String)>,
     cg_warned: HashSet<&'static str>,
     dead_cgroups: Vec<PathBuf>,
     net: Net,
+    kept: Kept,
     /// Network rules per service; applied live, so changing them doesn't restart replicas.
     policies: BTreeMap<String, Policy>,
     tx: Sender<Event>,
@@ -150,16 +165,23 @@ struct Ctl {
 
 pub fn up(file: &Path) -> Result<()> {
     let (dir, project) = project(file)?;
-    if let Some(st) = read_state(&project) {
-        if alive(st.controller, "up") {
-            bail!("project {project} is already up (controller pid {})", st.controller);
-        }
-        if st.replicas.iter().any(|r| alive(r.pid, &r.name)) {
-            bail!("project {project} has replicas left from a controller that died; run `forge down` first");
-        }
+    let mut kept = Kept::take();
+    let mut old = read_state(&project);
+    if let Some(st) = old.as_ref().filter(|st| alive(st.controller, "up")) {
+        bail!("project {project} is already up (controller pid {})", st.controller);
     }
+    let net = old.as_ref().and_then(|st| Net::adopt(&project, "up", st.net?, &mut kept));
+    if net.is_none() && let Some(st) = old.take() {
+        if st.replicas.iter().any(|r| alive(r.pid, &r.name)) {
+            println!("forge: stopping what an earlier controller of project {project} left");
+        }
+        stop_left(&st);
+    }
+    let log = detach::log_path(file)?;
     fs::create_dir_all(state_dir(&project))?;
-    let _ = fs::remove_file(scale_file(&project));
+    if old.is_none() {
+        let _ = fs::remove_file(scale_file(&project));
+    }
     let (tx, rx) = channel();
     let (mut wake_r, wake_w) = io::pipe()?;
     WAKE.store(wake_w.into_raw_fd(), Ordering::Relaxed);
@@ -182,19 +204,34 @@ pub fn up(file: &Path) -> Result<()> {
         replicas: vec![],
         next_id: 1,
         scale: BTreeMap::new(),
+        scalers: BTreeMap::new(),
+        cpu: (Instant::now(), HashMap::new()),
         proxies: HashMap::new(),
         cgroup: cgroup_parent(),
         cg_warned: HashSet::new(),
         dead_cgroups: vec![],
-        net: Net::start(&project, "up")?,
+        net: match net {
+            Some(n) => n,
+            None => Net::open(&project, "up", &kept)?,
+        },
+        kept,
         policies: BTreeMap::new(),
         tx,
     };
     c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
     c.load()?;
-    println!("forge: project {} up; Ctrl-C (or `forge down`) stops it", c.project);
-    while !STOP.load(Ordering::Relaxed) {
+    match old {
+        Some(st) => c.adopt(st),
+        None => println!("forge: project {} up; Ctrl-C (or `forge down`) stops it", c.project),
+    }
+    c.net.stays = c.kept.on();
+    c.kept.send("up", None);
+    while !STOP.load(Ordering::Relaxed) && alive(c.net.holder(), "net") {
+        if c.kept.on() {
+            let _ = detach::rotate(&log);
+        }
         c.reload_if_changed();
+        c.autoscale();
         c.reconcile();
         c.probe();
         c.write_state();
@@ -214,14 +251,125 @@ pub fn up(file: &Path) -> Result<()> {
             c.handle(ev);
         }
     }
+    c.net.stays = false;
     c.shutdown(&rx);
     let _ = fs::remove_file(state_dir(&c.project).join("state.json"));
+    if !STOP.load(Ordering::Relaxed) {
+        bail!("the network of project {} ended", c.project);
+    }
     Ok(())
 }
 
 impl Ctl {
+    /// Take over the replicas of a controller that died. Which of them still run shows at once: their exits are events.
+    fn adopt(&mut self, st: State) {
+        println!("forge: a new controller for project {}", self.project);
+        for (name, scaler) in &mut self.scalers {
+            let (s, count) = (&self.svcs[name], st.desired.get(name).map_or(0, |d| d.0));
+            if let Some(a) = s.autoscale.as_ref().filter(|_| count > 0) {
+                *scaler = Scaler::new(count.clamp(s.replicas, a.max), Instant::now());
+            }
+        }
+        self.scale = read_scale(&self.project);
+        for r in st.replicas {
+            let (Some(own), Ok(hash)) = (r.own, u64::from_str_radix(&r.spec, 16)) else { continue };
+            self.net.restore(own.addr, r.pid, own.resolved);
+            let now = Instant::now();
+            let log = replica_log(&self.project, &r.name);
+            let follower = fs::File::open(&log).ok().and_then(|mut f| Some((f.seek(SeekFrom::End(0)).ok()?, f)));
+            let replica = Replica {
+                id: 0,
+                spec: self.svcs.get(&r.service).filter(|s| s.hash == hash).map_or_else(|| Rc::new(own.spec), |s| s.spec.clone()),
+                service: r.service,
+                name: r.name,
+                hash,
+                pid: r.pid,
+                ports: own.ports,
+                addr: own.addr,
+                health: match r.health.as_str() {
+                    "healthy" => Health::Healthy,
+                    "unhealthy" => Health::Unhealthy,
+                    _ => Health::Starting,
+                },
+                fails: 0,
+                started: now,
+                next_probe: now,
+                probing: false,
+                stopping: (r.health == "stopping").then_some(now),
+                termed: false,
+                cgroup: r.cgroup,
+                log: follower.as_ref().map(|(end, _)| (log.clone(), *end)),
+            };
+            self.watch(replica, Proc::Adopted(r.pid), follower.map(|(_, f)| (f, log)));
+        }
+    }
+
+    /// Add a replica, report its exit, and copy its log to ours.
+    fn watch(&mut self, mut r: Replica, mut proc: Proc, follower: Option<(fs::File, PathBuf)>) {
+        let (id, name, tx) = (self.next_id, r.name.clone(), self.tx.clone());
+        self.next_id += 1;
+        r.id = id;
+        self.replicas.push(r);
+        thread::spawn(move || {
+            let follower = follower.map(|(log, path)| {
+                let (done, rx) = channel();
+                (done, thread::spawn(move || follow(log, &path, rx)))
+            });
+            let status = match &mut proc {
+                Proc::Child(c) => c.wait(),
+                Proc::Adopted(pid) => wait_gone(*pid, &name).and_then(|()| Err(io::Error::other("exit status unknown, another controller started it"))),
+            };
+            if let Some((done, t)) = follower {
+                drop(done);
+                let _ = t.join(); // its last words come before our "crashed", "finished" or "stopped" line
+            }
+            let _ = tx.send(Event::Exited(id, status));
+        });
+    }
+
     fn wanted(&self, service: &str) -> u32 {
-        self.scale.get(service).copied().unwrap_or_else(|| self.svcs[service].replicas)
+        match (self.scale.get(service), self.scalers.get(service)) {
+            (Some((0, _)), _) => 0,
+            (_, Some(s)) => s.count,
+            (Some((n, _)), None) => *n,
+            (None, None) => self.svcs[service].replicas,
+        }
+    }
+
+    /// Set the count of services with `autoscale` from the CPU their replicas used since the last look.
+    fn autoscale(&mut self) {
+        let now = Instant::now();
+        let took = now - self.cpu.0;
+        if self.scalers.is_empty() || took < autoscale::EVERY {
+            return;
+        }
+        let stats = super::inspect::stats();
+        let used: HashMap<&str, u64> = stats
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["project"] == self.project.as_str())
+            .filter_map(|r| Some((r["name"].as_str()?, r["cpu_usec"].as_u64()?)))
+            .collect();
+        // Only healthy ones: what a replica uses to start says nothing about the load.
+        let healthy = self.replicas.iter().filter(|r| r.health == Health::Healthy && r.stopping.is_none());
+        let usec: HashMap<u64, u64> = healthy.filter_map(|r| Some((r.id, *used.get(r.name.as_str())?))).collect();
+        for (name, scaler) in &mut self.scalers {
+            let svc = &self.svcs[name];
+            let Some(a) = svc.autoscale.as_ref().filter(|_| self.scale.get(name).is_none_or(|s| s.0 > 0)) else { continue };
+            let cpus = svc.spec.cpu_quota.map_or(1.0, |q| q as f64 / 100_000.0);
+            let mine = self.replicas.iter().filter(|r| r.service == *name);
+            let each: Vec<f64> = mine
+                .filter_map(|r| Some(usec.get(&r.id)?.saturating_sub(*self.cpu.1.get(&r.id)?)))
+                .map(|u| u as f64 / took.as_micros() as f64 / cpus * 100.0)
+                .collect();
+            let (before, all) = (scaler.count, each.iter().sum::<f64>());
+            scaler.look(all, each.len() < before as usize, svc.replicas, a, now);
+            if scaler.count != before {
+                println!("forge: {name} uses {:.0}% CPU on average; scaling {before} to {}", all / f64::from(before), scaler.count);
+            }
+        }
+        self.cpu = (now, usec);
     }
 
     fn load(&mut self) -> Result<()> {
@@ -238,7 +386,11 @@ impl Ctl {
             for (addr, _) in &spec.ports {
                 if !self.proxies.contains_key(addr) {
                     // shortcut: a listener stays bound until `up` exits even if its port leaves the file; rebind on reload if that matters.
-                    let l = TcpListener::bind(addr).with_context(|| format!("service {name}: publish {addr}"))?;
+                    let l = match self.kept.get(&addr.to_string()) {
+                        Some(l) => l.into(),
+                        None => TcpListener::bind(addr).with_context(|| format!("service {name}: publish {addr}"))?,
+                    };
+                    self.kept.send(&addr.to_string(), Some(&l));
                     let b = Backends::default();
                     self.proxies.insert(*addr, b.clone());
                     thread::spawn(move || proxy(l, b));
@@ -258,6 +410,7 @@ impl Ctl {
                     spec: Rc::new(spec),
                     hash: h.finish(),
                     replicas: s.replicas,
+                    autoscale: s.autoscale.clone(),
                     depends_on: s.depends_on.clone(),
                     health: (
                         hc.map(|h| h.cmd.clone()),
@@ -272,6 +425,14 @@ impl Ctl {
             );
         }
         self.policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), Policy::of(s)?))).collect::<Result<_>>()?;
+        self.scalers = svcs
+            .iter()
+            .filter_map(|(n, s)| {
+                let a = s.autoscale.as_ref()?;
+                let count = self.scalers.get(n).map_or(s.replicas, |old| old.count.clamp(s.replicas, a.max));
+                Some((n.clone(), Scaler::new(count, now)))
+            })
+            .collect();
         self.svcs = svcs;
         self.order = order;
         Ok(())
@@ -364,7 +525,14 @@ impl Ctl {
                 println!("forge: {} never became healthy", r.name);
             }
         }
-        self.scale = read_scale(&self.project);
+        let scale = read_scale(&self.project);
+        for (name, scaler) in &mut self.scalers {
+            let s = &self.svcs[name];
+            if let (Some(to), Some(a)) = (scale.get(name).filter(|to| to.0 > 0 && self.scale.get(name) != Some(to)), &s.autoscale) {
+                *scaler = Scaler::new(to.0.clamp(s.replicas, a.max), now);
+            }
+        }
+        self.scale = scale;
         for n in &self.order {
             let wanted = self.wanted(n);
             let well = self.replicas.iter().filter(|r| r.service == *n && r.stopping.is_none() && r.health == Health::Healthy && now - r.started >= plan::STABLE).count();
@@ -466,29 +634,16 @@ impl Ctl {
             out.set_permissions(fs::Permissions::from_mode(0o622))?;
             let mut log = fs::File::open(&path)?;
             let end = log.seek(SeekFrom::End(0))?; // a predecessor's output was copied already
-            log_from = Some((path, end));
+            log_from = Some((path.clone(), end));
             cmd.stdout(out.try_clone()?).stderr(out);
-            Some(log)
+            Some((log, path))
         };
-        let mut child = cmd.spawn().context("spawn forge run")?;
-        let (id, pid, tx) = (self.next_id, child.id(), self.tx.clone());
-        self.next_id += 1;
-        thread::spawn(move || {
-            let follower = follower.map(|log| {
-                let (done, rx) = channel();
-                (done, thread::spawn(move || follow(log, rx)))
-            });
-            let status = child.wait();
-            if let Some((done, t)) = follower {
-                drop(done);
-                let _ = t.join(); // its last words come before our "crashed", "finished" or "stopped" line
-            }
-            let _ = tx.send(Event::Exited(id, status));
-        });
+        let child = cmd.spawn().context("spawn forge run")?;
+        let pid = child.id();
         println!("forge: {name} starting (pid {pid})");
         let now = Instant::now();
-        self.replicas.push(Replica {
-            id,
+        let replica = Replica {
+            id: 0, // `watch` gives it one
             service: service.into(),
             name,
             spec,
@@ -505,7 +660,9 @@ impl Ctl {
             termed: false,
             cgroup,
             log: log_from,
-        });
+        };
+        self.watch(replica, Proc::Child(child), follower);
+        self.write_state(); // a controller that takes over must know it
         Ok(())
     }
 
@@ -529,6 +686,8 @@ impl Ctl {
     fn write_state(&self) {
         let st = State {
             controller: std::process::id(),
+            keeper: self.kept.on().then(std::os::unix::process::parent_id),
+            net: Some((self.net.holder(), self.net.pasta())),
             file: self.file.clone(),
             desired: self.svcs.iter().map(|(n, s)| (n.clone(), (self.wanted(n), format!("{:016x}", s.hash)))).collect(),
             replicas: self
@@ -542,6 +701,7 @@ impl Ctl {
                     health: if r.stopping.is_some() { "stopping".into() } else { format!("{:?}", r.health).to_lowercase() },
                     ports: r.spec.ports.iter().zip(&r.ports).map(|((h, c), p)| format!("{h}->127.0.0.1:{p}->{c}")).collect(),
                     cgroup: r.cgroup.clone(),
+                    own: Some(Own { spec: (*r.spec).clone(), ports: r.ports.clone(), addr: r.addr, resolved: self.net.resolved(r.addr) }),
                 })
                 .collect(),
             failing: self.svcs.iter().filter_map(|(n, s)| Some((n.clone(), s.failing()?))).collect(),
@@ -549,7 +709,7 @@ impl Ctl {
         let dir = state_dir(&self.project);
         let tmp = dir.join("state.json.tmp");
         // Write then rename, so `ps` and `down` never read half a file.
-        let res = serde_json::to_vec_pretty(&st).map_err(io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, dir.join("state.json")));
+        let res = serde_json::to_vec_pretty(&st).map_err(io::Error::other).and_then(|b| write_private(&tmp, &b)).and_then(|_| fs::rename(&tmp, dir.join("state.json")));
         if let Err(e) = res {
             eprintln!("forge: write state: {e}");
         }
@@ -589,9 +749,30 @@ impl Ctl {
     }
 }
 
+/// The state holds the services' environment, which may have passwords.
+fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(data)
+}
+
+/// Block until a process that isn't our child ends.
+fn wait_gone(pid: u32, name: &str) -> io::Result<()> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Ok(()); // it has ended
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // Looked at after the open, its name shows that the pid hasn't gone to another process.
+    while alive(pid, name) && unsafe { libc::poll(&mut p, 1, -1) } < 0 {}
+    Ok(())
+}
+
 /// The last line with text that a replica printed to its log, from byte `from` on, without control characters.
 fn last_line(log: &Path, from: u64) -> String {
-    if fs::metadata(log).map_or(0, |m| m.len()) <= from {
+    let len = fs::metadata(log).map_or(0, |m| m.len());
+    if len == from || len == 0 {
         return String::new();
     }
     let text = tail(log, 5).unwrap_or_default();

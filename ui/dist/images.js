@@ -128,7 +128,7 @@ export function hubView(app) {
 }
 
 function buildDialog() {
-  const dir = h('input', { id: 'build-dir', required: true, pattern: '/.*', title: 'A full path, starting with /', placeholder: '/home/me/app', spellcheck: 'false' })
+  const dir = h('input', { id: 'build-dir', required: true, pattern: '/.*|[A-Za-z]:[\\\\\\/].*', title: 'A full path', placeholder: '/home/me/app', spellcheck: 'false' })
   const image = h('input', { id: 'build-image', required: true, pattern: '[A-Za-z0-9]([A-Za-z0-9._\\-\\/:]*[A-Za-z0-9])?', title: 'Such as myapp or ghcr.io/me/app:v1', placeholder: 'myapp', spellcheck: 'false' })
   const stage = h('input', { id: 'build-stage', spellcheck: 'false', placeholder: 'builder' })
   const args = h('textarea', { id: 'build-args', rows: 2, placeholder: 'VERSION=1.2', spellcheck: 'false' })
@@ -138,7 +138,7 @@ function buildDialog() {
   stage.value = lastBuild.stage
   args.value = lastBuild.args
   // The folder's name is the image's, until the user gives another.
-  const suggest = () => (dir.value.replace(/\/+$/, '').split('/').at(-1) ?? '').toLowerCase().replace(/[^a-z0-9._-]/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
+  const suggest = () => (dir.value.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) ?? '').toLowerCase().replace(/[^a-z0-9._-]/g, '-').replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
   let suggested = suggest()
   const named = () => {
     if (!image.value || image.value === suggested) image.value = suggest()

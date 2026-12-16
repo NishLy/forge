@@ -7,6 +7,9 @@ export function plain(text) {
     .replace(/\r\n?/g, '\n')
 }
 
+/** A path from a Windows dialog, as the Linux engine names it; other paths stay. */
+export const enginePath = path => /^[a-z]:[\\/]/i.test(path) ? `/mnt/${path[0].toLowerCase()}${path.slice(2).replaceAll('\\', '/')}` : path
+
 /** What the project list shows: the projects forge knows, then the added files it does not. */
 export function merge(known, added) {
   const files = new Set(known.map(p => p.file))

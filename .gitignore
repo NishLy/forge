@@ -2,3 +2,5 @@
 /bench/results
 /ui/target
 /ui/gen
+/ui/forge.exe
+/ui/windows/engine

@@ -14,6 +14,7 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 | `env` | {string = string} | {} | Environment variables, added to the image's. |
 | `depends_on` | [string] | [] | Services that must be healthy before this one starts. Cycles and unknown names are errors. |
 | `replicas` | integer | 1 | Used by `up` only. `dev` runs one container per service. |
+| `autoscale` | table | none | `{ max = 6, cpu = 70 }`: `up` runs from `replicas` to `max` replicas, as many as keep their average CPU use near `cpu` percent (default 70) of `cpus`, or of one core without it. See below. |
 | `watch` | [string] | [] | `dev` only: paths whose changes rebuild (if `build` is set) and restart this service and its dependents. The `build` dir is always watched. `target/`, `.git/` and `node_modules/` are ignored. |
 | `health.cmd` | [string] | — | Runs inside the container. Exit 0 = healthy. |
 | `health.interval_secs` | integer | 5 | Time between checks. |
@@ -28,6 +29,12 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 accepts connections on its first container port. A service without ports is healthy once it is
 running. `dev` does the same, and waits for the port to hold a connection open. In `up`, a replica that
 isn't healthy within 30s + interval × retries is replaced.
+
+**`autoscale`.** Every 5 seconds `up` looks at the CPU that the service's healthy replicas used. It starts more at
+once, and stops some only when fewer would have been enough for a minute. `forge scale SVC N` then sets the
+count to go on from, within the limits; 0 still stops the service. New replicas get new connections only, so
+a client that keeps one connection open stays on its replica. Give every service with `autoscale` a `cpus`, or one
+replica can use several cores. `dev`, `cluster` and `k8s` don't autoscale.
 
 **`egress` entries:**
 - `host[:port]` matches that exact DNS name.
@@ -99,7 +106,7 @@ URL or archive.
 | `images/<ref>/` | Pulled and built images: a rootfs and config.json. |
 | `containers/<name>-<pid>/` | The overlay of a running image container, removed when it exits. |
 | `volumes/<project>/<name>/` | Named volumes. |
-| `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `up.log` holds the log of a project started with `up -d` or `forge_up`, read by `logs`, and `logs/<replica>.log` each replica's own output (when `up` doesn't run in a terminal). `scale.json` holds `forge scale` counts. `down` removes them all. |
+| `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `up.log` holds the log of a project started with `up -d` or `forge_up`, read by `logs`, and `logs/<replica>.log` each replica's own output (when `up` doesn't run in a terminal). A log that grows past 10 MB becomes `NAME.log.1`, in place of the one before. `scale.json` holds `forge scale` counts. `down` removes them all. |
 | `apps/<name>/forge.toml` | A project made by `forge create`; `forge rm` deletes it. |
 | `dev/<svc>.pid` | The pid of a `dev` service, used by `exec`. |
 | `cache/` | The build cache of `forge.build.toml` and detected steps. |
@@ -107,6 +114,27 @@ URL or archive.
 
 Files under `images`, `layers`, `containers` and `volumes` can belong to subuids. Delete them with
 `forge unshare -- rm -rf PATH`.
+
+## Start with the machine
+
+`forge enable` writes and enables the systemd user service `forge-<project>.service` (in `~/.config/systemd/user`) and turns
+on lingering, so that it starts without a login. If the user may not do that, it says which `sudo loginctl` command to run.
+The service keeps the paths of forge and of the services file, and `PATH`: run `forge enable` again after moving either. It
+delegates cgroups, so `cpus` and `memory_mb` work. `forge up -d` and `systemctl --user start forge-<project>` both start
+it now; only the second runs it under systemd, which then also restarts it if everything in it died. `forge down` stops it until the next start of the
+machine. Windows has no equivalent.
+
+## When parts of a project die
+
+`forge up -d` is a small keeper process and the controller. The keeper holds the published ports and the project
+network's sockets. If the controller dies, the keeper starts another at once, then after 1s, 2s, 4s … up to 30s if that keeps happening.
+The new controller reads `state.json` and takes over the replicas, `forge scale` counts and DNS answers included. Connections
+through a published port or the egress relay that were open are cut; new ones wait until the new controller is up. It
+also reads the services file: if that no longer loads, the replicas run on, but their ports answer again only once
+the file is fixed.
+
+If the keeper dies, the project runs on without one. If both die, the replicas run on without their ports until
+`forge up`, which stops them and starts new ones, or `forge down`. If the network's holder dies, all of it is started again.
 
 ## System call filter
 
@@ -153,6 +181,5 @@ relay: TCP and DNS only, so no UDP (other than DNS) and no ICMP/ping.
 Either add a rule, or check that the container resolved the name itself: a rule for `example.com`
 does not cover an IP the app got some other way.
 
-**Stale state.** `project X is already up` means a controller is running: use `forge ps`. `replicas
-left from a controller that died` means old replicas are still running: `forge down -f FILE` kills
-them and cleans up.
+**Stale state.** `project X is already up` means a controller is running: see `forge ps`, and use
+`forge down -f FILE` to stop it.
