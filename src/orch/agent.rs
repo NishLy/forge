@@ -23,7 +23,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -87,12 +87,18 @@ pub struct NodeInfo {
     pub used_cpus: f64,
     pub used_memory_mb: u64,
     pub replicas: usize,
+    /// `project/volume` of every volume with data (or a replica) here -> when it was last in use, in Unix seconds
+    /// (0: not known). None from an agent too old to say.
+    #[serde(default)]
+    pub volumes: Option<BTreeMap<String, u64>>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 struct AgentState {
     pid: u32,
     replicas: Vec<Rep>,
+    #[serde(default)]
+    volumes: BTreeMap<String, u64>,
 }
 
 struct Agent {
@@ -106,6 +112,8 @@ struct Agent {
     cgroup: Option<(PathBuf, String)>,
     cg_warned: Mutex<HashSet<&'static str>>,
     reps: Mutex<Vec<Rep>>,
+    /// When each volume's last replica ended. Locked after `reps`.
+    used: Mutex<BTreeMap<String, u64>>,
     /// One pull at a time: two pulls of an image would share its temp dir.
     pulls: Mutex<()>,
 }
@@ -124,6 +132,8 @@ pub fn agent(listen: SocketAddr, token_file: &Path, name: Option<String>, cpus: 
         bail!("an agent (pid {}) already uses {}", st.pid, dir.display());
     }
     let (adopted, gone): (Vec<Rep>, Vec<Rep>) = st.replicas.into_iter().partition(|r| alive(r.pid, &r.req.name));
+    let mut used = st.volumes;
+    used.extend(gone.iter().flat_map(|r| volumes(&r.req)).map(|v| (v, now_secs())));
     for r in gone.iter().filter_map(|r| r.cgroup.as_ref()) {
         let _ = fs::remove_dir(r);
     }
@@ -141,6 +151,7 @@ pub fn agent(listen: SocketAddr, token_file: &Path, name: Option<String>, cpus: 
         cgroup: cgroup_parent(),
         cg_warned: Mutex::default(),
         reps: Mutex::new(adopted),
+        used: Mutex::new(used),
         pulls: Mutex::default(),
     });
     let reps = a.reps.lock().unwrap();
@@ -169,6 +180,22 @@ fn mem_total_mb() -> u64 {
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `project/volume` of each named volume a replica uses.
+pub(super) fn volumes(r: &StartReq) -> Vec<String> {
+    r.volumes.iter().filter_map(|v| Some(format!("{}/{}", r.project, named_volume(v).ok()??.0))).collect()
+}
+
+/// The volumes under `dir` (`project/volume`) that have data.
+fn filled(dir: &Path) -> Vec<String> {
+    let list = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten();
+    list(dir)
+        .flat_map(|p| list(&p.path()).map(move |v| (p.file_name(), v)))
+        // One that its container's user closed to us has an owner, so count it as filled.
+        .filter(|(_, v)| fs::read_dir(v.path()).map_or(true, |mut d| d.next().is_some()))
+        .map(|(p, v)| format!("{}/{}", p.display(), v.file_name().display()))
+        .collect()
 }
 
 /// Does `Authorization` carry our bearer token? Constant time in the token's bytes.
@@ -244,6 +271,13 @@ impl Agent {
 
     fn info(&self) -> NodeInfo {
         let reps = self.reps.lock().unwrap();
+        let used = self.used.lock().unwrap();
+        let mut held = BTreeMap::new();
+        for v in filled(&data_dir().join("volumes")) {
+            let last = used.get(&v).copied().unwrap_or(0);
+            held.insert(v, last);
+        }
+        held.extend(reps.iter().flat_map(|r| volumes(&r.req)).map(|v| (v, now_secs())));
         NodeInfo {
             name: self.name.clone(),
             cpus: self.cpus,
@@ -251,6 +285,7 @@ impl Agent {
             used_cpus: reps.iter().map(|r| r.req.cpus).sum(),
             used_memory_mb: reps.iter().map(|r| r.req.memory_mb).sum(),
             replicas: reps.len(),
+            volumes: Some(held),
         }
     }
 
@@ -320,6 +355,7 @@ impl Agent {
             if !alive(r.pid, name) {
                 let mut reps = self.reps.lock().unwrap();
                 reps.retain(|x| !(x.req.project == project && x.req.name == name));
+                self.used.lock().unwrap().extend(volumes(&r.req).into_iter().map(|v| (v, now_secs())));
                 self.save(&reps);
                 drop(reps);
                 println!("forge agent: {project}/{name} exited");
@@ -367,7 +403,7 @@ impl Agent {
 
     /// Write then rename, so a restarted agent never reads half a file.
     fn save(&self, reps: &[Rep]) {
-        let st = AgentState { pid: std::process::id(), replicas: reps.to_vec() };
+        let st = AgentState { pid: std::process::id(), replicas: reps.to_vec(), volumes: self.used.lock().unwrap().clone() };
         let tmp = self.dir.join("state.json.tmp");
         let res = serde_json::to_vec_pretty(&st).map_err(std::io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, self.dir.join("state.json")));
         if let Err(e) = res {
@@ -404,6 +440,19 @@ mod tests {
         assert!(!authorized(Some("0123456789abcdef"), t));
         assert!(!authorized(Some("Basic 0123456789abcdef"), t));
         assert!(!authorized(None, t));
+    }
+
+    #[test]
+    fn reports_volumes_with_data() {
+        let d = std::env::temp_dir().join(format!("forge-agent-volumes-{}", std::process::id()));
+        fs::create_dir_all(d.join("shop/data")).unwrap();
+        fs::create_dir_all(d.join("shop/empty")).unwrap();
+        fs::write(d.join("shop/data/f"), "").unwrap();
+        assert_eq!(filled(&d), ["shop/data"]);
+        fs::remove_dir_all(&d).unwrap();
+        // An agent from before this says nothing, which isn't the same as having none.
+        let old: NodeInfo = serde_json::from_str(r#"{"name":"a","cpus":1.0,"memory_mb":1,"used_cpus":0.0,"used_memory_mb":0,"replicas":0}"#).unwrap();
+        assert_eq!(old.volumes, None);
     }
 
     #[test]

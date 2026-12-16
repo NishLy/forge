@@ -68,10 +68,10 @@ pub fn plan(desired: &[(String, Want)], seen: &[Seen]) -> Vec<Action> {
             if !old.is_empty() && cur.iter().any(|s| s.health == Health::Starting) {
                 continue;
             }
-            // Old spec first, then the newest of the current spec.
+            // Old spec first, then those of the current spec that aren't healthy, then its newest.
             old.sort_by_key(|s| s.id);
             let mut newest = cur;
-            newest.sort_by_key(|s| std::cmp::Reverse(s.id));
+            newest.sort_by_key(|s| (s.health == Health::Healthy, std::cmp::Reverse(s.id)));
             out.extend(old.iter().chain(&newest).take(total - n).map(|s| Action::Stop(s.id)));
         } else if total < n {
             if can_start {
@@ -116,6 +116,9 @@ mod tests {
         // Scale down stops the newest.
         let s = [seen(1, "web", 7, Healthy), seen(2, "web", 7, Healthy), seen(3, "web", 7, Starting)];
         assert_eq!(plan(&d, &s), [Stop(3)]);
+        // But never a healthy one while another is still starting.
+        let s = [seen(1, "web", 7, Healthy), seen(2, "web", 7, Starting), seen(3, "web", 7, Healthy)];
+        assert_eq!(plan(&d, &s), [Stop(2)]);
         // An unhealthy replica is stopped and replaced in the same pass.
         let s = [seen(1, "web", 7, Healthy), seen(2, "web", 7, Unhealthy)];
         assert_eq!(plan(&d, &s), [Stop(2), start("web", 7)]);

@@ -305,7 +305,8 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ClusterCmd {
-    /// Start the services on the nodes and keep them running, in the foreground, until Ctrl-C.
+    /// Start the services on the nodes and keep them running, in the foreground. Ctrl-C ends only this controller: the
+    /// replicas stay up, without their published ports, until `cluster up` or `cluster down`.
     Up(ClusterArgs),
     /// Show the project's replicas on every node.
     Ps(ClusterArgs),
