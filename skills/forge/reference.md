@@ -15,7 +15,7 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 | `depends_on` | [string] | [] | Services that must be healthy before this one starts. Cycles and unknown names are errors. |
 | `replicas` | integer | 1 | Used by `up` only. `dev` runs one container per service. |
 | `autoscale` | table | none | `{ max = 6, cpu = 70 }`: `up` runs from `replicas` to `max` replicas, as many as keep their average CPU use near `cpu` percent (default 70) of `cpus`, or of one core without it. See below. |
-| `watch` | [string] | [] | `dev` only: paths whose changes rebuild (if `build` is set) and restart this service and its dependents. The `build` dir is always watched. `target/`, `.git/` and `node_modules/` are ignored. |
+| `watch` | [string] | [] | `dev` only: paths whose changes rebuild (if `build` is set) and restart this service and its dependents. The `build` dir is always watched. `target/`, `.git/`, `node_modules/` and `__pycache__/` are ignored. |
 | `health.cmd` | [string] | — | Runs inside the container. Exit 0 = healthy. |
 | `health.interval_secs` | integer | 5 | Time between checks. |
 | `health.retries` | integer | 3 | Consecutive failures before a replica counts as unhealthy (`up` replaces it). |
