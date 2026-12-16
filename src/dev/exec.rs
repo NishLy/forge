@@ -67,6 +67,7 @@ pub fn enter(init: u32, ns: &[&str]) -> Result<()> {
 
 /// Run `cmd` in a service of `forge dev`, or in the container `run_pid` (a `forge run` process) holds.
 pub fn exec(svc: &str, run_pid: Option<u32>, cmd: &[String]) -> Result<i32> {
+    crate::linux::close_inherited()?;
     let run_pid = match run_pid {
         Some(p) => p,
         None => fs::read_to_string(pidfile(svc)).with_context(|| format!("{svc} is not running under `forge dev`"))?.trim().parse()?,

@@ -281,6 +281,7 @@ fn wait_for(child: Pid) -> Result<i32> {
 }
 
 fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
+    close_inherited()?;
     // Container dies with forge: killing PID 1 tears down the whole pid namespace.
     nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).context("pdeathsig")?;
     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
@@ -507,6 +508,13 @@ fn mount_volume(host: &Path, target: &Path, ro: bool) -> Result<()> {
         }
         r => Ok(r.map(drop).context("make it read-only")?),
     }
+}
+
+/// Close every descriptor above stderr. Ours close on exec, but one that our caller left open is a way out of the container.
+/// Async-signal-safe.
+pub fn close_inherited() -> Result<()> {
+    let r = unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) };
+    nix::errno::Errno::result(r).map(drop).context("close inherited files (needs Linux 5.9+)")
 }
 
 /// In a user namespace a bind remount must keep the flags the kernel locked on the source mount.

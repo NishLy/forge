@@ -65,3 +65,12 @@ fn read_only_volumes_cover_the_mounts_under_them() {
     let leaked = std::fs::remove_file(format!("/dev/shm/{name}")).is_ok();
     assert!(ok && !leaked, "{out}");
 }
+
+#[test]
+fn inherited_files_stay_outside() {
+    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    // PID 1's matter too: the container's root may open them.
+    let script = "! ls /proc/self/fd/7/ && ! ls /proc/1/fd/7/ && echo kept >&2";
+    let out = Command::new("sh").args(["-c", "exec 7</; exec \"$0\" run \"$1\" -- /bin/sh -c \"$2\"", env!("CARGO_BIN_EXE_forge"), &root, script]).output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("kept"), "{out:?}");
+}
