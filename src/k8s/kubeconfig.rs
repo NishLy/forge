@@ -61,6 +61,7 @@ struct User {
 /// A connection to one API server.
 pub struct Cluster {
     pub server: String,
+    pub context: String,
     namespace: Option<String>,
     token: Option<String>,
     agent: ureq::Agent,
@@ -124,7 +125,7 @@ pub fn parse(text: &str, dir: &Path, context: Option<&str>) -> Result<Cluster> {
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    Ok(Cluster { server: cl.server.trim_end_matches('/').to_string(), namespace: ctx.namespace.clone(), token: user.token.clone(), agent })
+    Ok(Cluster { server: cl.server.trim_end_matches('/').to_string(), context: ctx_name.to_string(), namespace: ctx.namespace.clone(), token: user.token.clone(), agent })
 }
 
 fn certs(pem: &[u8]) -> Result<Vec<Certificate<'static>>> {
@@ -148,6 +149,15 @@ impl Cluster {
 
     /// One API call; `body` makes it a server-side apply PATCH. The JSON reply, or the server's error message.
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        self.send(method, path, body)?.with_context(|| format!("{method} {path}: HTTP 404: not found"))
+    }
+
+    /// The object at `path`, if there is one.
+    pub fn find(&self, path: &str) -> Result<Option<Value>> {
+        self.send("GET", path, None)
+    }
+
+    fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Option<Value>> {
         let url = format!("{}{path}", self.server);
         let auth = self.token.as_ref().map(|t| format!("Bearer {t}"));
         let resp = match (method, body) {
@@ -171,11 +181,14 @@ impl Cluster {
         let status = resp.status().as_u16();
         let text = resp.body_mut().with_config().limit(64 << 20).read_to_string()?;
         let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if status == 404 && method == "GET" {
+            return Ok(None);
+        }
         if !(200..300).contains(&status) {
             let msg = json["message"].as_str().unwrap_or(text.trim());
             bail!("{method} {path}: HTTP {status}: {msg}");
         }
-        Ok(json)
+        Ok(Some(json))
     }
 }
 

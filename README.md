@@ -115,6 +115,7 @@ project it finds. Unchanged steps come from the cache. Only a Dockerfile gives a
 
 - **Desktop app:** a small window to manage projects, images and volumes. See [docs/ui.md](docs/ui.md).
 - **Kubernetes:** `forge k8s deploy` applies a `forge.toml` to a cluster, and `forge k8s render` prints the manifests.
+  It leaves objects alone that forge didn't make for this project, and stops.
 - **AI assistants:** `forge mcp` serves forge's commands as MCP tools ([config](examples/mcp.json)), and
   [skills/forge](skills/forge) is a Claude skill.
 
