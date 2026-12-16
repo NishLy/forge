@@ -9,6 +9,8 @@ mod fwd;
 mod image;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod seccomp;
 #[cfg(all(feature = "cri", target_os = "linux"))]
 mod cri;
 mod build;
@@ -32,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run a command in a container.
+    /// Run a command in a container. On Windows, experimental.
     Run {
         /// Container hostname (Linux) / AppContainer profile name (Windows).
         #[arg(long, default_value = "forge")]
@@ -242,7 +244,7 @@ enum Cmd {
         #[arg(long)]
         volumes: bool,
     },
-    /// Run a node agent for `forge cluster`: an HTTP+JSON API that runs replicas on this machine. Linux only.
+    /// Experimental: run a node agent for `forge cluster`: an HTTP+JSON API that runs replicas on this machine. Linux only.
     Agent {
         /// Address to serve on, e.g. 10.0.0.5:7700; published replica ports bind to its IP.
         #[arg(long)]
@@ -260,12 +262,12 @@ enum Cmd {
         #[arg(long)]
         memory_mb: Option<u64>,
     },
-    /// Run a forge.toml's services across node agents. Linux only.
+    /// Experimental: run a forge.toml's services across node agents. Linux only.
     Cluster {
         #[command(subcommand)]
         cmd: ClusterCmd,
     },
-    /// Serve the Kubernetes CRI (runtime.v1) over gRPC until killed, for a kubelet or crictl. Linux only.
+    /// Experimental: serve the Kubernetes CRI (runtime.v1) over gRPC until killed, for a kubelet or crictl. Linux only.
     #[cfg(feature = "cri")]
     Cri {
         /// Socket to serve on [default: unix:///run/user/$UID/forge/cri.sock].

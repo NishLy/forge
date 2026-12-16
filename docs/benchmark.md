@@ -8,6 +8,9 @@ user, and podman is rootless without a daemon.
 forge's native Windows mode runs Windows programs, not Linux images, so it has its own section.
 hyperbutler and Docker Desktop were not measured.
 
+> These numbers were measured before containers got a seccomp filter and their own `/dev` (2026-12-16), which
+> add work to every start. They have not been measured again yet.
+
 ## How to run it
 
 ```sh

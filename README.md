@@ -1,0 +1,157 @@
+<p align="center"><img src="ui/dist/logo.svg" width="112" alt=""></p>
+
+# forge
+
+A container runtime for Linux with no daemon and no root. One binary runs OCI images, builds
+Dockerfiles, and runs multi-service projects from a `forge.toml`, with hot reload for development, and
+replicas, health checks and rolling updates for running them.
+
+Each container is a child of the command that started it. When nothing runs, forge uses no memory.
+
+```sh
+forge run alpine -- echo hi
+```
+
+forge is at version 0.1.0, and its commands and file formats may still change.
+
+## Speed
+
+| | forge | Docker | podman |
+|---|---|---|---|
+| Start to first output, `echo hi` | 4.7 ms | 204 ms | 132 ms |
+| Three-container demo up, all healthy | 409 ms | 2,659 ms | 868 ms |
+| Cold build of a small Go service | 5.2 s | 6.5 s | 6.8 s |
+| HTTP through a published port, 8 clients | 39,624 req/s | 27,503 req/s | 28,522 req/s |
+| Memory always in use | 0 | 164 MiB | 0.6 MiB |
+
+These are medians from one machine under WSL2 (one 10 s run for HTTP). Image pulls, disk speed and
+container-to-container latency are about level. Part of Docker's "up" time is its health-check schedule,
+and forge's build ran the host's Go instead of a Dockerfile. They predate the
+seccomp filter and the private `/dev`, which add work to every start. [docs/benchmark.md](docs/benchmark.md)
+has the method, rootless Docker, Windows and the caveats.
+
+## Install
+
+Build it from source with a recent stable Rust (edition 2024):
+
+```sh
+git clone https://github.com/NishLy/forge.git
+cd forge
+cargo install --path .
+```
+
+On Linux, forge also uses these tools:
+
+| Tool | Package | Needed for |
+|---|---|---|
+| `ip`, `nft` | iproute2, nftables | `forge dev` and `forge up` |
+| `newuidmap`, `newgidmap` | uidmap | Images that switch to a non-root user. Your user also needs a range in `/etc/subuid` and `/etc/subgid`. |
+| `pasta` | passt | Optional: UDP and ping from `dev` and `up` services. Without it they get TCP and DNS only. |
+
+**Ubuntu 23.10 and later** block unprivileged user namespaces until you add an AppArmor profile for forge.
+The error shows how, and so does
+[the troubleshooting section](skills/forge/reference.md#troubleshooting).
+
+## Run a container
+
+```sh
+forge run alpine -- sh
+forge run -p 127.0.0.1:8080:8000 -v ./site:/site:ro python:3-alpine -- python -m http.server -d /site
+```
+
+The image is pulled on first use. Containers started with `forge run` can take connections on published
+ports but have no outbound internet; services in a project do.
+
+## Run a project
+
+```toml
+# forge.toml
+[services.cache]
+image = "redis:alpine"
+volumes = ["data:/data"]
+health = { cmd = ["redis-cli", "ping"], interval_secs = 1, retries = 5 }
+internet = false                      # project network only
+
+[services.api]
+build = "./api"                       # a folder with a Dockerfile
+ports = ["127.0.0.1:8080:8080"]
+env = { REDIS = "cache:6379" }        # services reach each other by name
+depends_on = ["cache"]                # waits until cache is healthy
+replicas = 2
+egress = ["api.github.com:443"]       # the only outside address it may reach
+```
+
+| Command | What it does |
+|---|---|
+| `forge dev` | Runs every service in the foreground with merged logs. Saving a file rebuilds and restarts what depends on it. |
+| `forge up -d` | Runs the project in the background. Restarts crashed replicas, and rolls out changes when you save `forge.toml`. |
+| `forge ps`, `forge logs` | Show the replicas and the log of a project started with `up -d`. |
+| `forge exec -f forge.toml api-1 -- sh` | Opens a shell in a replica. For a `forge dev` service: `forge exec api -- sh`. |
+| `forge down` | Stops the project and keeps its volumes. `--volumes` deletes them too. |
+
+[examples/demo](examples/demo) is a working project to start from; it needs Go on the host.
+[The reference](skills/forge/reference.md) covers every `forge.toml` field, and
+[docs/dev.md](docs/dev.md) covers hot reload and debuggers.
+
+## Build
+
+```sh
+forge build -t myapp .
+forge run myapp
+```
+
+`forge build` uses the folder's `forge.build.toml`, else its `Dockerfile`, else the Cargo, npm, Python or Go
+project it finds. Unchanged steps come from the cache. Only a Dockerfile gives an image.
+
+- Dockerfile steps run in containers. Multi-stage builds, build args and cache mounts work; some
+  instructions, such as `VOLUME` and `HEALTHCHECK`, stop the build with an error. See
+  [what is supported](skills/forge/reference.md#dockerfile).
+- `forge.build.toml` and detected steps run **on the host**, not in a container, so build only code you trust.
+- `forge cache serve` shares a build cache between machines, and with `--exec` runs build steps too.
+
+## More
+
+- **Desktop app:** a small window to manage projects, images and volumes. See [docs/ui.md](docs/ui.md).
+- **Kubernetes:** `forge k8s deploy` applies a `forge.toml` to a cluster, and `forge k8s render` prints the manifests.
+- **AI assistants:** `forge mcp` serves forge's commands as MCP tools ([config](examples/mcp.json)), and
+  [skills/forge](skills/forge) is a Claude skill.
+
+`forge --help` lists every command.
+
+### Experimental
+
+These work in their own tests but get less attention than `run`, `build`, `dev` and `up`, and may change or go.
+
+- **Several machines:** `forge agent` runs on each node and `forge cluster up` spreads the services over them,
+  over plain HTTP. See [examples/cluster](examples/cluster).
+- **Kubelet:** `forge cri` serves the Kubernetes CRI. Build with `--features cri`.
+- **Windows:** `forge run` runs Windows programs from a folder in an AppContainer, and `forge build` works
+  without Dockerfiles. Linux images and projects don't work on Windows yet.
+
+## Limits
+
+- **Isolation** comes from Linux namespaces, with container root mapped to your own user, and a seccomp filter
+  that refuses [dangerous system calls](skills/forge/reference.md#system-call-filter). Root in a container keeps
+  its capabilities inside its namespace. Don't rely on it to contain hostile code.
+- **32-bit programs** don't run in containers: the seccomp filter refuses their system calls.
+- **CPU and memory limits** apply in `forge up` only and need cgroup v2 delegation. Without it, forge warns and
+  runs without limits. To get it: `systemd-run --user --scope -p Delegate=yes forge up`.
+- **Published ports** are TCP only.
+
+Images, volumes and caches live in `~/.local/share/forge`, or `$XDG_DATA_HOME/forge` if that is set. Some
+files there belong to other user ids; delete them with `forge unshare -- rm -rf PATH`.
+
+## Develop
+
+```sh
+cargo test
+FORGE=$PWD/target/release/forge examples/demo/test.sh   # end to end, after cargo build --release
+FORGE=$PWD/target/release/forge tests/images.sh         # 20 popular images, pulls several GB
+```
+
+Tests that need a root filesystem or the network are skipped unless you set the variable named at the top of
+each file in [tests](tests).
+
+## License
+
+[Apache 2.0](LICENSE)

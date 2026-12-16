@@ -5,7 +5,7 @@ mod exec;
 mod logs;
 mod watch;
 
-pub use exec::{enter, exec};
+pub use exec::{app_env, app_pid, enter, exec};
 
 use crate::config::Config;
 use anyhow::{Context, Result, bail};

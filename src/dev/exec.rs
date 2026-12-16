@@ -34,6 +34,20 @@ fn status_field(pid: u32, key: &str) -> Option<String> {
     s.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim().to_string())
 }
 
+/// The pid, as the container sees it, of the app: the child of its init, which has the image's environment.
+pub fn app_pid(init: u32) -> Option<u32> {
+    let app = *children(init).first()?;
+    status_field(app, "NSpid:")?.split_whitespace().last()?.parse().ok()
+}
+
+/// The environment of `app`. Call it inside the container: outside, we may not read that of another user's process.
+pub fn app_env(app: Option<u32>) -> Vec<CString> {
+    let bytes = app.and_then(|p| fs::read(format!("/proc/{p}/environ")).ok()).unwrap_or_default();
+    let env: Vec<_> = bytes.split(|c| *c == 0).filter(|v| !v.is_empty()).filter_map(|v| CString::new(v).ok()).collect();
+    // Nothing there: it has not started yet.
+    if env.is_empty() { vec![c"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()] } else { env }
+}
+
 /// Join the container's namespaces named in `ns` (`user` first, so we hold capabilities over the rest) and its root.
 pub fn enter(init: u32, ns: &[&str]) -> Result<()> {
     // Open everything first: after joining the mount namespace, /proc is the container's.
@@ -55,25 +69,19 @@ pub fn exec(svc: &str, run_pid: Option<u32>, cmd: &[String]) -> Result<i32> {
         None => fs::read_to_string(pidfile(svc)).with_context(|| format!("{svc} is not running under `forge dev`"))?.trim().parse()?,
     };
     let init = init_pid(run_pid).with_context(|| format!("{svc}: container is not up (forge run pid {run_pid})"))?;
-    // The app (init's child) has the image's environment; init itself still shows forge's.
-    let env = children(init)
-        .first()
-        .and_then(|app| fs::read(format!("/proc/{app}/environ")).ok())
-        .map(|b| b.split(|c| *c == 0).filter(|v| !v.is_empty()).map(|v| String::from_utf8_lossy(v).into_owned()).collect())
-        .unwrap_or_else(|| vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()]);
-
+    let app = app_pid(init);
     enter(init, &["user", "mnt", "pid", "uts", "ipc", "net"])?;
+    crate::seccomp::install()?;
+    let env = app_env(app);
+    let term = std::env::var_os("TERM"); // describes our terminal, not the one the app was started from
+    crate::linux::wipe_env(); // before the fork, which the container sees
 
     let argv: Vec<CString> = cmd.iter().map(|a| CString::new(a.as_str())).collect::<Result<_, _>>()?;
     // setns(pid) only applies to children, so the command runs in a fork.
     match unsafe { fork() }.context("fork")? {
         ForkResult::Child => {
-            let term = std::env::var_os("TERM"); // describes our terminal, not the one the app was started from
-            // Single-threaded child: safe to replace the environment wholesale before exec.
-            for (k, _) in std::env::vars_os() {
-                unsafe { std::env::remove_var(k) };
-            }
-            for (k, v) in env.iter().filter_map(|kv| kv.split_once('=')) {
+            // Single-threaded child: safe to change the environment.
+            for (k, v) in env.iter().filter_map(|kv| kv.to_str().ok()?.split_once('=')) {
                 unsafe { std::env::set_var(k, v) };
             }
             if let Some(t) = term {

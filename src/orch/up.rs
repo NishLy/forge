@@ -16,6 +16,7 @@ use std::ffi::CString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -460,6 +461,9 @@ impl Ctl {
             let path = replica_log(&self.project, &name);
             fs::create_dir_all(path.parent().unwrap())?;
             let out = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+            // The image's user, whoever that is, may open it again as /dev/stdout; the closed directory keeps others out.
+            fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700))?;
+            out.set_permissions(fs::Permissions::from_mode(0o622))?;
             let mut log = fs::File::open(&path)?;
             let end = log.seek(SeekFrom::End(0))?; // a predecessor's output was copied already
             log_from = Some((path, end));

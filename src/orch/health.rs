@@ -40,15 +40,24 @@ pub fn probe(run_pid: u32, p: &Probe, timeout: Duration) -> bool {
             in_container(init, timeout, || TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() as i32 ^ 1)
         }
         Probe::Cmd(cmd) => {
-            // Allocate before fork: the controller is multithreaded, so the child sticks to syscalls.
+            // The controller is multithreaded, so the child sticks to system calls and malloc, which libc keeps usable after fork.
             let Ok(argv) = cmd.iter().map(|a| CString::new(a.as_str())).collect::<Result<Vec<_>, _>>() else { return false };
-            let env = [c"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"];
+            let app = crate::dev::app_pid(init as u32);
             let Ok(null) = File::options().write(true).open("/dev/null") else { return false };
             if argv.is_empty() {
                 return false;
             }
+            crate::seccomp::prepare();
             in_container(init, timeout, || {
+                if crate::seccomp::install().is_err() {
+                    return 126;
+                }
                 unsafe { (libc::dup2(null.as_raw_fd(), 1), libc::dup2(null.as_raw_fd(), 2)) };
+                let env = crate::dev::app_env(app);
+                // execvpe looks in our PATH, not in `env`'s.
+                if let Some(path) = env.iter().find(|v| v.to_bytes().starts_with(b"PATH=")) {
+                    unsafe { libc::putenv(path.as_ptr().cast_mut()) };
+                }
                 let _ = execvpe(&argv[0], &argv, &env);
                 127
             })

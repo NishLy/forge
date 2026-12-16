@@ -108,6 +108,19 @@ URL or archive.
 Files under `images`, `layers`, `containers` and `volumes` can belong to subuids. Delete them with
 `forge unshare -- rm -rf PATH`.
 
+## System call filter
+
+Every container command, `RUN` step, `forge exec` and health check runs under a seccomp filter. These fail with
+"Operation not permitted", for container root too: mounting, new or other namespaces (`unshare`, `setns`),
+kernel modules, BPF, `perf`, io_uring, userfaultfd, kernel keyrings, setting the clock, swap, reboot, AF_ALG
+and AF_VSOCK sockets, and typing into the terminal (`TIOCSTI`). `clone3` and every call of a 32-bit program fail
+with "Function not implemented". There is no switch to turn it off.
+
+So containers in a container don't work, and Chromium needs `--no-sandbox`, as it does in Docker.
+
+Each container has its own `/dev`: the usual device nodes, `/dev/pts`, and a 64 MiB `/dev/shm`. `/sys` is
+read-only.
+
 ## Troubleshooting
 
 **AppArmor blocks user namespaces** (Ubuntu 23.10+, `kernel.apparmor_restrict_unprivileged_userns=1`).

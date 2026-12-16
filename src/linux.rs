@@ -13,6 +13,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -50,6 +51,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
     // The first child of a process that unshared CLONE_NEWPID becomes PID 1 of the new namespace.
     let code = match unsafe { fork() }.context("fork")? {
         ForkResult::Child => {
+            drop(listeners); // the container can take over this process, and these are the host's
             // Errors here can't propagate to the parent; print and exit like a failed exec.
             let err = child(spec).unwrap_err();
             eprintln!("forge: {err:#}");
@@ -61,7 +63,9 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
                 unsafe { signal(sig, SigHandler::Handler(forward)) }?;
             }
             // After unshare(CLONE_NEWPID) this process can't create threads, so ports are forwarded
-            // by a second child: it lands in the container's pid namespace and dies with it.
+            // by a second child: it lands in the container's pid namespace and dies with it. Its root is the
+            // host's, so it must not be dumpable: otherwise the container has our files in /proc/2/root.
+            nix::sys::prctl::set_dumpable(false).context("hide the port forwarder")?;
             if !listeners.is_empty()
                 && let ForkResult::Child = unsafe { fork() }.context("fork port forwarder")? {
                     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
@@ -298,12 +302,9 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
     mount(Some("proc"), &proc_dir, Some("proc"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, None::<&str>)
         .context("mount /proc")?;
 
-    // Rootless can't mknod; bind the host's device nodes instead.
-    for dev in ["null", "zero", "full", "random", "urandom", "tty"] {
-        let target = ctr_path(&root, &format!("/dev/{dev}"), false)?;
-        mount(Some(Path::new("/dev").join(dev).as_path()), &target, None::<&str>, MsFlags::MS_BIND, None::<&str>)
-            .with_context(|| format!("bind /dev/{dev}"))?;
-    }
+    // Best effort: the kernel refuses it where forge itself runs in a container, and few programs need it (mongod does).
+    let _ = mount(Some("sysfs"), &ctr_path(&root, "/sys", true)?, Some("sysfs"), MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, None::<&str>);
+    mount_dev(&ctr_path(&root, "/dev", true)?)?;
 
     for v in &spec.volumes {
         let target = ctr_path(&root, &v.ctr, v.host.is_dir())?;
@@ -322,11 +323,10 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
 
     sethostname(&spec.name).context("sethostname")?;
     loopback_up();
+    crate::seccomp::install()?; // before the command exists: it could take over this process
 
     // Single-threaded child: safe to replace the environment wholesale before exec.
-    for (k, _) in std::env::vars_os() {
-        unsafe { std::env::remove_var(k) };
-    }
+    wipe_env();
     for kv in &spec.env {
         if let Some((k, v)) = kv.split_once('=') {
             unsafe { std::env::set_var(k, v) };
@@ -340,6 +340,12 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
         ForkResult::Child => {
             if !spec.user.is_empty() {
                 let (uid, gid) = resolve_user(&spec.user)?;
+                // So the user can open /dev/stdout and the like. Only pipes: a file or terminal is the caller's to keep.
+                for fd in [io::stdin().as_fd(), io::stdout().as_fd(), io::stderr().as_fd()] {
+                    if nix::sys::stat::fstat(fd).is_ok_and(|s| s.st_mode & libc::S_IFMT == libc::S_IFIFO) {
+                        let _ = nix::unistd::fchown(fd, Some(uid), None);
+                    }
+                }
                 // Drop groups first; setgroups is denied (EPERM) when only uid 0 is mapped, and then there are none to drop.
                 let _ = nix::unistd::setgroups(&[gid]);
                 nix::unistd::setgid(gid).with_context(|| format!("user {}: setgid {gid}", spec.user))?;
@@ -368,6 +374,46 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
             }
         }
     }
+}
+
+/// Zero our environment where the kernel shows it to the container, /proc/PID/environ: it is the user's, with their secrets.
+/// Only this process's copy; the variables are gone for us too.
+pub fn wipe_env() {
+    unsafe extern "C" {
+        static environ: *const *mut libc::c_char;
+    }
+    unsafe {
+        let mut var = environ;
+        while !var.is_null() && !(*var).is_null() {
+            std::ptr::write_bytes(*var, 0, libc::strlen(*var));
+            var = var.add(1);
+        }
+        // So nothing walks the emptied strings.
+        libc::clearenv();
+    }
+}
+
+/// A /dev of our own, with what programs expect there.
+fn mount_dev(dev: &Path) -> Result<()> {
+    let tmpfs = |at: &Path, flags, opts| mount(Some("tmpfs"), at, Some("tmpfs"), MsFlags::MS_NOSUID | flags, Some(opts)).with_context(|| format!("mount {}", at.display()));
+    tmpfs(dev, MsFlags::empty(), "mode=755,size=65536k")?;
+    // Rootless can't mknod; bind the host's device nodes instead.
+    for name in ["null", "zero", "full", "random", "urandom", "tty"] {
+        let target = dev.join(name);
+        fs::File::create(&target)?;
+        mount(Some(&Path::new("/dev").join(name)), &target, None::<&str>, MsFlags::MS_BIND, None::<&str>).with_context(|| format!("bind /dev/{name}"))?;
+    }
+    let (shm, pts) = (dev.join("shm"), dev.join("pts"));
+    fs::create_dir(&shm)?;
+    fs::create_dir(&pts)?;
+    tmpfs(&shm, MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, "mode=1777,size=65536k")?; // docker's size
+    // Terminals belong to group tty (5), which exists only with a subuid range.
+    let devpts = |opts| mount(Some("devpts"), &pts, Some("devpts"), MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC, Some(opts));
+    devpts("newinstance,ptmxmode=0666,mode=0620,gid=5").or_else(|_| devpts("newinstance,ptmxmode=0666,mode=0620")).context("mount /dev/pts")?;
+    for (name, to) in [("ptmx", "pts/ptmx"), ("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
+        std::os::unix::fs::symlink(to, dev.join(name))?;
+    }
+    Ok(())
 }
 
 /// `lower` (one directory, or several with the topmost first and `:` between) under `scratch`'s writable upper/.

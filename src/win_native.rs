@@ -366,6 +366,7 @@ mod tests {
         let (b, killed) = claim("a", "C:\\x\nC:\\y");
         assert_eq!((a.as_str(), b.as_str()), ("forge.a", "forge-2.a"));
         assert!(undone.borrow().is_empty());
+        killed.unlock().unwrap(); // not just dropped: a process another test is forking may hold a copy
         drop(killed);
         assert_eq!(claim("other", "C:\\z").0, "forge.other");
         assert_eq!(*undone.borrow(), ["forge-2.a=C:\\x\nC:\\y"]);

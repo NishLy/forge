@@ -1,0 +1,46 @@
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1" # the popular images, which change without us
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - &setup
+        name: Allow rootless containers
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update
+          sudo apt-get install -y uidmap nftables iproute2
+          grep -q "^$USER:" /etc/subuid || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
+          rustup update stable --no-self-update
+          rustup default stable
+      - run: cargo build --release --locked
+      - name: Get a root filesystem, so the container tests run instead of being skipped
+        run: |
+          target/release/forge pull alpine
+          rootfs=$HOME/.local/share/forge/images/alpine/rootfs
+          test -x "$rootfs/bin/busybox"
+          echo "FORGE_TEST_ROOTFS=$rootfs" >> "$GITHUB_ENV"
+      - run: cargo test --locked
+      - run: FORGE=$PWD/target/release/forge examples/demo/test.sh
+      - run: FORGE=$PWD/target/release/forge examples/firewall/test.sh
+
+  images:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - *setup
+      - run: cargo build --release --locked
+      - run: FORGE=$PWD/target/release/forge tests/images.sh

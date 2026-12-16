@@ -127,7 +127,7 @@ fn private_overlay(lower: &str, dir: &Path) -> Result<PathBuf> {
 
 /// The empty files and directories made only to mount something on; `dirs` are forge's own cache mounts.
 fn remove_mount_points(upper: &Path, dirs: &[String]) {
-    for f in ["dev/null", "dev/zero", "dev/full", "dev/random", "dev/urandom", "dev/tty", "etc/hosts", "etc/resolv.conf"] {
+    for f in ["etc/hosts", "etc/resolv.conf"] {
         let p = upper.join(f);
         if p.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
             let _ = fs::remove_file(p);

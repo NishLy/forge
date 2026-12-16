@@ -19,3 +19,39 @@ fn exit_codes_and_isolation() {
     assert_eq!(run(&["/no/such/cmd"]), Some(127));
     assert_eq!(run(&["/bin/sh", "-c", "kill -TERM $$; sleep 5"]), Some(128 + 15), "SIGTERM works: forge is PID 1, not the command");
 }
+
+/// One shell script per container; the exit code says which check failed.
+fn sh(opts: &[&str], script: &str) -> Option<(bool, String)> {
+    let root = std::env::var("FORGE_TEST_ROOTFS").ok()?;
+    let out = Command::new(env!("CARGO_BIN_EXE_forge")).env("HOST_SECRET", "x").arg("run").args(opts).args([&root, "--", "/bin/sh", "-c", script]).output().unwrap();
+    Some((out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()))
+}
+
+#[test]
+fn dev_has_what_programs_expect() {
+    let script = "set -ex; echo x > /dev/shm/x; [ -c /dev/pts/ptmx ]; echo through > /dev/stdout; [ \"$(echo in | cat /dev/fd/0)\" = in ]
+        : < /dev/ptmx; echo gone > /dev/null; [ -s /sys/devices/system/cpu/possible ]; ! touch /sys/x; [ $(stat -c %a /dev/shm) = 1777 ]";
+    let Some((ok, out)) = sh(&[], script) else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    assert!(ok && out.contains("through"), "{out}");
+}
+
+#[test]
+fn port_forwarder_does_not_expose_the_host() {
+    // Process 2 forwards the ports, from the host's side of the mounts.
+    let script = "sleep 0.2; [ -d /proc/2 ] || exit 1; ! ls /proc/2/root/ && ! ls /proc/2/cwd/ && ! ls /proc/2/fd/";
+    let Some((ok, out)) = sh(&["-p", "127.0.0.1:0:80"], script) else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn dangerous_system_calls_are_refused() {
+    let script = "grep -q 'Seccomp:.*2' /proc/self/status && grep -q 'Seccomp:.*2' /proc/1/status && ! mount -t tmpfs x /mnt && ! unshare -U true && ! umount /proc";
+    let Some((ok, out)) = sh(&[], script) else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn host_environment_stays_outside() {
+    let Some((ok, out)) = sh(&["-e", "MINE=1"], "! cat /proc/*/environ | grep HOST_SECRET && [ $MINE = 1 ]") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    assert!(ok, "{out}");
+}

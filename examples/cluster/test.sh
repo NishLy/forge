@@ -98,7 +98,7 @@ check "node 3 lost and its replica rescheduled" wait_until 60 bash -c "grep -q '
 start_agent 3
 check "restarted agent adopts its running replica" wait_until 10 grep -q "adopted .*(pid $stray)" agent3.log
 check "controller stops the stray of the old placement" wait_until 30 bash -c "grep -q 'stopping stray' ctl.log && gone $stray"
-check "still 3 greet replicas" healthy greet 3
+check "still 3 greet replicas" wait_until 30 healthy greet 3 # there can be two strays
 
 echo "== quick agent restart: adopted, nothing rescheduled"
 before=$(pids)
