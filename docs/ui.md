@@ -72,6 +72,11 @@ Published ports are on this PC's `localhost` only. Not working on Windows:
 `ui/windows/WebView2Loader.dll` is Microsoft's, from the `webview2-com-sys` crate. It is inside the exe, which
 writes it to `%LOCALAPPDATA%\dev.forge.ui` when the window opens.
 
+`ui/build-windows.sh` also makes `ui/forge-sources.tar`: the source of every Alpine package in the engine, kernel
+included, with Alpine's recipes and patches. The GPL asks for it, so publish it next to each `forge.exe`, from the same
+build. The first build downloads a few hundred MB for it; later ones only what changed.
+`ui/notices.py` collects the license texts that go into the exe, and fails if a crate has none.
+
 ## What it does
 
 | Screen | Actions |
@@ -81,7 +86,7 @@ writes it to `%LOCALAPPDATA%\dev.forge.ui` when the window opens.
 | Images | Pull, build from a Dockerfile, run, delete. |
 | Volumes | Browse and edit files, delete. |
 | Docker Hub | Search, pull, run. |
-| Settings | Theme, text size, versions. |
+| Settings | Theme, text size, versions, and on Windows the engine and the licenses of the software in the exe. |
 
 Every action is a `forge` command, so the same can be done in a shell: see `forge --help`.
 
@@ -108,7 +113,7 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
   here, with `up -d`, or with output that isn't a terminal. A log file that grows past 10 MB becomes `NAME.log.1` and starts afresh; stopping a project
   deletes them.
 - Memory is the sum of the processes' resident memory, or the cgroup's figure for services with limits.
-- Containers of `forge dev` and `forge run` are not listed.
+- Containers of `forge dev` and of `forge run` without `-d` are not listed.
 - A project you added, or stopped here, stays listed; **Remove** only takes it off the list.
 - The bar at the bottom shows the CPU and memory of all running containers together; 100% CPU is one core.
 - The **Console** shows what you asked forge to do and what it printed, such as the progress of a pull. It opens

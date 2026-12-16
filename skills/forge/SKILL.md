@@ -25,7 +25,8 @@ If `forge_*` tools are available (`forge mcp`), use them instead of the shell:
 
 | Command | What it does |
 |---|---|
-| `forge run [--name N] [-v HOST:CTR[:ro]] [-p [IP:]HOST:CTR] [-e K=V] IMAGE\|ROOTFS -- cmd...` | Run one container in the foreground. Pulls the image if it isn't cached. The cmd replaces the image CMD and keeps the ENTRYPOINT. Exit code = the command's. |
+| `forge run [--name N] [-v HOST:CTR[:ro]] [-p [IP:]HOST:CTR] [-e K=V] IMAGE\|ROOTFS -- cmd...` | Run one container in the foreground. Pulls the image if it isn't cached. The cmd replaces the image CMD and keeps the ENTRYPOINT. Exit code = the command's. A HOST without a `/` is a named volume, kept for the next run with that `--name`. |
+| `forge run -d --name N ... IMAGE [-- cmd...]` | The same in the background: `forge create` and `forge up -d` in one, so it is the project N. `forge rm N` stops and deletes it; its named volumes stay. |
 | `forge pull IMAGE` | Download or refresh an image (`alpine`, `redis:alpine`, `ghcr.io/org/app:tag`). |
 | `forge build [DIR] [-j N] [--remote-cache URL]` | Incremental, content-addressed build: `forge.build.toml` steps, else the `Dockerfile`, else detected Cargo/npm/Python/Go. |
 | `forge build [DIR] [-t NAME] [--build-arg K=V] [--no-cache]` | With a Dockerfile: makes a local image that `forge run NAME` and `forge.toml` take. The last line is `image NAME`. |

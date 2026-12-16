@@ -45,3 +45,6 @@ RUN chmod 755 /init && mkdir -p /out /pack/dev /pack/proc /pack/sys && mknod /pa
 FROM scratch AS vm
 COPY --from=kernel /boot/vmlinuz-virt /kernel
 COPY --from=guest /out/initrd /initrd
+# What is in them, for the license notices and the sources.
+COPY --from=guest /lib/apk/db/installed /installed
+COPY --from=kernel /lib/apk/db/installed /installed.kernel

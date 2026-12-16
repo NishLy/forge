@@ -146,3 +146,4 @@ dialog label.check { display: flex; align-items: center; gap: 8px; margin: 0; }
 .about { display: grid; grid-template-columns: auto 1fr; gap: 6px 20px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; }
 .about dt { color: var(--muted); }
 .about dd { overflow-wrap: anywhere; user-select: text; }
+.licenses { margin: 10px 0 0; max-height: 50vh; overflow: auto; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }

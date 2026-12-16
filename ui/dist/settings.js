@@ -55,6 +55,17 @@ function engineSection() {
   return section
 }
 
+/** The licenses of the software in forge.exe. */
+function licensesSection() {
+  const text = h('pre', { class: 'licenses', tabindex: 0, 'aria-label': 'Licenses' })
+  const section = h('details', { hidden: true }, h('summary', {}, 'Licenses of the software in forge'), text)
+  invoke('licenses').then(t => {
+    text.textContent = t
+    section.hidden = !t
+  }).catch(e => fail('Cannot read the licenses', e))
+  return section
+}
+
 const row = (title, hint, control) => h('div', { class: 'setting' }, h('div', { class: 'grow' }, h('strong', {}, title), h('p', { class: 'muted' }, hint)), control)
 
 export function settingsView() {
@@ -67,6 +78,6 @@ export function settingsView() {
         row('Theme', "System follows the desktop's setting.", pick('Theme', 'theme', [['', 'System', 'system'], ['light', 'Light', 'light'], ['dark', 'Dark', 'dark']])),
         row('Text size', 'Logs, the file editor and the terminal.', pick('Text size', 'text', [['', 'Normal', 'text'], ['16', 'Large', 'text'], ['19', 'Larger', 'text']]))),
       engineSection(),
-      h('section', {}, h('h3', {}, 'About'), about)),
+      h('section', {}, h('h3', {}, 'About'), about, licensesSection())),
   }
 }

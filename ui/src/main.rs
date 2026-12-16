@@ -28,6 +28,10 @@ type Reply = Result<String, String>;
 /// Text files up to this size can be shown and edited.
 const MAX_TEXT: u64 = 256 * 1024;
 
+/// The licenses of the software in this exe. Only an exe has it: `ui/build-windows.sh` writes the file.
+#[cfg(windows)]
+static NOTICES: &str = include_str!("../windows/engine/notices.txt");
+
 /// The title bar in the logo's orange; it is GTK's, so the page's styles don't reach it.
 #[cfg(target_os = "linux")]
 const TITLE_BAR: &str = "
@@ -39,7 +43,11 @@ const TITLE_BAR: &str = "
 fn main() {
     #[cfg(windows)]
     if env::args_os().len() > 1 {
-        let done = if env::args_os().nth(1).is_some_and(|a| a == vm::HOLD) {
+        let first = env::args_os().nth(1).unwrap_or_default();
+        let done = if first == "licenses" {
+            use std::io::Write;
+            std::io::stdout().write_all(NOTICES.as_bytes()).map(|_| 0).map_err(Into::into)
+        } else if first == vm::HOLD {
             vm::hold()
         } else if forge::needs_linux() {
             engine::run()
@@ -65,7 +73,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(term::Terminals::default())
         .invoke_handler(tauri::generate_handler![
-            about, engine, choose_engine, set_up_vm, ps, up, down, scale, restart, create, remove, logs, stats, images, build, pull, rmi, search, volumes, volume_rm,
+            about, licenses, engine, choose_engine, set_up_vm, ps, up, down, scale, restart, create, remove, logs, stats, images, build, pull, rmi, search, volumes, volume_rm,
             open_port, files, file_read, file_write, file_delete, file_export, file_import,
             term::term_open, term::term_write, term::term_resize, term::term_close
         ])
@@ -95,6 +103,15 @@ struct About {
 async fn about() -> Result<About, String> {
     let version = forge(["--version"]).await?;
     Ok(About { app: env!("CARGO_PKG_VERSION"), forge: version.trim().trim_start_matches("forge ").into(), path: forge_path() })
+}
+
+/// The notices of the software in the app, where it has them.
+#[tauri::command]
+fn licenses() -> Option<&'static str> {
+    #[cfg(windows)]
+    return Some(NOTICES);
+    #[cfg(not(windows))]
+    None
 }
 
 /// Which Linux engine is used, and whether this user may run the VM. None where there is no choice.
