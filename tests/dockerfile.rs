@@ -104,8 +104,8 @@ fn projects_share_only_caches_they_name() {
     fs::create_dir_all(&base).unwrap();
     assert!(Command::new("cp").args(["-a", &rootfs]).arg(base.join("rootfs")).status().unwrap().success());
     fs::write(base.join("config.json"), "{}").unwrap();
-    // `take` is the same step in both projects: its layer must not come from the one with other caches.
-    let take = "FROM base\nRUN --mount=type=cache,target=/own --mount=type=cache,id=ours,target=/named cat /own/f $PIP_CACHE_DIR/f /named/f > /got 2>/dev/null; true\n";
+    // The steps of `take` are the same in both projects: no layer may come from the one with other caches.
+    let take = "FROM base\nRUN cat $PIP_CACHE_DIR/f > /got; true\nRUN --mount=type=cache,target=/own --mount=type=cache,id=ours,target=/named cat /own/f /named/f >> /got; true\n";
     let build = |name: &str, file: &str| {
         let proj = tmp.join(name);
         fs::create_dir_all(&proj).unwrap();
@@ -116,7 +116,7 @@ fn projects_share_only_caches_they_name() {
     };
     // Filled in one stage and one build, found in another.
     build("first", "FROM base\nRUN --mount=type=cache,target=/own --mount=type=cache,id=ours,target=/named mkdir -p $PIP_CACHE_DIR; echo own > /own/f; echo pip > $PIP_CACHE_DIR/f; echo named > /named/f; touch /got\n");
-    assert_eq!(build("first", take), "own\npip\nnamed\n");
+    assert_eq!(build("first", take), "pip\nown\nnamed\n");
     assert_eq!(build("second", take), "named\n");
     assert!(forge(&data, &["unshare", "--", "rm", "-rf", tmp.to_str().unwrap()]).0);
 }
