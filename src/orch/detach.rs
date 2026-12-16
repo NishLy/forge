@@ -1,6 +1,6 @@
 //! `forge up` in the background (`up -d`, MCP `forge_up`) and the log it writes.
 
-use super::{project, read_state, state_dir};
+use super::{own_project, read_state, state_dir};
 use crate::config::Config;
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
@@ -19,7 +19,7 @@ const MAX_LOG: u64 = 10 << 20;
 
 /// Where a detached controller's output goes; `forge down` removes it with the project state.
 pub(super) fn log_path(file: &Path) -> Result<PathBuf> {
-    let (_, project) = project(file)?;
+    let (_, project) = own_project(file)?;
     Ok(state_dir(&project).join("up.log"))
 }
 
@@ -41,7 +41,7 @@ pub fn spawn_up(file: &Path) -> Result<(Child, PathBuf)> {
 pub fn up_detached(file: &Path) -> Result<()> {
     let file = std::path::absolute(file)?;
     Config::load(&file)?; // a bad file fails here, before anything is created
-    let (_, project) = project(&file)?;
+    let (_, project) = own_project(&file)?;
     let before = fs::metadata(log_path(&file)?).map_or(0, |m| m.len());
     let (mut child, log) = spawn_up(&file)?;
     let mut log = File::open(&log)?;
@@ -72,7 +72,7 @@ pub fn replica_log(project: &str, name: &str) -> PathBuf {
 pub fn logs(file: &Path, replica: Option<&str>, lines: usize) -> Result<String> {
     let log = match replica {
         Some(r) if r.contains('/') => bail!("bad replica name {r:?}"),
-        Some(r) => replica_log(&project(file)?.1, r),
+        Some(r) => replica_log(&own_project(file)?.1, r),
         None => log_path(file)?,
     };
     if !log.exists() {

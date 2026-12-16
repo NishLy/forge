@@ -1,6 +1,6 @@
 //! `forge enable`: start a project when the machine starts, with a systemd user service.
 
-use super::project;
+use super::{own_project, project};
 use crate::config::Config;
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -14,6 +14,23 @@ fn unit(file: &Path) -> Result<(String, PathBuf)> {
     Ok((name.clone(), config.join("systemd/user").join(name)))
 }
 
+/// Fails if the unit starts another directory's project of the same name.
+fn check_unit(name: &str, path: &Path, file: &Path) -> Result<()> {
+    let Ok(text) = fs::read_to_string(path) else { return Ok(()) };
+    let dir = project(file)?.0;
+    let ours = exec_path(&dir.join("x"))?;
+    let theirs = text.lines().filter(|l| l.starts_with("ExecStart=")).find_map(|l| l.split_once(" --file ")).map_or("", |(_, f)| f);
+    // The same directory, whatever the file's name in it.
+    if theirs.rsplit_once('/').map(|t| t.0) != ours.rsplit_once('/').map(|t| t.0) {
+        bail!(
+            "{name} starts {theirs}, not the project in {}. Rename one of the two directories; or, if you moved it, first run:\n  systemctl --user disable {name}; rm '{}'",
+            dir.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn systemctl(args: &[&str]) -> Result<()> {
     let st = Command::new("systemctl").arg("--user").args(args).status().context("run systemctl: this needs systemd")?;
     if !st.success() {
@@ -25,7 +42,9 @@ fn systemctl(args: &[&str]) -> Result<()> {
 pub fn enable(file: &Path) -> Result<()> {
     let file = file.canonicalize().with_context(|| format!("read {}", file.display()))?;
     Config::load(&file)?;
+    own_project(&file)?;
     let (name, path) = unit(&file)?;
+    check_unit(&name, &path, &file)?;
     fs::create_dir_all(path.parent().unwrap())?;
     let env = ["PATH", "XDG_DATA_HOME"].iter().filter_map(|k| Some((*k, std::env::var(k).ok()?)));
     fs::write(&path, text(&std::env::current_exe()?, &file, &env.collect::<Vec<_>>())?)?;
@@ -45,6 +64,7 @@ pub fn disable(file: &Path) -> Result<()> {
     if !path.exists() {
         bail!("{name} is not enabled");
     }
+    check_unit(&name, &path, file)?;
     systemctl(&["disable", "--quiet", &name])?;
     fs::remove_file(&path)?;
     systemctl(&["daemon-reload"])?;
@@ -52,15 +72,20 @@ pub fn disable(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Quoted for a systemd unit, which expands % everywhere.
+fn quote(s: &str) -> Result<String> {
+    if s.contains(|c: char| c.is_control()) {
+        bail!("{s:?}: systemd takes no control characters");
+    }
+    Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%")))
+}
+
+/// The same for a command's argument, where systemd expands $ too.
+fn exec_path(p: &Path) -> Result<String> {
+    quote(&p.to_str().with_context(|| format!("{} is not UTF-8", p.display()))?.replace('$', "$$"))
+}
+
 fn text(exe: &Path, file: &Path, env: &[(&str, String)]) -> Result<String> {
-    // systemd expands % everywhere, and $ in commands.
-    let quote = |s: &str| -> Result<String> {
-        if s.contains(|c: char| c.is_control()) {
-            bail!("{s:?}: systemd takes no control characters");
-        }
-        Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%")))
-    };
-    let path = |p: &Path| quote(&p.to_str().with_context(|| format!("{} is not UTF-8", p.display()))?.replace('$', "$$"));
     let env = env.iter().map(|(k, v)| Ok(format!("Environment={}\n", quote(&format!("{k}={v}"))?))).collect::<Result<String>>()?;
     Ok(format!(
         "[Unit]\nDescription=forge project {}\n\n[Service]\n{env}\
@@ -69,14 +94,26 @@ fn text(exe: &Path, file: &Path, env: &[(&str, String)]) -> Result<String> {
          ExecStart={} up --keep --file {}\n\
          Restart=on-failure\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=90\nDelegate=yes\n\n[Install]\nWantedBy=default.target\n",
         project(file)?.1,
-        path(exe)?,
-        path(file)?
+        exec_path(exe)?,
+        exec_path(file)?
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_another_directorys_unit_alone() {
+        let unit = std::env::temp_dir().join(format!("forge-unit-{}", std::process::id()));
+        fs::write(&unit, text(Path::new("/f"), Path::new("/a $b/app/forge.toml"), &[]).unwrap()).unwrap();
+        let check = |f: &str| check_unit("forge-app.service", &unit, Path::new(f));
+        check("/a $b/app/forge.toml").unwrap();
+        check("/a $b/app/other.toml").unwrap();
+        let err = check("/c/app/forge.toml").unwrap_err().to_string();
+        assert!(err.contains("/app/forge.toml") && err.contains("/c/app"), "{err}");
+        fs::remove_file(unit).unwrap();
+    }
 
     #[test]
     fn quotes_paths() {
