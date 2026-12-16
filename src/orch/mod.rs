@@ -26,7 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub use net::{Member, Net, Policy, net_addr};
+pub use net::{Member, NET_ADDRS, Net, Policy, net_addr};
 pub use agent::agent;
 pub use boot::{disable, enable};
 pub use keep::keep;
@@ -43,6 +43,11 @@ struct State {
     /// The network holder's and pasta's pids, for that new one.
     #[serde(default)]
     net: Option<(u32, Option<u32>)>,
+    /// Services' addresses, and where to look for the next replica's: they stay when the controller changes.
+    #[serde(default)]
+    vips: net::Vips,
+    #[serde(default)]
+    next_addr: u32,
     file: PathBuf,
     /// service -> (wanted replicas, spec hash)
     desired: BTreeMap<String, (u32, String)>,

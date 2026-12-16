@@ -28,6 +28,11 @@ use std::thread;
 use std::time::Duration;
 
 const PROJECT_NET: &str = "10.88.0.0/16";
+/// The part of it for services' virtual addresses, from host number `FIRST_VIP` on.
+const VIP_NET: &str = "10.88.240.0/20";
+const FIRST_VIP: u32 = 0xf000;
+/// How many containers `net_addr` has room for.
+pub const NET_ADDRS: u32 = FIRST_VIP - 2;
 
 /// A service's network rules, from forge.toml. The default (a service we no longer know) is closed.
 #[derive(Clone, Default)]
@@ -50,7 +55,7 @@ pub struct Member {
     /// Pid of its `forge run`, which names its link: `fc<pid>`.
     pub run_pid: u32,
     pub addr: Ipv4Addr,
-    /// Listed under its service's name in /etc/hosts (healthy and not stopping).
+    /// Takes the connections made to its service's name (healthy and not stopping).
     pub serving: bool,
 }
 
@@ -64,6 +69,8 @@ struct Peer {
     resolved: Resolved,
 }
 
+/// Service -> the address its name stands for, whichever replicas serve it.
+pub type Vips = BTreeMap<String, Ipv4Addr>;
 pub type Resolved = HashMap<Ipv4Addr, Vec<String>>;
 type Peers = Arc<Mutex<HashMap<Ipv4Addr, Peer>>>;
 
@@ -77,6 +84,8 @@ pub struct Net {
     resolv: PathBuf,
     hosts_text: String,
     rules_text: String,
+    /// Empty in `dev`, where a service is one container with an address that stays.
+    vips: Vips,
     peers: Peers,
     /// The relay's and DNS's sockets until the first `update`, so that nobody is refused for being unknown yet.
     idle: Option<(TcpListener, UdpSocket)>,
@@ -113,13 +122,14 @@ impl Net {
     }
 
     /// Go on with the network of a controller that died, if its holder still runs.
-    pub fn adopt(project: &str, kind: &str, (holder, pasta): (u32, Option<u32>), kept: &mut Kept) -> Option<Net> {
+    pub fn adopt(project: &str, kind: &str, (holder, pasta): (u32, Option<u32>), vips: Vips, kept: &mut Kept) -> Option<Net> {
         let (relay, dns) = (kept.get("relay")?, kept.get("dns")?);
         let pasta = pasta.filter(|p| alive(*p, "pasta"));
         if !alive(holder, "net") {
             return None;
         }
         let mut net = Net::serve(project, kind, (holder, pasta), relay.into(), dns.into());
+        net.vips = vips;
         net.stays = true; // even if the services file no longer loads: the keeper tries again
         Some(net)
     }
@@ -134,6 +144,7 @@ impl Net {
             resolv: dir.join(format!("{kind}.resolv")),
             hosts_text: "-".into(),
             rules_text: String::new(),
+            vips: Vips::new(),
             peers: Arc::default(),
             idle: Some((relay, dns)),
         }
@@ -160,6 +171,25 @@ impl Net {
         args
     }
 
+    pub fn vips(&self) -> &Vips {
+        &self.vips
+    }
+
+    /// Give each service a virtual address from the next `update` on. It is never taken back: a client may remember it.
+    pub fn add_vips<'a>(&mut self, services: impl Iterator<Item = &'a String>) -> Result<()> {
+        for s in services {
+            let n = FIRST_VIP + self.vips.len() as u32;
+            if self.vips.contains_key(s) {
+                continue;
+            }
+            if n > 0xfffe {
+                bail!("no address left for service {s}");
+            }
+            self.vips.insert(s.clone(), host(n));
+        }
+        Ok(())
+    }
+
     /// What DNS has told the container at `addr`.
     pub fn resolved(&self, addr: Ipv4Addr) -> Resolved {
         self.peers.lock().unwrap().get(&addr).map(|p| p.resolved.clone()).unwrap_or_default()
@@ -180,7 +210,10 @@ impl Net {
         for m in members {
             hosts.push_str(&format!("{}\t{}\n", m.addr, m.name));
         }
-        for m in members.iter().filter(|m| m.serving) {
+        for (service, vip) in &self.vips {
+            hosts.push_str(&format!("{vip}\t{service}\n"));
+        }
+        for m in members.iter().filter(|m| m.serving && !self.vips.contains_key(&m.service)) {
             hosts.push_str(&format!("{}\t{}\n", m.addr, m.service));
         }
         if hosts != self.hosts_text {
@@ -207,7 +240,7 @@ impl Net {
             thread::spawn(move || serve_dns(dns, peers));
         }
 
-        let rules = ruleset(&with, self.pasta.is_some());
+        let rules = ruleset(&with, &self.vips, self.pasta.is_some());
         if rules != self.rules_text {
             self.nft(&rules)?;
             self.rules_text = rules;
@@ -256,12 +289,16 @@ impl Drop for Net {
     }
 }
 
-/// Host number `n` (2..=65534) of the project network 10.88.0.0/16; .0.1 is the holder.
+fn host(n: u32) -> Ipv4Addr {
+    Ipv4Addr::from(0x0a58_0000 | n)
+}
+
+/// Host number `n` (from 2 on) of the project network 10.88.0.0/16; .0.1 is the holder, the end is for virtual addresses.
 pub fn net_addr(n: u32) -> Result<Ipv4Addr> {
-    if !(2..=65534).contains(&n) {
+    if !(2..FIRST_VIP).contains(&n) {
         bail!("project network is full (host number {n})");
     }
-    Ok(Ipv4Addr::from(0x0a58_0000 | n))
+    Ok(host(n))
 }
 
 /// The holder's "ready" message carries the relay listener and the DNS socket.
@@ -293,7 +330,7 @@ fn start_pasta(holder: u32, pidfile: &std::path::Path) -> Option<u32> {
 }
 
 /// The holder's whole nftables ruleset for these containers. Fails closed: a link we don't know drops.
-fn ruleset(members: &[(&Member, &Policy)], pasta: bool) -> String {
+fn ruleset(members: &[(&Member, &Policy)], vips: &Vips, pasta: bool) -> String {
     let set = |addrs: Vec<Ipv4Addr>| format!("{{ {} }}", addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "));
     let addrs = |f: &dyn Fn(&Member, &Policy) -> bool| members.iter().filter(|(m, p)| f(m, p)).map(|(m, _)| m.addr).collect::<Vec<_>>();
     let direct = addrs(&|_, p| pasta && p.internet && p.egress.is_empty());
@@ -312,6 +349,25 @@ fn ruleset(members: &[(&Member, &Policy)], pasta: bool) -> String {
             set(relayed.clone())
         );
     }
+    // A replica that its own service's address leads back to.
+    let itself = members.iter().map(|(m, _)| format!("{0} . {0}", m.addr)).collect::<Vec<_>>().join(", ");
+    let balanced = !vips.is_empty() && !members.is_empty();
+    if balanced {
+        // Each connection to a service goes to its next serving replica, and stays there.
+        // shortcut: so does a UDP client that keeps its port, even after that replica is gone; delete its conntrack entry if that bites.
+        r += " chain vip {\n  type nat hook prerouting priority dstnat;\n";
+        for (service, vip) in vips {
+            let to = addrs(&|m, _| m.serving && m.service == *service);
+            if !to.is_empty() {
+                let map = to.iter().enumerate().map(|(i, a)| format!("{i} : {a}")).collect::<Vec<_>>().join(", ");
+                r += &format!("  ip daddr {vip} dnat ip to numgen inc mod {} map {{ {map} }}\n", to.len());
+            }
+        }
+        // It would answer itself directly, from an address the connection isn't to: have the answer come through us.
+        r += &format!(" }}\n chain hairpin {{\n  type nat hook postrouting priority srcnat;\n  ip saddr . ip daddr {{ {itself} }} masquerade\n }}\n");
+        // Still for a virtual address: nobody serves it.
+        r += &format!(" chain unserved {{\n  type filter hook prerouting priority filter;\n  ip daddr {VIP_NET} meta l4proto tcp reject with tcp reset\n  ip daddr {VIP_NET} reject\n }}\n");
+    }
     if pasta {
         r += &format!(" chain nat_out {{\n  type nat hook postrouting priority srcnat;\n  ip saddr {PROJECT_NET} ip daddr != {PROJECT_NET} masquerade\n }}\n");
     }
@@ -324,6 +380,9 @@ fn ruleset(members: &[(&Member, &Policy)], pasta: bool) -> String {
     r += " }\n";
     // Through the holder: container to container per `ingress`, and pasta's direct internet.
     r += " chain through {\n  type filter hook forward priority filter; policy drop;\n  ct state established,related accept\n";
+    if balanced {
+        r += &format!("  ip saddr . ip daddr {{ {itself} }} accept\n"); // whatever its `ingress`
+    }
     let mut services: Vec<&str> = members.iter().map(|(m, _)| m.service.as_str()).collect();
     services.sort();
     services.dedup();
@@ -489,7 +548,7 @@ mod tests {
     fn numbers_network_addresses() {
         assert_eq!(net_addr(2).unwrap().to_string(), "10.88.0.2");
         assert_eq!(net_addr(258).unwrap().to_string(), "10.88.1.2");
-        assert!(net_addr(1).is_err() && net_addr(65535).is_err());
+        assert!(net_addr(1).is_err() && net_addr(NET_ADDRS + 1).is_ok() && net_addr(NET_ADDRS + 2).is_err());
     }
 
     #[test]
@@ -514,7 +573,7 @@ mod tests {
         let db_p = Policy { internet: false, ingress: vec!["api".into()], ..Default::default() };
         let all = [(&web, &open), (&api, &locked), (&db, &db_p)];
 
-        let r = ruleset(&all, true);
+        let r = ruleset(&all, &Vips::new(), true);
         assert!(r.contains("iifname \"fc11\" ip saddr 10.88.0.3 accept"));
         assert!(r.contains("iifname \"fc*\" drop"));
         assert!(r.contains("ip daddr { 10.88.0.4 } ip saddr { 10.88.0.3 } accept"), "only api reaches db:\n{r}");
@@ -523,14 +582,25 @@ mod tests {
         assert!(r.contains("ip saddr { 10.88.0.3 } ip daddr != 10.88.0.0/16 meta l4proto tcp redirect"), "api's egress rules need the relay");
         assert!(r.contains("masquerade"));
 
-        let r = ruleset(&all, false);
+        let r = ruleset(&all, &Vips::new(), false);
         assert!(r.contains("ip saddr { 10.88.0.2, 10.88.0.3 } ip daddr != 10.88.0.0/16 meta l4proto tcp redirect"));
         assert!(!r.contains("masquerade") && !r.contains("ip daddr != 10.88.0.0/16 accept"));
         // db has internet off: not relayed, not forwarded
         assert!(!r.contains("10.88.0.4 } ip daddr"));
 
         // Nobody allowed in yet: no rule, so the forward policy drops.
-        let r = ruleset(&[(&db, &db_p)], false);
+        let r = ruleset(&[(&db, &db_p)], &Vips::new(), false);
         assert!(!r.contains("ip daddr { 10.88.0.4 }"));
+
+        // Service names: the serving replicas in turn; `api` has none.
+        let mut web2 = m("web-2", "web", 13, 5);
+        let vips = Vips::from([("api".into(), host(FIRST_VIP)), ("web".into(), host(FIRST_VIP + 1))]);
+        let mut api = m("api-1", "api", 11, 3);
+        api.serving = false;
+        let r = ruleset(&[(&web, &open), (&api, &open), (&web2, &open)], &vips, false);
+        assert!(r.contains("ip daddr 10.88.240.1 dnat ip to numgen inc mod 2 map { 0 : 10.88.0.2, 1 : 10.88.0.5 }"), "{r}");
+        assert!(!r.contains("ip daddr 10.88.240.0 dnat"));
+        web2.serving = false;
+        assert!(ruleset(&[(&web, &open), (&web2, &open)], &vips, false).contains("mod 1 map { 0 : 10.88.0.2 }"));
     }
 }
