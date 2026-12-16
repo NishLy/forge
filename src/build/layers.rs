@@ -172,12 +172,14 @@ impl Builder<'_> {
         let prefix = default_name(self.root);
         let name = self.opts.tag.clone().unwrap_or_else(|| format!("{prefix}:{}", &id[..12]));
         let dest = image::dir(&name);
+        let lock = image::lock(&dest)?;
         let current = fs::read(dest.join("config.json")).ok().and_then(|c| serde_json::from_slice::<Value>(&c).ok());
         if current.is_some_and(|c| c["forge_build"] == json!(id)) {
             File::options().append(true).open(dest.join("config.json"))?.set_modified(SystemTime::now())?;
         } else {
             self.assemble(&state, &name, &dest, &config)?;
         }
+        drop(lock);
         if self.opts.tag.is_none() {
             remove_old(&prefix);
         }
@@ -186,12 +188,10 @@ impl Builder<'_> {
     }
 
     fn assemble(&mut self, state: &State, name: &str, dest: &Path, config: &Value) -> Result<()> {
-        let replaces = dest.exists();
-        if replaces && list::in_use(dest) {
+        if list::in_use(dest) {
             bail!("image {name} is in use by a running container; stop it first, or build under another name");
         }
-        let aside = |what: &str| dest.with_file_name(format!("{}.tmp{}{what}", dest.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-        let (new, old) = (aside(""), aside("0"));
+        let new = image::aside(dest)?;
         fs::create_dir_all(&new)?;
         let op = Op::Flatten { base: state.base.clone(), layers: state.layers.iter().map(|l| PathBuf::from(format!("{l}/fs"))).collect() };
         let filled = self.run_step(&Work { lower: String::new(), out: new.join("rootfs"), op }).and_then(|_| {
@@ -202,11 +202,7 @@ impl Builder<'_> {
             let _ = list::remove_tree(&new);
             return filled;
         }
-        if replaces {
-            fs::rename(dest, &old)?;
-        }
-        fs::rename(&new, dest)?;
-        if replaces { list::remove_tree(&old) } else { Ok(()) }
+        image::publish(&new, dest)
     }
 
     /// Stage `n`, after the stages it needs.

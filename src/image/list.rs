@@ -1,6 +1,6 @@
 //! Local images (`forge images`, `forge rmi`) and Docker Hub search, as JSON for the desktop app.
 
-use super::{data_dir, dir};
+use super::{aside, data_dir, dir, lock};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::fs;
@@ -37,7 +37,7 @@ pub fn images() -> Result<Value> {
     Ok(list.collect())
 }
 
-/// A pull's temp dir: `<name>.tmp<pid>`.
+/// An image being pulled, or replaced under a running container: `<name>.tmp<number>`.
 fn half_pulled(id: &str) -> bool {
     id.rsplit_once(".tmp").is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -49,11 +49,12 @@ pub fn remove(reference: &str) -> Result<()> {
     if matches!(reference, "" | "." | "..") || !dir.join("config.json").exists() {
         bail!("no image {reference}");
     }
+    let _lock = lock(&dir)?;
     if in_use(&dir) {
         bail!("image {reference} is in use by a running container; stop it first");
     }
     // Rename first, so an interrupted delete never leaves half an image that looks complete.
-    let gone = dir.with_file_name(format!("{}.tmp{}", dir.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let gone = aside(&dir)?;
     fs::rename(&dir, &gone)?;
     remove_tree(&gone)
 }
