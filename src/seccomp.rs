@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use libc::{BPF_ABS, BPF_JEQ, BPF_JGE, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W, sock_filter};
 use std::sync::LazyLock;
 
-// shortcut: a list of what is refused, not of what is allowed, so only whole calls newer than `NEWEST` are refused unseen; turn it around to contain hostile code.
+// shortcut: a list of what is refused, not of what is allowed, so a dangerous call that is missing here passes, unless it is newer than `NEWEST`; turn it around to contain hostile code.
 const DENIED: &[libc::c_long] = &[
     libc::SYS_acct, libc::SYS_add_key, libc::SYS_bpf, libc::SYS_clock_adjtime, libc::SYS_clock_settime,
     libc::SYS_delete_module, libc::SYS_finit_module, libc::SYS_fsconfig, libc::SYS_fsmount, libc::SYS_fsopen,
