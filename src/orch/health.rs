@@ -53,6 +53,7 @@ pub fn probe(run_pid: u32, p: &Probe, timeout: Duration) -> bool {
                     return 126;
                 }
                 unsafe { (libc::dup2(null.as_raw_fd(), 1), libc::dup2(null.as_raw_fd(), 2)) };
+                crate::fwd::restore_nofile();
                 let env = crate::dev::app_env(app);
                 // execvpe looks in our PATH, not in `env`'s.
                 if let Some(path) = env.iter().find(|v| v.to_bytes().starts_with(b"PATH=")) {

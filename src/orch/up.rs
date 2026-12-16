@@ -177,6 +177,7 @@ pub fn up(file: &Path) -> Result<()> {
         }
         stop_left(&st);
     }
+    crate::fwd::raise_nofile();
     let log = detach::log_path(file)?;
     fs::create_dir_all(state_dir(&project))?;
     if old.is_none() {
@@ -796,6 +797,7 @@ pub(super) fn run_command(exe: &Path, spec: &Spec, name: &str, net: Vec<String>,
     }
     cmd.arg(&spec.target).arg("--").args(&spec.cmd);
     cmd.stdin(Stdio::null()).process_group(0);
+    unsafe { cmd.pre_exec(|| Ok(crate::fwd::restore_nofile())) };
     if let Some(cg) = cgroup {
         let procs = CString::new(cg.join("cgroup.procs").into_os_string().into_encoded_bytes())?;
         // Join the cgroup before exec, so the whole container starts inside it. Syscalls only: we just forked.

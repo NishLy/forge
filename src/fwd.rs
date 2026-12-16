@@ -6,11 +6,13 @@
 
 use nix::errno::Errno;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
-use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrStorage, connect, socket};
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrStorage, connect, setsockopt, socket, sockopt};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Where a new connection goes: addresses to try in order; the first that accepts gets it.
 pub type Dial = Arc<dyn Fn() -> Vec<SocketAddr> + Send + Sync>;
@@ -22,6 +24,50 @@ const LOOPS: usize = 4;
 const LISTENER: u64 = 1 << 63;
 /// Reads per direction per wakeup, so one bulk transfer can't starve the other connections.
 const ROUNDS: usize = 16;
+/// How long to leave new connections in the queue when none can be accepted, as with no file descriptor left.
+const PAUSE: Duration = Duration::from_millis(100);
+
+/// The soft limit on open files before `raise_nofile`; 0: not raised.
+static NOFILE: AtomicU64 = AtomicU64::new(0);
+
+/// Let this process have as many open files as it may: each connection takes two, and the usual soft limit is 1024.
+pub fn raise_nofile() {
+    let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < l.rlim_max {
+            NOFILE.store(l.rlim_cur, Ordering::Relaxed);
+            l.rlim_cur = l.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
+/// Undo that for a container's command (select() can't take descriptors over 1023). System calls only, for after a fork.
+pub fn restore_nofile() {
+    let soft = NOFILE.load(Ordering::Relaxed);
+    let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    unsafe {
+        if soft > 0 && libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 {
+            l.rlim_cur = soft;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
+/// Say why a connection was dropped, at most every 10 seconds. Refused is not worth a word: the app isn't listening (yet).
+fn complain(what: &str, e: &io::Error) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if e.kind() != ErrorKind::ConnectionRefused && last.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+        *last = Some(Instant::now());
+        let _ = writeln!(io::stderr(), "forge: {what}: {e}");
+    }
+}
+
+/// Find out when the other end is gone without a word, instead of holding the connection for ever.
+fn keep_alive(s: &impl std::os::fd::AsFd) {
+    let _ = (setsockopt(s, sockopt::KeepAlive, &true), setsockopt(s, sockopt::TcpKeepIdle, &60));
+}
 
 struct Conn {
     /// 0: the accepted client, 1: upstream.
@@ -55,11 +101,15 @@ pub fn forward(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
     event_loop(listeners)
 }
 
+fn listen_event(i: usize) -> EpollEvent {
+    EpollEvent::new(EpollFlags::EPOLLIN | EpollFlags::EPOLLEXCLUSIVE, LISTENER | i as u64)
+}
+
 fn event_loop(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
     let ep = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
     let (mut ls, mut dials) = (vec![], vec![]);
     for (i, (l, d)) in listeners.into_iter().enumerate() {
-        ep.add(&l, EpollEvent::new(EpollFlags::EPOLLIN | EpollFlags::EPOLLEXCLUSIVE, LISTENER | i as u64))?;
+        ep.add(&l, listen_event(i))?;
         ls.push(l);
         dials.push(d);
     }
@@ -67,8 +117,15 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
     let mut free: Vec<usize> = vec![];
     let mut buf = vec![0u8; 64 << 10];
     let mut events = vec![EpollEvent::empty(); 256];
+    let mut paused: Option<Instant> = None;
     loop {
-        let n = match ep.wait(&mut events, EpollTimeout::NONE) {
+        if paused.is_some_and(|t| t.elapsed() >= PAUSE) {
+            paused = None;
+            for (i, l) in ls.iter().enumerate() {
+                ep.add(l, listen_event(i))?;
+            }
+        }
+        let n = match ep.wait(&mut events, if paused.is_some() { EpollTimeout::from(PAUSE.as_millis() as u16) } else { EpollTimeout::NONE }) {
             Ok(n) => n,
             Err(Errno::EINTR) => continue,
             Err(e) => return Err(e.into()),
@@ -77,10 +134,30 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
             let tok = ev.data();
             if tok & LISTENER != 0 {
                 let i = (tok & !LISTENER) as usize;
-                // shortcut: an accept error other than EAGAIN (e.g. EMFILE) is retried on the next wakeup, which spins while it lasts.
-                while let Ok((s, _)) = ls[i].accept() {
+                loop {
+                    let s = match ls[i].accept() {
+                        Ok((s, _)) => s,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::Interrupted) => continue,
+                        Err(e) => {
+                            complain("cannot accept a connection", &e);
+                            // Not waited for, or the connection that is still there would wake us at once, again and again.
+                            for l in &ls {
+                                let _ = ep.delete(l);
+                            }
+                            paused = Some(Instant::now());
+                            break;
+                        }
+                    };
                     let mut addrs = dials[i]();
-                    let Some(up) = dial(&mut addrs) else { continue };
+                    let up = match dial(&mut addrs) {
+                        Ok(up) => up,
+                        Err(e) => {
+                            complain("dropped a connection", &e);
+                            continue;
+                        }
+                    };
+                    keep_alive(&s);
                     let _ = (s.set_nonblocking(true), s.set_nodelay(true));
                     let c = Conn {
                         s: [s, up],
@@ -114,17 +191,25 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
 }
 
 /// Start a nonblocking connect to the first address that doesn't fail at once; the rest stay in `addrs`.
-fn dial(addrs: &mut Vec<SocketAddr>) -> Option<TcpStream> {
+fn dial(addrs: &mut Vec<SocketAddr>) -> io::Result<TcpStream> {
+    let mut last = io::Error::other("no replica takes connections now");
     while !addrs.is_empty() {
         let a = addrs.remove(0);
         let fam = if a.is_ipv4() { AddressFamily::Inet } else { AddressFamily::Inet6 };
-        let Ok(fd) = socket(fam, SockType::Stream, SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC, None) else { continue };
+        let fd = match socket(fam, SockType::Stream, SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC, None) {
+            Ok(fd) => fd,
+            Err(e) => {
+                last = e.into();
+                continue;
+            }
+        };
+        keep_alive(&fd);
         match connect(fd.as_raw_fd(), &SockaddrStorage::from(a)) {
-            Ok(()) | Err(Errno::EINPROGRESS) => return Some(TcpStream::from(fd)),
-            Err(_) => {}
+            Ok(()) | Err(Errno::EINPROGRESS) => return Ok(TcpStream::from(fd)),
+            Err(e) => last = e.into(),
         }
     }
-    None
+    Err(last)
 }
 
 /// Finish a pending connect (or move on to the next address), then move what bytes can move.
@@ -137,8 +222,12 @@ fn step(c: &mut Conn, buf: &mut [u8]) -> io::Result<()> {
                 let _ = c.s[1].set_nodelay(true);
             }
             Ok(None) => return Ok(()), // still connecting
+            Ok(Some(e)) | Err(e) if rest.is_empty() => {
+                complain("dropped a connection", &e);
+                return Err(e);
+            }
             _ => {
-                c.s[1] = dial(rest).ok_or(ErrorKind::ConnectionRefused)?;
+                c.s[1] = dial(rest).inspect_err(|e| complain("dropped a connection", e))?;
                 c.ev[1] = EpollFlags::empty(); // the old socket left epoll when it closed
                 return Ok(());
             }
@@ -293,5 +382,60 @@ mod tests {
         let mut s = TcpStream::connect(via).unwrap();
         let mut v = vec![];
         assert!(s.read_to_end(&mut v).map_or(true, |n| n == 0));
+    }
+
+    /// Needs its own process: the limit and the open files are the whole process's.
+    #[test]
+    fn lives_with_few_descriptors() {
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os("FORGE_TEST_FEW_FILES").is_none() {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "fwd::tests::lives_with_few_descriptors", "--nocapture"]).env("FORGE_TEST_FEW_FILES", "1");
+            unsafe { c.pre_exec(|| Errno::result(libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 64, rlim_max: 512 })).map(drop).map_err(Into::into)) };
+            let out = c.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{err}");
+            assert_eq!(err.matches("cannot accept a connection").count(), 1, "{err}");
+            return;
+        }
+        let limit = || {
+            let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) };
+            l.rlim_cur
+        };
+        raise_nofile();
+        raise_nofile(); // a second time must not forget the first limit
+        assert_eq!(limit(), 512);
+        let via = forwarder(vec![backend()]);
+        let open: Vec<_> = (0..50).map(|_| TcpStream::connect(via).unwrap()).collect();
+        assert_eq!(round_trip(via, b"more than 64"), b"more than 64");
+        drop(open);
+
+        let late = TcpStream::connect(via);
+        let mut hog = vec![];
+        while let Ok(f) = std::fs::File::open("/dev/null") {
+            hog.push(f);
+        }
+        hog.pop();
+        let client = TcpStream::connect(via).unwrap(); // takes the last descriptor, so it can't be accepted
+        let cpu = || {
+            let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+            Duration::new(u.ru_utime.tv_sec as u64 + u.ru_stime.tv_sec as u64, 0) + Duration::from_micros((u.ru_utime.tv_usec + u.ru_stime.tv_usec) as u64)
+        };
+        let before = cpu();
+        thread::sleep(Duration::from_secs(1));
+        let used = cpu() - before;
+        assert!(used < Duration::from_millis(300), "spins: {used:?} of a second");
+        drop((hog, late));
+        let mut client = client;
+        client.write_all(b"waited").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut back = vec![];
+        client.read_to_end(&mut back).unwrap();
+        assert_eq!(back, b"waited", "taken from the queue once there is room");
+
+        restore_nofile();
+        assert_eq!(limit(), 64);
     }
 }

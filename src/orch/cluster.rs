@@ -188,6 +188,7 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
         bail!("project {project} is already up (controller pid {})", st.controller);
     }
     let (client, addrs) = Client::new(nodes_file)?;
+    crate::fwd::raise_nofile();
     fs::create_dir_all(state_dir(&project))?;
     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         unsafe { signal(sig, SigHandler::Handler(on_stop)) }?;
