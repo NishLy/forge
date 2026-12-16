@@ -100,7 +100,7 @@ enum Cmd {
         #[arg(short, long)]
         jobs: Option<usize>,
         /// Shared HTTP cache in the bazel-remote layout, e.g. http://cache:8080. Linux only for now.
-        /// Bearer token: set FORGE_REMOTE_TOKEN.
+        /// Bearer token: set FORGE_REMOTE_TOKEN, and FORGE_REMOTE_TOKEN_URL to send it to that URL only.
         #[arg(long)]
         remote_cache: Option<String>,
         /// Run uncached steps on a `forge cache serve --exec` worker at URL, which is also the remote cache. Linux only for now.

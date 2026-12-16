@@ -2,6 +2,7 @@
 //! Every tool runs this same binary with an argv (never a shell), so tools can only do what forge's
 //! own commands do. stdout carries protocol messages only; logs go to stderr.
 
+use crate::build::TOKEN_URL;
 use crate::config::Config;
 use crate::orch::{MAX_OUTPUT, cut, logs, spawn_up, tail};
 use anyhow::{Context, Result, bail};
@@ -65,7 +66,7 @@ static TOOLS: &[Tool] = &[
             "dir": {"type": "string", "description": "Project directory (default: the server's working directory)."},
             "jobs": {"type": "integer", "minimum": 1, "maximum": 1024, "description": "Steps to run at once (default: CPU count)."},
             "target": {"type": "string", "description": "Dockerfile only: build this stage (its AS name or number from 0), not the last."},
-            "remote_cache": {"type": "string", "description": "Shared HTTP cache URL (bazel-remote layout), e.g. http://cache:8080."},
+            "remote_cache": {"type": "string", "description": "Shared HTTP cache URL (bazel-remote layout), e.g. http://cache:8080. Gets FORGE_REMOTE_TOKEN only if the user set FORGE_REMOTE_TOKEN_URL to this URL."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds (default 1800)."}}}"#,
         call: build_tool,
     },
@@ -143,6 +144,9 @@ fn schema(t: &Tool) -> Value {
 }
 
 pub fn serve() -> Result<()> {
+    if std::env::var_os(TOKEN_URL).is_none() {
+        unsafe { std::env::set_var(TOKEN_URL, "") }; // no other thread yet; every tool's forge inherits it
+    }
     eprintln!("forge mcp: serving on stdio");
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {

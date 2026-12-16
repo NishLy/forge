@@ -31,6 +31,8 @@ pub mod step;
 mod remote;
 mod server;
 
+#[cfg(target_os = "linux")]
+pub use remote::TOKEN_URL;
 pub use server::serve;
 
 use anyhow::{Context, Result, bail};
