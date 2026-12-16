@@ -105,7 +105,7 @@ URL or archive.
 
 | Path | Contents |
 |---|---|
-| `images/<ref>/` | Pulled and built images: a rootfs and config.json. |
+| `images/<name>/` | Pulled and built images: a rootfs, config.json, and the reference in `ref`. `<name>` is the reference, such as `alpine`; one with `/`, `:`, `@` or `_` also gets a hash. |
 | `containers/<name>-<pid>/` | The overlay of a running image container, removed when it exits. |
 | `volumes/<project>/<name>/` | Named volumes. |
 | `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `up.log` holds the log of a project started with `up -d` or `forge_up`, read by `logs`, and `logs/<replica>.log` each replica's own output (when `up` doesn't run in a terminal). A log that grows past 10 MB becomes `NAME.log.1`, in place of the one before. `scale.json` holds `forge scale` counts. `down` removes them all. |

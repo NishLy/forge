@@ -65,7 +65,7 @@ trap "exit 130" INT TERM
 
 echo "== setup: pull images once, start 3 agents and the controller"
 for img in redis:alpine python:3-alpine; do
-  [ -e "$images/forge/images/${img//[:\/]/_}/config.json" ] || XDG_DATA_HOME=$images "$FORGE" pull "$img" >/dev/null 2>&1
+  grep -qsxF "$img" "$images"/forge/images/*/ref || XDG_DATA_HOME=$images "$FORGE" pull "$img" >/dev/null 2>&1
 done
 for i in 1 2 3; do start_agent $i; done
 check "agent rejects a wrong token" bash -c "sleep 1; [ \$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer nope' http://127.0.0.1:17801/node) = 401 ]"

@@ -30,9 +30,22 @@ pub fn data_dir() -> PathBuf {
         .join("forge")
 }
 
-/// Where an image reference is unpacked: `config.json` and `rootfs/`.
+/// Where an image reference is unpacked: `config.json`, `rootfs/` and `ref`, the reference itself.
 pub fn dir(reference: &str) -> PathBuf {
-    data_dir().join("images").join(reference.replace(['/', ':', '@'], "_"))
+    dir_in(&data_dir().join("images"), reference)
+}
+
+/// Every reference has a directory of its own: a short simple name is the directory's too, any other gets a hash.
+fn dir_in(images: &Path, reference: &str) -> PathBuf {
+    let flat = reference.replace(['/', ':', '@'], "_");
+    let simple = flat.len() <= 100 && flat.starts_with(|c: char| c.is_ascii_alphanumeric()) && !flat.contains('_') && !list::half_pulled(&flat);
+    // Before there was a hash, `org/app_api` and `org/app/api` had the same directory; it is whose `ref` it holds.
+    if simple || flat.len() <= 255 && fs::read_to_string(images.join(&flat).join("ref")).is_ok_and(|r| r == reference) {
+        return images.join(flat);
+    }
+    let start: String = flat.chars().filter(char::is_ascii_graphic).take(100).collect();
+    let hash: String = Sha256::digest(reference).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    images.join(format!("{start}~{hash}"))
 }
 
 /// Use the local copy if present, else pull.
@@ -323,7 +336,7 @@ fn pull(reference: &str, tmp: &Path, owners: bool) -> Result<()> {
         let config_digest = manifest["config"]["digest"].as_str().context("manifest without config")?;
         let config = reg.json(&format!("blobs/{config_digest}"), "*/*", Some(config_digest))?;
         fs::write(tmp.join("config.json"), serde_json::to_vec(&config)?)?;
-        fs::write(tmp.join("ref"), reference)?; // the directory name doesn't keep `/`, `:` and `@`
+        fs::write(tmp.join("ref"), reference)?; // the directory name doesn't tell it
 
         let layers = manifest["layers"].as_array().context("manifest without layers")?;
         let mut jobs = Vec::new();
@@ -536,6 +549,30 @@ mod tests {
         assert_eq!(p("ghcr.io/a/b:v1"), ("ghcr.io".into(), "a/b".into(), "v1".into()));
         assert_eq!(p("localhost:5000/x"), ("localhost:5000".into(), "x".into(), "latest".into()));
         assert_eq!(p("user/app@sha256:ab"), ("registry-1.docker.io".into(), "user/app".into(), "sha256:ab".into()));
+    }
+
+    #[test]
+    fn every_reference_has_a_directory_of_its_own() {
+        let images = std::env::temp_dir().join(format!("forge-test-dirs-of-refs-{}", std::process::id()));
+        let name = |r: &str| dir_in(&images, r).strip_prefix(&images).unwrap().to_str().unwrap().to_string();
+        let long = format!("ghcr.io/{}/app@sha256:{}", "a".repeat(200), "0".repeat(64));
+        let refs = [
+            "org/app_api", "org/app/api", "org_app_api", "org/app:api", "org:app/api", "localhost:5000/x", "localhost/5000/x", "alpine", "app.tmp5", "..", "", "a\n/é",
+            &long, &long[1..], &format!("{long}1"), &"a".repeat(300), &"a".repeat(301),
+        ];
+        let names: std::collections::BTreeSet<_> = refs.iter().map(|r| name(r)).collect();
+        assert_eq!(names.len(), refs.len(), "{names:?}");
+        for n in &names {
+            assert!(n.len() < 200 && n.is_ascii() && n != ".." && !n.contains(['/', ':', '\n']) && !list::half_pulled(n), "{n}");
+        }
+        assert_eq!(name("alpine"), "alpine");
+
+        // An image from before is found where it is, but only by the reference it holds.
+        fs::create_dir_all(images.join("org_app_api")).unwrap();
+        fs::write(images.join("org_app_api/ref"), "org/app_api").unwrap();
+        assert_eq!(name("org/app_api"), "org_app_api");
+        assert!(["org/app/api", "org_app_api"].iter().all(|r| name(r) != "org_app_api"));
+        fs::remove_dir_all(images).unwrap();
     }
 
     #[test]

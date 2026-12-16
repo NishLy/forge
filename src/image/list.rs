@@ -38,15 +38,18 @@ pub fn images() -> Result<Value> {
 }
 
 /// An image being pulled, or replaced under a running container: `<name>.tmp<number>`.
-fn half_pulled(id: &str) -> bool {
+pub(super) fn half_pulled(id: &str) -> bool {
     id.rsplit_once(".tmp").is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Delete an image by reference (or by the id `forge images` shows).
 pub fn remove(reference: &str) -> Result<()> {
-    let dir = dir(reference);
-    // The name must be a directory of its own: `..` would be forge's whole data dir.
-    if matches!(reference, "" | "." | "..") || !dir.join("config.json").exists() {
+    let mut dir = dir(reference);
+    // An id must be a directory in `images`: `..` would be forge's whole data dir.
+    if !dir.join("config.json").exists() && !matches!(reference, "" | "." | "..") && !reference.contains('/') {
+        dir.set_file_name(reference);
+    }
+    if !dir.join("config.json").exists() {
         bail!("no image {reference}");
     }
     let _lock = lock(&dir)?;

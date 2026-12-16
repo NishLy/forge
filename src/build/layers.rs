@@ -721,7 +721,7 @@ fn default_name(root: &Path) -> String {
 
 /// Keeps a directory's two newest unnamed images, and any in use.
 fn remove_old(prefix: &str) {
-    let start = format!("{}_", image::dir(prefix).file_name().unwrap_or_default().to_string_lossy());
+    let start = format!("{}_", prefix.replace('/', "_")); // as `image::dir` starts the name
     let mut found: Vec<(SystemTime, String)> = fs::read_dir(data_dir().join("images"))
         .into_iter()
         .flatten()
