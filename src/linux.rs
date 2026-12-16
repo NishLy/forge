@@ -304,6 +304,15 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
     let proc_dir = ctr_path(&root, "/proc", true)?;
     mount(Some("proc"), &proc_dir, Some("proc"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, None::<&str>)
         .context("mount /proc")?;
+    // Real root is also root in the container, and these files ask for no more than that.
+    if fs::read_to_string("/proc/self/uid_map")?.split_whitespace().take(2).eq(["0", "0"]) {
+        for name in ["bus", "fs", "irq", "sys", "sysrq-trigger"] {
+            let p = proc_dir.join(name);
+            if p.exists() {
+                mount_volume(&p, &p, true).with_context(|| format!("read-only /proc/{name}"))?;
+            }
+        }
+    }
 
     // Best effort: the kernel refuses it where forge itself runs in a container, and few programs need it (mongod does).
     let _ = mount(Some("sysfs"), &ctr_path(&root, "/sys", true)?, Some("sysfs"), MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, None::<&str>);

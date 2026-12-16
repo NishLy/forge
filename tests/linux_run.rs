@@ -74,3 +74,13 @@ fn inherited_files_stay_outside() {
     let out = Command::new("sh").args(["-c", "exec 7</; exec \"$0\" run \"$1\" -- /bin/sh -c \"$2\"", env!("CARGO_BIN_EXE_forge"), &root, script]).output().unwrap();
     assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("kept"), "{out:?}");
 }
+
+#[test]
+fn real_root_cannot_write_kernel_settings() {
+    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    // Run by root of a user namespace, forge maps uid 0 to 0, as it does for the real root.
+    let script = "! echo 1 > /proc/sys/net/ipv4/ip_forward && grep -q ' /proc/sysrq-trigger .*[ ,]ro,' /proc/mounts";
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let out = Command::new(forge).args(["unshare", "--", forge, "run", &root, "--", "/bin/sh", "-c", script]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}

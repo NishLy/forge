@@ -146,7 +146,8 @@ and calls newer than Linux 7.0 fail with "Function not implemented". There is no
 
 So containers in a container don't work, and Chromium needs `--no-sandbox`, as it does in Docker.
 
-Each container has its own `/dev`: the usual device nodes, `/dev/pts`, and a 64 MiB `/dev/shm`. `/sys` is
+Each container has its own `/dev`: the usual device nodes, `/dev/pts`, and a 64 MiB `/dev/shm`. When real root runs forge, `/proc/sys` and
+the like are read-only. `/sys` is
 read-only.
 
 ## Troubleshooting
