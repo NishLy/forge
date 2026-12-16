@@ -36,6 +36,7 @@ If `forge_*` tools are available (`forge mcp`), use them instead of the shell:
 | `forge up [-f FILE] [-d]` | Run the services with replicas, health checks and rolling updates. Foreground until Ctrl-C or `forge down`; `-d` runs it in the background and returns once it has started (images pulled, services built), or fails with the end of the log. |
 | `forge ps [-f FILE]` | Show the replicas of an `up` project, from any shell. |
 | `forge ps --json` | Every project's replicas as a JSON array (no `-f`). |
+| `forge enable [-f FILE]` | Start the project when the machine starts, with a systemd user service `forge-<project>`. `forge disable` undoes it. Neither starts or stops it now. |
 | `forge logs [-f FILE] [-n LINES]` | The end of the log (default 100 lines, at most 16 KiB) of a project started with `up -d` or `forge_up`. |
 | `forge logs --replica api-1` | Only that replica's output. |
 | `forge scale [-f FILE] SVC N` | Run N replicas until the project stops; 0 stops the service. With `autoscale`, the count to go on from. |
@@ -95,6 +96,8 @@ from another shell, then `forge down`.
   `crash loop` from the fifth failure in a row; `forge_up` returns then instead of waiting. forge keeps
   retrying. Editing the service, or `forge scale` to 0 and back, starts it at once. A minute of healthy
   running clears the count.
+- **If the controller dies** under `up -d`, forge starts a new one, which takes over the running replicas. Open connections
+  are cut; new ones wait for it. A foreground `forge up` has no such help: the next `up` stops what it left and starts anew.
 - **Checked before starting:** `up` refuses a command that isn't in the image and a volume that can't be
   mounted. On a running project such an edit is logged and the old config stays.
 - **Rolling update:** edit and save forge.toml while `up` runs. It reloads the file, and each service
@@ -139,6 +142,6 @@ flags fail the build; the reference lists what works.
 - **A connection fails and the log says `forge: egress denied: SVC -> IP:PORT`**: add the
   destination to that service's `egress`. Name rules only match addresses that the container got from
   DNS for that name.
-- **`project X is already up`** or **`replicas left from a controller that died`**: run
+- **`project X is already up`**: run
   `forge down -f FILE` first.
 - **`X is not running under forge dev`**: pass `-f FILE` and a replica name (`api-1`) for a project started with `up`.

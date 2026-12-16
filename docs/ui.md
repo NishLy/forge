@@ -105,7 +105,7 @@ Every action is a `forge` command, so the same can be done in a shell: see `forg
 - Changes to files in a container are lost when it is replaced, unless they are in a volume.
 - Deleting a volume deletes its data for good. The app asks first, and forge refuses while the project runs.
 - Logs show the last 500 lines, at most 16 KiB. A container has its own log when its project was started
-  here, with `up -d`, or with output that isn't a terminal. Log files are not rotated; stopping a project
+  here, with `up -d`, or with output that isn't a terminal. A log file that grows past 10 MB becomes `NAME.log.1` and starts afresh; stopping a project
   deletes them.
 - Memory is the sum of the processes' resident memory, or the cgroup's figure for services with limits.
 - Containers of `forge dev` and `forge run` are not listed.

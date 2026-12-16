@@ -65,7 +65,11 @@ enum Cmd {
     },
     /// Hold a project network (bridge 10.88.0.1/16) until killed; started by `dev`/`up`.
     #[command(hide = true)]
-    Net,
+    Net {
+        /// Don't end with what started it.
+        #[arg(long)]
+        keep: bool,
+    },
     /// Answer the Windows host of forge's own VM (internal).
     #[command(hide = true)]
     VmAgent,
@@ -150,6 +154,19 @@ enum Cmd {
         /// Run in the background: return once the project is started (not yet healthy). See `forge logs`.
         #[arg(short, long)]
         detach: bool,
+        /// What `-d` starts: run the controller, log to the project's log, and replace it if it dies.
+        #[arg(long, hide = true, conflicts_with = "detach")]
+        keep: bool,
+    },
+    /// Start a project when the machine starts, with a systemd user service. Linux only.
+    Enable {
+        #[arg(short, long, default_value = "forge.toml")]
+        file: PathBuf,
+    },
+    /// Undo `forge enable`. Linux only.
+    Disable {
+        #[arg(short, long, default_value = "forge.toml")]
+        file: PathBuf,
     },
     /// Show the replicas of a project started with `forge up`. Linux only.
     Ps {
@@ -413,7 +430,17 @@ pub fn main() -> Result<()> {
     let (name, volumes, publish, env, net, target, cmd) = match Cli::parse().cmd {
         Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
-        Cmd::Up { file, detach } => return if detach { orch::up_detached(&file) } else { orch::up(&file) },
+        Cmd::Up { file, detach, keep } => {
+            return match (detach, keep) {
+                (true, _) => orch::up_detached(&file),
+                (_, true) => orch::keep(&file),
+                _ => orch::up(&file),
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Enable { file } => return orch::enable(&file),
+        #[cfg(target_os = "linux")]
+        Cmd::Disable { file } => return orch::disable(&file),
         #[cfg(target_os = "linux")]
         Cmd::Ps { file, json } => return if json { orch::ps_json() } else { orch::ps(&file) },
         #[cfg(target_os = "linux")]
@@ -480,7 +507,7 @@ pub fn main() -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         Cmd::Images | Cmd::Rmi { .. } | Cmd::Search { .. } | Cmd::Volumes | Cmd::VolumeRm { .. } | Cmd::Stats | Cmd::Files { .. }
         | Cmd::Scale { .. } | Cmd::Restart { .. } | Cmd::Create { .. } | Cmd::Rm { .. }
-        | Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Logs { .. } | Cmd::Down { .. } => {
+        | Cmd::Enable { .. } | Cmd::Disable { .. } | Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Logs { .. } | Cmd::Down { .. } => {
             // One text for all: the app polls two of these and shows an error again when it changes.
             bail!("this command is Linux only for now")
         }
@@ -521,9 +548,11 @@ pub fn main() -> Result<()> {
         Cmd::Cache { cmd: CacheCmd::Serve { listen, dir, token_file, max_size_mb, exec } } => {
             return build::serve(&listen, &dir, token_file.as_deref(), max_size_mb, exec);
         }
-        Cmd::Net => {
+        Cmd::Net { keep } => {
             #[cfg(target_os = "linux")]
-            return linux::net_holder();
+            return linux::net_holder(keep);
+            #[cfg(not(target_os = "linux"))]
+            let _ = keep;
             #[cfg(not(target_os = "linux"))]
             bail!("net is Linux only");
         }

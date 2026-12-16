@@ -454,8 +454,8 @@ impl Ctl {
             controller: std::process::id(),
             file: self.file.clone(),
             desired: self.svcs.iter().map(|(n, s)| (n.clone(), (s.replicas, format!("{:016x}", s.hash)))).collect(),
-            replicas: vec![],
-            failing: BTreeMap::new(), // shortcut: crash loops are only in the log here; record them when `cluster ps` should show them.
+            // shortcut: crash loops are only in the log here; record them when `cluster ps` should show them.
+            ..State::default()
         };
         let dir = state_dir(&self.project);
         let tmp = dir.join("state.json.tmp");

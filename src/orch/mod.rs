@@ -3,10 +3,12 @@
 
 mod agent;
 mod autoscale;
+mod boot;
 mod check;
 pub mod cluster;
 mod detach;
 mod health;
+mod keep;
 pub mod inspect;
 pub mod manage;
 mod net;
@@ -26,6 +28,8 @@ use std::time::{Duration, Instant};
 
 pub use net::{Member, Net, Policy, net_addr};
 pub use agent::agent;
+pub use boot::{disable, enable};
+pub use keep::keep;
 pub use detach::{MAX_OUTPUT, cut, logs, spawn_up, tail, up_detached};
 pub use up::up;
 
@@ -33,6 +37,12 @@ pub use up::up;
 #[derive(Serialize, Deserialize, Default)]
 struct State {
     controller: u32,
+    /// The process that starts a new controller if this one dies.
+    #[serde(default)]
+    keeper: Option<u32>,
+    /// The network holder's and pasta's pids, for that new one.
+    #[serde(default)]
+    net: Option<(u32, Option<u32>)>,
     file: PathBuf,
     /// service -> (wanted replicas, spec hash)
     desired: BTreeMap<String, (u32, String)>,
@@ -82,6 +92,17 @@ struct ReplicaState {
     health: String,
     ports: Vec<String>,
     cgroup: Option<PathBuf>,
+    /// What a new controller needs to take it over.
+    #[serde(default)]
+    own: Option<Own>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Own {
+    spec: up::Spec,
+    ports: Vec<u16>,
+    addr: std::net::Ipv4Addr,
+    resolved: net::Resolved,
 }
 
 impl State {
@@ -211,26 +232,14 @@ fn project_json(project: &str, st: &State) -> serde_json::Value {
 pub fn down(file: &Path, volumes: bool) -> Result<()> {
     let (_, project) = project(file)?;
     if let Some(st) = read_state(&project) {
-        // The controller stops its replicas in reverse dependency order; then catch anything it left.
-        if alive(st.controller, "up") {
-            let _ = kill(Pid::from_raw(st.controller as i32), Signal::SIGTERM);
-            wait_gone(&[(st.controller, "up")], Duration::from_secs(60));
+        // The controller stops its replicas in reverse dependency order; then catch anything it left. Its keeper
+        // passes the signal on, and starts no new one.
+        let run: Vec<(u32, &str)> = st.keeper.iter().chain([&st.controller]).map(|p| (*p, "up")).filter(|(p, n)| alive(*p, n)).collect();
+        if let Some((first, _)) = run.first() {
+            let _ = kill(Pid::from_raw(*first as i32), Signal::SIGTERM);
+            wait_gone(&run, Duration::from_secs(60));
         }
-        let left: Vec<(u32, &str)> = st.replicas.iter().map(|r| (r.pid, r.name.as_str())).filter(|(p, n)| alive(*p, n)).collect();
-        for (pid, _) in &left {
-            let _ = kill(Pid::from_raw(*pid as i32), Signal::SIGTERM);
-        }
-        if !wait_gone(&left, Duration::from_secs(10)) {
-            for (pid, n) in &left {
-                if alive(*pid, n) {
-                    let _ = kill(Pid::from_raw(*pid as i32), Signal::SIGKILL);
-                }
-            }
-            wait_gone(&left, Duration::from_secs(5));
-        }
-        for cg in st.replicas.iter().filter_map(|r| r.cgroup.as_ref()) {
-            let _ = fs::remove_dir(cg);
-        }
+        stop_left(&st);
     }
     let dir = state_dir(&project);
     if dir.exists() {
@@ -242,6 +251,31 @@ pub fn down(file: &Path, volumes: bool) -> Result<()> {
     }
     println!("project {project}: down{}", if volumes { ", volumes deleted" } else { "" });
     Ok(())
+}
+
+/// Stop what a controller that died left running: its replicas, then their network.
+fn stop_left(st: &State) {
+    let left: Vec<(u32, &str)> = st.replicas.iter().map(|r| (r.pid, r.name.as_str())).filter(|(p, n)| alive(*p, n)).collect();
+    for (pid, _) in &left {
+        let _ = kill(Pid::from_raw(*pid as i32), Signal::SIGTERM);
+    }
+    if !wait_gone(&left, Duration::from_secs(10)) {
+        for (pid, n) in &left {
+            if alive(*pid, n) {
+                let _ = kill(Pid::from_raw(*pid as i32), Signal::SIGKILL);
+            }
+        }
+        wait_gone(&left, Duration::from_secs(5));
+    }
+    for cg in st.replicas.iter().filter_map(|r| r.cgroup.as_ref()) {
+        let _ = fs::remove_dir(cg);
+    }
+    let (holder, pasta) = st.net.unzip();
+    for (pid, what) in [(pasta.flatten(), "pasta"), (holder, "net")] {
+        if let Some(pid) = pid.filter(|p| alive(*p, what)) {
+            let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+        }
+    }
 }
 
 /// Poll until none of `procs` is alive; false on timeout.

@@ -86,6 +86,7 @@ egress = ["api.github.com:443"]       # the only outside address it may reach
 |---|---|
 | `forge dev` | Runs every service in the foreground with merged logs. Saving a file rebuilds and restarts what depends on it. |
 | `forge up -d` | Runs the project in the background. Restarts crashed replicas, and rolls out changes when you save `forge.toml`. |
+| `forge enable` | Starts the project when the machine starts (Linux with systemd). `forge disable` undoes it. |
 | `forge ps`, `forge logs` | Show the replicas and the log of a project started with `up -d`. |
 | `forge exec -f forge.toml api-1 -- sh` | Opens a shell in a replica. For a `forge dev` service: `forge exec api -- sh`. |
 | `forge down` | Stops the project and keeps its volumes. `--volumes` deletes them too. |
