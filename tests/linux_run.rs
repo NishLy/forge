@@ -55,3 +55,13 @@ fn host_environment_stays_outside() {
     let Some((ok, out)) = sh(&["-e", "MINE=1"], "! cat /proc/*/environ | grep HOST_SECRET && [ $MINE = 1 ]") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
     assert!(ok, "{out}");
 }
+
+#[test]
+fn read_only_volumes_cover_the_mounts_under_them() {
+    // /dev is never one mount: /dev/shm is its own, and we may write there.
+    let name = format!("forge-ro-{}", std::process::id());
+    let script = format!("[ -d /h/shm ] && ! touch /h/shm/{name} && ! touch /h/{name}");
+    let Some((ok, out)) = sh(&["-v", "/dev:/h:ro"], &script) else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    let leaked = std::fs::remove_file(format!("/dev/shm/{name}")).is_ok();
+    assert!(ok && !leaked, "{out}");
+}
