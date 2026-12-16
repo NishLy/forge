@@ -8,7 +8,7 @@ use super::manage::{read_scale, restart_marker, scale_file};
 use super::plan::{self, Action, Health, Seen, Want};
 use super::check::Runs;
 use super::keep::Kept;
-use super::{CRASH_LOOP, Failing, Member, Net, Own, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, stop_left, volume_arg};
+use super::{Aborted, CRASH_LOOP, Failing, Member, Net, Own, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, stop_left, volume_arg};
 use crate::config::{Autoscale, Config, Service};
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -81,10 +81,17 @@ struct Svc {
     next_start: Instant,
     /// How the last failed replica ended, and the last line it printed.
     last: (String, String),
-    aborted: Option<u64>,
+    aborted: Option<Aborted>,
+    /// A replica of this spec ended by itself since the last pass.
+    crashed: bool,
 }
 
 impl Svc {
+    /// Hash of the spec that should run: the file's, unless its rollout was aborted.
+    fn running(&self) -> u64 {
+        self.aborted.as_ref().map_or(self.hash, |a| a.good.0)
+    }
+
     fn failed(&mut self, reason: String, output: String) {
         self.fails += 1;
         self.next_start = Instant::now() + plan::backoff(self.fails);
@@ -109,6 +116,8 @@ struct Replica {
     /// Address on the project network.
     addr: std::net::Ipv4Addr,
     health: Health,
+    /// When it became healthy.
+    healthy_at: Option<Instant>,
     fails: u32,
     started: Instant,
     next_probe: Instant,
@@ -271,6 +280,11 @@ impl Ctl {
             }
         }
         self.scale = read_scale(&self.project);
+        for (name, a) in st.aborted {
+            if let Some(s) = self.svcs.get_mut(&name).filter(|s| s.hash == a.hash) {
+                s.aborted = Some(a);
+            }
+        }
         for r in st.replicas {
             let (Some(own), Ok(hash)) = (r.own, u64::from_str_radix(&r.spec, 16)) else { continue };
             self.net.restore(own.addr, r.pid, own.resolved);
@@ -291,6 +305,7 @@ impl Ctl {
                     "unhealthy" => Health::Unhealthy,
                     _ => Health::Starting,
                 },
+                healthy_at: (r.health == "healthy").then_some(now),
                 fails: 0,
                 started: now,
                 next_probe: now,
@@ -420,7 +435,8 @@ impl Ctl {
                     fails: same.map_or(0, |o| o.fails),
                     next_start: same.map_or(now, |o| o.next_start),
                     last: same.map(|o| o.last.clone()).unwrap_or_default(),
-                    aborted: old.and_then(|o| o.aborted),
+                    aborted: same.and_then(|o| o.aborted.clone()),
+                    crashed: same.is_some_and(|o| o.crashed),
                 },
             );
         }
@@ -486,6 +502,7 @@ impl Ctl {
                 } else if fs::remove_file(restart_marker(&self.project, &r.name)).is_ok() {
                     println!("forge: {} restarting", r.name);
                 } else if let Some(s) = self.svcs.get_mut(&r.service) {
+                    s.crashed |= r.hash == s.hash;
                     let what = if finished { "finished" } else { "crashed" };
                     let hint = if finished { " (its command ended normally, but a service needs one that keeps running)" } else { "" };
                     s.failed(format!("{what}, {status}{hint}"), r.log.map(|(p, from)| last_line(&p, from)).unwrap_or_default());
@@ -501,6 +518,7 @@ impl Ctl {
                     r.fails = 0;
                     if r.health == Health::Starting {
                         r.health = Health::Healthy;
+                        r.healthy_at = Some(Instant::now());
                         println!("forge: {} healthy", r.name);
                     }
                 } else if r.health == Health::Healthy {
@@ -535,7 +553,8 @@ impl Ctl {
         self.scale = scale;
         for n in &self.order {
             let wanted = self.wanted(n);
-            let well = self.replicas.iter().filter(|r| r.service == *n && r.stopping.is_none() && r.health == Health::Healthy && now - r.started >= plan::STABLE).count();
+            let hash = self.svcs[n].running();
+            let well = self.replicas.iter().filter(|r| r.service == *n && r.hash == hash && r.stopping.is_none() && r.health == Health::Healthy && now - r.started >= plan::STABLE).count();
             // One healthy check isn't a recovery: it may crash a second later, again and again. Stopping a service clears it too.
             if well >= wanted as usize {
                 let s = self.svcs.get_mut(n).unwrap();
@@ -547,7 +566,8 @@ impl Ctl {
             .iter()
             .map(|n| {
                 let s = &self.svcs[n];
-                let w = Want { replicas: self.wanted(n), hash: s.hash, depends_on: s.depends_on.clone(), can_start: now >= s.next_start, aborted: s.aborted };
+                let (aborted, good) = s.aborted.as_ref().map(|a| (a.hash, a.good.0)).unzip();
+                let w = Want { replicas: self.wanted(n), hash: s.hash, depends_on: s.depends_on.clone(), can_start: now >= s.next_start, aborted, good, crashed: s.crashed };
                 (n.clone(), w)
             })
             .collect();
@@ -555,8 +575,9 @@ impl Ctl {
             .replicas
             .iter()
             .filter(|r| r.stopping.is_none())
-            .map(|r| Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health })
+            .map(|r| Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health, settled: r.healthy_at.is_some_and(|t| now - t >= plan::SETTLE) })
             .collect();
+        self.svcs.values_mut().for_each(|s| s.crashed = false);
         for a in plan::plan(&desired, &seen) {
             match a {
                 Action::Start { service, hash } => {
@@ -573,8 +594,10 @@ impl Ctl {
                     }
                 }
                 Action::Abort { service, hash } => {
-                    println!("forge: rollout of {service} aborted: the new spec never became healthy; keeping the old replicas");
-                    self.svcs.get_mut(&service).unwrap().aborted = Some(hash);
+                    println!("forge: rollout of {service} aborted: the new spec crashed or never became healthy; keeping the old one until the file changes");
+                    // The replica whose spec the planner goes on with.
+                    let old = self.replicas.iter().find(|r| r.service == service && r.hash != hash && r.stopping.is_none() && r.health != Health::Unhealthy).unwrap();
+                    self.svcs.get_mut(&service).unwrap().aborted = Some(Aborted { hash, good: (old.hash, (*old.spec).clone()) });
                 }
             }
         }
@@ -608,7 +631,7 @@ impl Ctl {
     fn start(&mut self, service: &str, hash: u64) -> Result<()> {
         let svc = &self.svcs[service];
         // A start with an old hash keeps an aborted rollout's old spec running.
-        let spec = if hash == svc.hash { svc.spec.clone() } else { self.replicas.iter().find(|r| r.hash == hash).context("old spec gone")?.spec.clone() };
+        let spec = if hash == svc.hash { svc.spec.clone() } else { Rc::new(svc.aborted.as_ref().context("old spec gone")?.good.1.clone()) };
         let name = (1..).map(|i| format!("{service}-{i}")).find(|n| !self.replicas.iter().any(|r| r.name == *n)).unwrap();
         // shortcut: the port is free when we look but another process could take it before the replica binds; a failed bind just crashes and retries.
         let ports = spec.ports.iter().map(|_| Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())).collect::<Result<Vec<u16>>>()?;
@@ -652,6 +675,7 @@ impl Ctl {
             ports,
             addr,
             health: Health::Starting,
+            healthy_at: None,
             fails: 0,
             started: now,
             next_probe: now + FIRST_PROBE,
@@ -704,6 +728,7 @@ impl Ctl {
                     own: Some(Own { spec: (*r.spec).clone(), ports: r.ports.clone(), addr: r.addr, resolved: self.net.resolved(r.addr) }),
                 })
                 .collect(),
+            aborted: self.svcs.iter().filter_map(|(n, s)| Some((n.clone(), s.aborted.clone()?))).collect(),
             failing: self.svcs.iter().filter_map(|(n, s)| Some((n.clone(), s.failing()?))).collect(),
         };
         let dir = state_dir(&self.project);

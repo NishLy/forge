@@ -39,7 +39,7 @@ running() { [ "$(pgrep -f 'forge run --name web-' | while read -r p; do tr '\0' 
 # Two healthy replicas, none of them among the PIDS given.
 replaced() { is web 2 && ! pids | tr " " "\n" | grep -qxF "$(tr " " "\n" <<< "${1% }")"; }
 nothing_left() { ! pgrep -f "forge run --name (web|noisy|locked)-|forge net --keep|forge up --" >/dev/null; }
-cleanup() { [ -n "${load:-}" ] && kill "$load" 2>/dev/null; "$FORGE" down >/dev/null 2>&1; rm -rf "$work"; }
+cleanup() { [ -n "${load:-}" ] && kill "$load" 2>/dev/null; "$FORGE" down -f "$work/forge.toml" >/dev/null 2>&1; "$FORGE" down >/dev/null 2>&1; rm -rf "$work"; }
 trap cleanup EXIT
 
 "$FORGE" up -d || exit 1
@@ -96,6 +96,33 @@ check "... with the last lines at hand" bash -c "'$FORGE' logs -n 5 | grep -q ."
 kill -9 "$(field controller)"; "$FORGE" down > /dev/null
 sleep 1.5
 check "down right after a kill leaves nothing" nothing_left
+
+# A service without a health check, so a version that crashes after a second counts as healthy at first.
+roll="$work/${work##*.}-roll"; mkdir "$roll"; cd "$roll"
+state=$(dirname "$state")/$(basename "$roll")
+# Renamed into place: a controller that reads a half-written file may not look again.
+roll() { printf '[services.roll]\nimage = "alpine"\ncmd = [%s]\nreplicas = 2\n' "$1" > new; mv new forge.toml; }
+roll_pids() { "$FORGE" ps | awk '/^roll .* healthy/ { print $4 }'; }
+# How many healthy replicas run the command given.
+runs() { local p; for p in $(roll_pids); do tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -- "-- $1"; done | wc -l; }
+run_two() { [ "$(runs "$1")" = 2 ]; }
+roll '"sleep", "infinity"'
+"$FORGE" up -d > /dev/null
+check "a service to roll out" until_ 20 run_two "sleep infinity"
+roll '"sh", "-c", "sleep 1; exit 3"'
+gaps=0; end=$((SECONDS + 15))
+while [ $SECONDS -lt $end ]; do [ "$(runs "sleep infinity")" -ge 1 ] || gaps=$((gaps + 1)); sleep 0.2; done
+check "a good replica serves while a crashing version rolls out ($gaps gaps)" [ "$gaps" = 0 ]
+check "... which is tried once" [ "$("$FORGE" logs | grep -c 'roll-. crashed')" = 1 ]
+sleep 1; c=$(field controller); kill -9 "$c"
+check "a new controller for it" until_ 20 new_controller "$c"
+before=$(roll_pids); kill -9 $before; sleep 2
+check "the good version comes back after the controller and its last replicas died" until_ 20 run_two "sleep infinity"
+before=$(roll_pids); roll '"sleep", "infinity"'
+sleep 3
+check "... and stays when the file goes back to it" [ "$before" = "$(roll_pids)" ]
+roll '"sleep", "9999"'
+check "another version in the file rolls out" until_ 40 run_two "sleep 9999"
 
 echo
 [ "$fails" = 0 ] && echo "ALL PASSED" || echo "$fails FAILED"
