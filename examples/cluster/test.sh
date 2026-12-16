@@ -79,9 +79,9 @@ check "published port answers from all 3 replicas" wait_until 5 all_answer
 
 echo "== node loss: kill -9 agent 2 and its replicas"
 victims=$(replica_pids 2)
-load_start bad1 200
+load_start bad1 500
 kill -9 "${agents[2]}" $victims
-check "controller marks node 2 lost" wait_until 20 grep -q "node 127.0.0.1:17802 lost" ctl.log
+check "controller marks node 2 lost" wait_until 60 grep -q "node 127.0.0.1:17802 lost" ctl.log
 check "its replicas are rescheduled onto nodes 1 and 3" wait_until 60 bash -c "healthy greet 3 && not_on 17802"
 wait "$load"; bad=$(cat bad1)
 check "requests answered throughout (failed: $bad)" [ "$bad" = 0 ]
@@ -91,14 +91,13 @@ start_agent 2
 check "node 2 rejoins" wait_until 20 grep -q "node node2 (127.0.0.1:17802) is back" ctl.log
 check "nothing duplicated: still 3 greet, 1 store" bash -c "sleep 3; healthy greet 3 && healthy store 1"
 
-echo "== agent 3 dies alone, its replica outlives it and becomes a stray"
+echo "== agent 3 dies alone, its replica outlives it and becomes surplus"
 stray=$(replica_pids 3 | head -1)
 kill -9 "${agents[3]}"
 check "node 3 lost and its replica rescheduled" wait_until 60 bash -c "grep -q 'node 127.0.0.1:17803 lost' ctl.log && healthy greet 3 && not_on 17803"
 start_agent 3
 check "restarted agent adopts its running replica" wait_until 10 grep -q "adopted .*(pid $stray)" agent3.log
-check "controller stops the stray of the old placement" wait_until 30 bash -c "grep -q 'stopping stray' ctl.log && gone $stray"
-check "still 3 greet replicas" wait_until 30 healthy greet 3 # there can be two strays
+check "controller adopts it and stops the surplus" wait_until 30 bash -c "grep -q 'adopted .*(pid $stray)' ctl.log && healthy greet 3"
 
 echo "== quick agent restart: adopted, nothing rescheduled"
 before=$(pids)
@@ -107,9 +106,19 @@ sleep 4
 check "replicas keep running, same pids" [ "$(pids)" = "$before" ]
 check "node 1 never lost" bash -c "! grep -q 'node 127.0.0.1:17801 lost' ctl.log"
 
+echo "== no agent answers for 12 s: nothing is stopped or started"
+before=$(pids)
+kill -STOP "${agents[@]:1}"; sleep 12; kill -CONT "${agents[@]:1}"
+sleep 5
+check "same greet pids" [ "$(pids)" = "$before" ]
+
 echo "== controller restart adopts, no duplicates, no restarts"
 before=$(pids)
+kill "$ctl"; timeout 30 tail --pid="$ctl" -f /dev/null
+check "a stopped controller leaves the replicas running" [ "$(pids)" = "$before" ]
+start_ctl; sleep 3
 kill -9 "$ctl"; wait "$ctl" 2>/dev/null
+: > ctl.log
 start_ctl
 check "controller adopts the running replicas" wait_until 20 bash -c "[ \$(grep -c adopted ctl.log) -ge 4 ]"
 check "proxy serves again" wait_until 20 bash -c "curl -fs $URL | grep -q hello"
@@ -125,6 +134,16 @@ check "update rolls out to all 3 replicas" wait_until 120 rolled "$old"
 wait "$load"; bad=$(cat bad2)
 check "rolling update: 0 failed requests (got $bad)" [ "$bad" = 0 ]
 check "update is live" bash -c "curl -fs $URL | grep -q '^hi from'"
+
+echo "== an edit to a service with a volume keeps its data"
+node=$(rows store | awk '{print $1}')
+kept() { echo "$work/node${1: -1}/forge/volumes/$(basename "$work" | tr . _)/store/kept"; }
+"$FORGE" unshare -- touch "$(kept "$node")" # the volume is its container user's
+old=$(rows store | awk '{print $7}')
+sed -i 's/^volumes = \["store:.*/&\nenv = { EDITED = "1" }/' forge.toml
+edited() { healthy store 1 && [ "$(rows store | awk '{print $7}')" != "$old" ]; }
+check "store replaced" wait_until 60 edited
+check "on the same node, with its data" "$FORGE" unshare -- test -e "$(kept "$(rows store | awk '{print $1}')")"
 
 echo "== cluster down"
 procs=$(for i in 1 2 3; do replica_pids $i; done)

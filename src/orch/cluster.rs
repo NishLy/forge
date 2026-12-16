@@ -5,22 +5,25 @@
 //! Recovery:
 //! - Each pass polls every agent's `/node` and `/replicas`: that is the heartbeat. A node that
 //!   doesn't answer for [`LOST_AFTER`] is marked lost and its replicas are dropped from the observed
-//!   state, so the planner starts them again on the remaining nodes.
-//! - When a lost node answers again, the replicas of this project it still runs are strays of the
-//!   old placement: they are stopped. It takes new replicas like any other node; nothing is moved back.
-//! - A (re)started controller adopts every replica of the project a node reports on first contact
-//!   (each is labeled with project, service and spec hash). A matching hash is kept as is, so a
-//!   restarted controller neither duplicates nor restarts replicas; another hash is an old spec and
-//!   is replaced by a rolling update.
+//!   state, so the planner starts them again on the remaining nodes. When most nodes stop answering
+//!   together, it is the controller that is cut off: it changes nothing until they answer again.
+//! - The controller adopts every replica of the project that a node reports on first contact or when it
+//!   answers again after being lost (each is labeled with project, service and spec hash). A matching hash
+//!   is kept as is, so a restarted controller neither duplicates nor restarts replicas; another hash is an
+//!   old spec and is replaced by a rolling update. The planner stops any surplus, healthy replicas last.
+//! - A signal ends only the controller; the replicas go on without it. `forge cluster down` stops them.
+//!
+//! Volumes: a replica with named volumes starts on the node that has their data ([`home`]), or waits for
+//! that node. Its old version is stopped first, so two never use a volume at once.
 //!
 //! Out of scope:
 //! - Container-to-container networking across nodes: replicas get no project network (and so no
 //!   internet); they are reached only through published ports. `internet`/`egress`/`ingress`/`autoscale` are ignored.
 //! - `build =` services: cluster mode needs `image`, pushed to a registry every node can pull from.
-//! - Volume data migration: a named volume lives on each node separately; a rescheduled replica
-//!   gets that node's (maybe empty) copy.
+//! - Volume data migration: a named volume lives on each node separately, so more replicas of a service
+//!   each get their own copy.
 
-use super::agent::{HealthReq, NodeInfo, Rep as AgentRep, StartReq};
+use super::agent::{HealthReq, NodeInfo, Rep as AgentRep, StartReq, volumes};
 use super::plan::{self, Action, Health, Seen, Want};
 use super::up::{Backends, DRAIN, GRACE, STOP, on_stop, proxy};
 use super::{State, alive, named_volume, project, wait_gone};
@@ -40,7 +43,9 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{fs, thread};
 
 /// A node that hasn't answered for this long is lost.
-const LOST_AFTER: Duration = Duration::from_secs(5);
+const LOST_AFTER: Duration = Duration::from_secs(15);
+/// The most that one failed poll adds to that, however long the pass before it took: so it takes several.
+const MISSED: Duration = Duration::from_secs(3);
 
 /// `nodes.toml`.
 #[derive(Deserialize)]
@@ -68,6 +73,17 @@ pub struct Load {
 pub fn schedule(nodes: &[Option<Load>], cpus: f64, memory_mb: u64) -> Option<usize> {
     let fits = |l: &Load| l.free_cpus + 1e-9 >= cpus && l.free_memory_mb >= memory_mb;
     (0..nodes.len()).filter_map(|i| Some((i, nodes[i]?))).filter(|(_, l)| fits(l)).min_by_key(|(i, l)| (l.same_service, l.replicas, *i)).map(|(i, _)| i)
+}
+
+/// The node that one more replica of a service with volumes has to go to: of those that have its volumes but
+/// not a replica (`busy`), the last to have used them. Ok(None): any node, as the data is nowhere or all in use.
+/// Err: a node that must first say what it has. `held` per node: None = it hasn't said, Some(None) = nothing.
+fn home(held: &[Option<Option<u64>>], busy: &[bool]) -> std::result::Result<Option<usize>, usize> {
+    let idle = (0..held.len()).filter(|i| !busy[*i]);
+    match idle.filter_map(|i| Some((held[i]??, i))).max() {
+        Some((_, i)) => Ok(Some(i)),
+        None => held.iter().position(Option::is_none).map_or(Ok(None), Err),
+    }
 }
 
 /// HTTP+JSON client for the agents.
@@ -119,14 +135,15 @@ enum NodeState {
     /// Not reached yet: its replicas are adopted on first contact.
     New,
     Up,
-    /// Missed its heartbeats: its replicas were rescheduled, and any it still runs are strays.
+    /// Missed its heartbeats: its replicas were rescheduled. Adopted again when it answers.
     Lost,
 }
 
 struct Node {
     addr: SocketAddr,
     state: NodeState,
-    last_ok: Instant,
+    /// How long it hasn't answered.
+    silent: Duration,
     info: Option<NodeInfo>,
     /// This project's replica names on the agent at the last poll, strays included.
     names: Vec<String>,
@@ -141,6 +158,8 @@ struct Svc {
     fails: u32,
     next_start: Instant,
     aborted: Option<u64>,
+    /// What a replica with volumes waits for, as last printed.
+    waiting: String,
 }
 
 struct Replica {
@@ -152,6 +171,8 @@ struct Replica {
     health: Health,
     /// (container port, host port on the node).
     published: Vec<(u16, u16)>,
+    /// When this controller first saw it.
+    since: Instant,
     stopping: Option<Instant>,
     /// DELETE sent.
     deleted: bool,
@@ -162,6 +183,9 @@ struct Ctl {
     project: String,
     client: Client,
     nodes: Vec<Node>,
+    last_poll: Instant,
+    /// Most nodes are silent.
+    cut_off: bool,
     mtime: Option<SystemTime>,
     order: Vec<String>,
     svcs: BTreeMap<String, Svc>,
@@ -197,7 +221,9 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
         file: std::path::absolute(file)?,
         project,
         client,
-        nodes: addrs.into_iter().map(|addr| Node { addr, state: NodeState::New, last_ok: now, info: None, names: vec![] }).collect(),
+        nodes: addrs.into_iter().map(|addr| Node { addr, state: NodeState::New, silent: Duration::ZERO, info: None, names: vec![] }).collect(),
+        last_poll: now,
+        cut_off: false,
         mtime: None,
         order: vec![],
         svcs: BTreeMap::new(),
@@ -208,7 +234,7 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
     };
     c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
     c.load()?;
-    println!("forge: project {} up on {} nodes; Ctrl-C (or `forge cluster down`) stops it", c.project, c.nodes.len());
+    println!("forge: project {} up on {} nodes; `forge cluster down` stops it, Ctrl-C only this controller", c.project, c.nodes.len());
     while !STOP.load(Ordering::Relaxed) {
         c.poll();
         c.reload_if_changed();
@@ -216,8 +242,7 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
         c.write_state();
         thread::sleep(Duration::from_secs(1));
     }
-    c.shutdown();
-    let _ = fs::remove_file(state_dir(&c.project).join("state.json"));
+    println!("forge: controller stopped; the replicas keep running, without their published ports, until `forge cluster up` or `forge cluster down`");
     Ok(())
 }
 
@@ -266,15 +291,18 @@ impl Ctl {
                 }
             }
             let old = self.svcs.get(name);
+            // A changed service starts afresh: the edit may be the fix.
+            let same = old.filter(|o| o.hash == hash);
             self.specs.insert(hash, req);
             let svc = Svc {
                 hash,
                 replicas: s.replicas,
                 depends_on: s.depends_on.clone(),
                 publish,
-                fails: old.map_or(0, |o| o.fails),
-                next_start: old.map_or(now, |o| o.next_start),
+                fails: same.map_or(0, |o| o.fails),
+                next_start: same.map_or(now, |o| o.next_start),
                 aborted: old.and_then(|o| o.aborted),
+                waiting: String::new(),
             };
             svcs.insert(name.clone(), svc);
         }
@@ -298,28 +326,23 @@ impl Ctl {
     /// Heartbeat every node and fold its replica list into the observed state.
     fn poll(&mut self) {
         let now = Instant::now();
+        let missed = (now - self.last_poll).min(MISSED);
+        self.last_poll = now;
         for i in 0..self.nodes.len() {
             let addr = self.nodes[i].addr;
             let got = self.client.call::<NodeInfo>("GET", addr, "/node", None).and_then(|info| Ok((info, self.client.list(addr, &self.project)?)));
             let (info, list) = match got {
                 Ok(v) => v,
-                Err(e) => {
-                    let n = &mut self.nodes[i];
-                    if n.state == NodeState::Up && now - n.last_ok > LOST_AFTER {
-                        n.state = NodeState::Lost;
-                        let gone = self.replicas.iter().filter(|r| r.node == i).count();
-                        println!("forge: node {addr} lost ({e:#}); rescheduling its {gone} replicas");
-                        self.replicas.retain(|r| r.node != i);
-                    }
+                Err(_) => {
+                    self.nodes[i].silent += missed;
                     continue;
                 }
             };
             let n = &mut self.nodes[i];
-            let returning = n.state == NodeState::Lost;
             if n.state != NodeState::Up {
-                println!("forge: node {} ({addr}) {}", info.name, if returning { "is back" } else { "up" });
+                println!("forge: node {} ({addr}) {}", info.name, if n.state == NodeState::Lost { "is back" } else { "up" });
             }
-            (n.state, n.last_ok, n.info, n.names) = (NodeState::Up, now, Some(info), list.iter().map(|r| r.req.name.clone()).collect());
+            (n.state, n.silent, n.info, n.names) = (NodeState::Up, Duration::ZERO, Some(info), list.iter().map(|r| r.req.name.clone()).collect());
 
             // Ours that the agent no longer lists have exited.
             let svcs = &mut self.svcs;
@@ -350,22 +373,43 @@ impl Ctl {
                         r.health = health;
                     }
                     r.published = a.published;
-                } else if returning {
-                    println!("forge: stopping stray {} on returning node {addr}", a.req.name);
-                    let _ = self.client.stop(addr, &self.project, &a.req.name);
                 } else if let Ok(hash) = u64::from_str_radix(&a.req.spec, 16) {
                     let stopping = (a.health == "stopping").then_some(now);
                     let old = if self.svcs.get(&a.req.service).is_some_and(|s| s.hash == hash) { "" } else { " (old spec)" };
                     println!("forge: adopted {} on {addr} (pid {}){old}", a.req.name, a.pid);
-                    self.replicas.push(Replica { id: self.next_id, node: i, name: a.req.name, service: a.req.service, hash, health, published: a.published, stopping, deleted: stopping.is_some() });
+                    self.replicas.push(Replica { id: self.next_id, node: i, name: a.req.name, service: a.req.service, hash, health, published: a.published, since: now, stopping, deleted: stopping.is_some() });
                     self.next_id += 1;
                 }
             }
+        }
+
+        let known: Vec<&Node> = self.nodes.iter().filter(|n| n.state != NodeState::Lost).collect();
+        let silent = known.iter().filter(|n| !n.silent.is_zero()).count();
+        let late = known.iter().any(|n| n.silent >= LOST_AFTER);
+        let cut_off = late && silent * 2 > known.len();
+        if cut_off != self.cut_off {
+            self.cut_off = cut_off;
+            println!("forge: {}", if cut_off { format!("{silent} of {} nodes don't answer; changing nothing until most do", known.len()) } else { "most nodes answer again".into() });
+        }
+        if cut_off {
+            return;
+        }
+        for (i, n) in self.nodes.iter_mut().enumerate().filter(|(_, n)| n.state != NodeState::Lost && n.silent >= LOST_AFTER) {
+            n.state = NodeState::Lost;
+            let before = self.replicas.len();
+            self.replicas.retain(|r| r.node != i);
+            println!("forge: node {} lost (no answer); rescheduling its {} replicas", n.addr, before - self.replicas.len());
         }
     }
 
     fn reconcile(&mut self) {
         let now = Instant::now();
+        for (n, s) in &mut self.svcs {
+            let well = |r: &&Replica| r.service == *n && r.hash == s.hash && r.stopping.is_none() && r.health == Health::Healthy && now - r.since >= plan::STABLE;
+            if self.replicas.iter().filter(well).count() >= s.replicas as usize {
+                (s.fails, s.next_start) = (0, s.next_start.min(now));
+            }
+        }
         let desired: Vec<(String, Want)> = self
             .order
             .iter()
@@ -376,10 +420,16 @@ impl Ctl {
             .collect();
         let seen: Vec<Seen> =
             self.replicas.iter().filter(|r| r.stopping.is_none()).map(|r| Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health }).collect();
-        for a in plan::plan(&desired, &seen) {
+        // A node not heard from yet may run some of what would be started.
+        let hold = self.cut_off || self.nodes.iter().any(|n| n.state == NodeState::New);
+        for a in if hold { vec![] } else { plan::plan(&desired, &seen) } {
+            if STOP.load(Ordering::Relaxed) {
+                return;
+            }
             match a {
                 Action::Start { service, hash } => {
-                    if let Err(e) = self.start(&service, hash) {
+                    let res = if self.has_room_for_volumes(&service, hash) { self.start(&service, hash) } else { self.stop_first(&service, hash) };
+                    if let Err(e) = res {
                         eprintln!("forge: start {service}: {e:#}");
                         let s = self.svcs.get_mut(&service).unwrap();
                         s.fails += 1;
@@ -419,14 +469,66 @@ impl Ctl {
         }
     }
 
+    /// Whether one more replica may start: one with volumes only once the one it replaces is gone.
+    fn has_room_for_volumes(&self, service: &str, hash: u64) -> bool {
+        let running = self.replicas.iter().filter(|r| r.service == service).count();
+        running < self.svcs[service].replicas as usize || self.specs.get(&hash).is_none_or(|s| s.volumes.is_empty())
+    }
+
+    /// Make room for a replica with volumes: stop the oldest one of another spec, unless one is stopping already.
+    fn stop_first(&mut self, service: &str, hash: u64) -> Result<()> {
+        let mine = || self.replicas.iter().filter(|r| r.service == service);
+        let Some(old) = mine().filter(|r| r.hash != hash).min_by_key(|r| r.id).filter(|_| mine().all(|r| r.stopping.is_none())) else { return Ok(()) };
+        let (id, node) = (old.id, self.nodes[old.node].addr);
+        // Its successor's image first, or a wrong name would leave the service down: asked to start a name that is taken, the agent pulls and then answers 409.
+        let req = StartReq { name: old.name.clone(), ..self.specs.get(&hash).context("old spec gone")?.clone() };
+        if let Err(e) = self.client.call::<AgentRep>("POST", node, "/replicas", Some(&req))
+            && !e.to_string().contains("HTTP 409")
+        {
+            return Err(e);
+        }
+        let old = self.replicas.iter_mut().find(|r| r.id == id).unwrap();
+        println!("forge: stopping {} before its new version starts, as both use its volumes", old.name);
+        old.stopping = Some(Instant::now());
+        Ok(())
+    }
+
     fn start(&mut self, service: &str, hash: u64) -> Result<()> {
         let mut req = self.specs.get(&hash).context("old spec gone")?.clone();
         let taken = |n: &String| self.replicas.iter().any(|r| r.name == *n) || self.nodes.iter().any(|nd| nd.names.contains(n));
         req.name = (1..).map(|i| format!("{service}-{i}")).find(|n| !taken(n)).unwrap();
+        let vols = volumes(&req);
+        let mut only = None;
+        if !vols.is_empty() {
+            let held: Vec<Option<Option<u64>>> = self
+                .nodes
+                .iter()
+                .map(|n| n.info.as_ref().and_then(|i| i.volumes.as_ref()).map(|has| vols.iter().filter_map(|v| has.get(v).copied()).max()))
+                .collect();
+            let busy: Vec<bool> = (0..self.nodes.len()).map(|i| self.replicas.iter().any(|r| r.node == i && r.service == service)).collect();
+            let waiting = match home(&held, &busy) {
+                Err(i) => format!("node {} to say which volumes it has (it is down, or its forge is too old; take it out of the nodes file if it is gone for good)", self.nodes[i].addr),
+                Ok(Some(i)) if self.nodes[i].state != NodeState::Up => format!("node {}, which has its volumes", self.nodes[i].addr),
+                Ok(i) => {
+                    only = i;
+                    String::new()
+                }
+            };
+            let s = self.svcs.get_mut(service).unwrap();
+            if s.waiting != waiting {
+                if !waiting.is_empty() {
+                    println!("forge: {service} waits for {waiting}");
+                }
+                s.waiting = waiting;
+            }
+            if !s.waiting.is_empty() {
+                return Ok(());
+            }
+        }
         let loads: Vec<Option<Load>> = (0..self.nodes.len())
             .map(|i| {
                 let n = &self.nodes[i];
-                let info = n.info.as_ref().filter(|_| n.state == NodeState::Up)?;
+                let info = n.info.as_ref().filter(|_| n.state == NodeState::Up && only.is_none_or(|o| o == i))?;
                 let mine = self.replicas.iter().filter(|r| r.node == i && r.stopping.is_none());
                 Some(Load {
                     free_cpus: info.cpus - info.used_cpus,
@@ -436,15 +538,21 @@ impl Ctl {
                 })
             })
             .collect();
-        let i = schedule(&loads, req.cpus, req.memory_mb).with_context(|| format!("no node has room for {} cpus, {} MiB", req.cpus, req.memory_mb))?;
+        let i = schedule(&loads, req.cpus, req.memory_mb).with_context(|| {
+            let who = only.map_or("no node has room".into(), |o| format!("node {}, which has its volumes, has no room", self.nodes[o].addr));
+            format!("{who} for {} cpus, {} MiB", req.cpus, req.memory_mb)
+        })?;
         // shortcut: blocks the loop (heartbeats too) while the agent pulls a new image; pre-pull with `forge pull` on each node for big images.
         let a: AgentRep = self.client.call("POST", self.nodes[i].addr, "/replicas", Some(&req))?;
         println!("forge: {} starting on {} (pid {})", a.req.name, self.nodes[i].addr, a.pid);
         // Count it now: the next start in this pass must see it.
         let info = self.nodes[i].info.as_mut().unwrap();
         (info.used_cpus, info.used_memory_mb, info.replicas) = (info.used_cpus + req.cpus, info.used_memory_mb + req.memory_mb, info.replicas + 1);
+        if let Some(v) = &mut info.volumes {
+            v.extend(vols.into_iter().map(|v| (v, a.started)));
+        }
         self.nodes[i].names.push(req.name.clone());
-        self.replicas.push(Replica { id: self.next_id, node: i, name: req.name, service: service.into(), hash, health: Health::Starting, published: a.published, stopping: None, deleted: false });
+        self.replicas.push(Replica { id: self.next_id, node: i, name: req.name, service: service.into(), hash, health: Health::Starting, published: a.published, since: Instant::now(), stopping: None, deleted: false });
         self.next_id += 1;
         Ok(())
     }
@@ -462,27 +570,6 @@ impl Ctl {
         let res = serde_json::to_vec_pretty(&st).map_err(std::io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, dir.join("state.json")));
         if let Err(e) = res {
             eprintln!("forge: write state: {e}");
-        }
-    }
-
-    /// Stop dependents before their dependencies, each service fully before the next.
-    fn shutdown(&mut self) {
-        println!("forge: stopping project {}", self.project);
-        let mut order: Vec<String> = self.order.iter().rev().cloned().collect();
-        order.extend(self.replicas.iter().map(|r| r.service.clone()).filter(|s| !self.order.contains(s)));
-        for svc in order {
-            let start = Instant::now();
-            for r in self.replicas.iter_mut().filter(|r| r.service == svc) {
-                r.stopping.get_or_insert(start);
-                if !r.deleted {
-                    r.deleted = self.client.stop(self.nodes[r.node].addr, &self.project, &r.name).is_ok();
-                }
-            }
-            // The agents SIGKILL after GRACE; a node that stops answering drops its replicas in poll().
-            while self.replicas.iter().any(|r| r.service == svc) && start.elapsed() < GRACE + LOST_AFTER + Duration::from_secs(5) {
-                thread::sleep(Duration::from_millis(500));
-                self.poll();
-            }
         }
     }
 }
@@ -514,7 +601,8 @@ pub fn ps(file: &Path, nodes_file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Stop the controller (it stops the replicas in order), then any replica of the project still on a node.
+/// Stop the controller, then every replica of the project on the nodes: dependents before their dependencies,
+/// each service fully before the next (all at once if the file doesn't say).
 pub fn down(file: &Path, nodes_file: &Path) -> Result<()> {
     let (_, project) = project(file)?;
     let (client, addrs) = Client::new(nodes_file)?;
@@ -522,34 +610,44 @@ pub fn down(file: &Path, nodes_file: &Path) -> Result<()> {
         && alive(st.controller, "cluster")
     {
         let _ = kill(Pid::from_raw(st.controller as i32), Signal::SIGTERM);
-        wait_gone(&[(st.controller, "cluster")], Duration::from_secs(60));
+        if !wait_gone(&[(st.controller, "cluster")], Duration::from_secs(60)) {
+            bail!("the controller (pid {}) is still starting a replica, maybe pulling its image; try again when that is done", st.controller);
+        }
     }
-    let start = Instant::now();
-    let mut unreachable = vec![];
-    for addr in addrs {
-        loop {
-            match client.list(addr, &project) {
-                Ok(l) if l.is_empty() => break,
-                Ok(l) if start.elapsed() < GRACE + Duration::from_secs(10) => {
-                    for r in l.iter().filter(|r| r.health != "stopping") {
-                        let _ = client.stop(addr, &project, &r.req.name);
-                    }
-                    thread::sleep(Duration::from_millis(300));
-                }
-                Ok(l) => bail!("{} replicas of {project} on {addr} did not stop", l.len()),
-                Err(e) => {
-                    unreachable.push(format!("{addr} ({e:#})"));
-                    break;
-                }
+    let cfg = Config::load(file).ok();
+    let order = cfg.as_ref().and_then(|c| c.start_order().ok()).unwrap_or_default();
+    let turn = |r: &AgentRep| order.iter().rev().position(|s| *s == r.req.service).map_or(0, |i| i + 1);
+    let (mut now, mut start) = (0, Instant::now());
+    let mut unreachable = BTreeMap::new();
+    loop {
+        let mut left = vec![];
+        for addr in &addrs {
+            if unreachable.contains_key(addr) {
+                continue;
+            }
+            match client.list(*addr, &project) {
+                Ok(l) => left.extend(l.into_iter().map(|r| (*addr, r))),
+                Err(e) => drop(unreachable.insert(*addr, format!("{addr} ({e:#})"))),
             }
         }
+        let Some(next) = left.iter().map(|(_, r)| turn(r)).min() else { break };
+        if next != now {
+            (now, start) = (next, Instant::now());
+        }
+        if start.elapsed() > GRACE + Duration::from_secs(10) {
+            bail!("{} replicas of {project} did not stop", left.len());
+        }
+        for (addr, r) in left.iter().filter(|(_, r)| turn(r) == now && r.health != "stopping") {
+            let _ = client.stop(*addr, &project, &r.req.name);
+        }
+        thread::sleep(Duration::from_millis(300));
     }
     let dir = state_dir(&project);
     if dir.exists() {
         fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
     }
     if !unreachable.is_empty() {
-        bail!("project {project}: could not reach {}; replicas there may still run", unreachable.join(", "));
+        bail!("project {project}: could not reach {}; replicas there may still run", unreachable.into_values().collect::<Vec<_>>().join(", "));
     }
     println!("project {project}: down (named volumes are kept on each node)");
     Ok(())
@@ -561,6 +659,72 @@ mod tests {
 
     fn load(free_cpus: f64, same_service: usize, replicas: usize) -> Option<Load> {
         Some(Load { free_cpus, free_memory_mb: 1024, same_service, replicas })
+    }
+
+    /// A controller of service `db` (2 replicas of spec 7), with a node per address.
+    fn ctl(nodes: &[&str]) -> Ctl {
+        let now = Instant::now();
+        let agent = || ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(1))).build().into();
+        let node = |a: &&str| Node { addr: a.parse().unwrap(), state: NodeState::Up, silent: Duration::ZERO, info: None, names: vec![] };
+        let db = Svc { hash: 7, replicas: 1, depends_on: vec![], publish: vec![], fails: 6, next_start: now + Duration::from_secs(30), aborted: None, waiting: String::new() };
+        Ctl {
+            file: PathBuf::new(),
+            project: "p".into(),
+            client: Client { token: String::new(), fast: agent(), slow: agent() },
+            nodes: nodes.iter().map(node).collect(),
+            last_poll: now,
+            cut_off: false,
+            mtime: None,
+            order: vec!["db".into()],
+            svcs: [("db".to_string(), db)].into(),
+            specs: HashMap::new(),
+            replicas: vec![Replica { id: 1, node: 0, name: "db-1".into(), service: "db".into(), hash: 7, health: Health::Healthy, published: vec![], since: now, stopping: None, deleted: false }],
+            next_id: 2,
+            proxies: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn forgets_failures_after_a_stable_minute() {
+        let mut c = ctl(&["127.0.0.1:1"]);
+        c.reconcile();
+        assert_eq!(c.svcs["db"].fails, 6, "healthy, but not for long");
+        c.replicas[0].since = Instant::now().checked_sub(plan::STABLE).unwrap();
+        c.reconcile();
+        assert_eq!(c.svcs["db"].fails, 0);
+        assert!(c.svcs["db"].next_start <= Instant::now());
+    }
+
+    /// Nothing listens on these ports.
+    #[test]
+    fn loses_a_node_slowly_and_never_most_of_them() {
+        let mut c = ctl(&["127.0.0.1:1", "127.0.0.1:2"]);
+        // However long the pass before took, one missed poll isn't enough.
+        c.last_poll = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        c.poll();
+        assert!(c.nodes.iter().all(|n| n.silent == MISSED));
+        // All silent for long enough: the controller is cut off.
+        c.nodes.iter_mut().for_each(|n| n.silent = LOST_AFTER);
+        c.poll();
+        assert!(c.cut_off && c.nodes.iter().all(|n| n.state == NodeState::Up));
+        assert_eq!(c.replicas.len(), 1);
+        // One silent node among those known is lost, unless it is the only one.
+        c.nodes[0].silent = Duration::ZERO;
+        c.nodes[0].state = NodeState::Lost;
+        c.poll();
+        assert!(c.cut_off);
+    }
+
+    #[test]
+    fn volumes_decide_the_node() {
+        let (unknown, none, at) = (None, Some(None), |t| Some(Some(t)));
+        assert_eq!(home(&[none, none], &[false; 2]), Ok(None), "new service: anywhere");
+        assert_eq!(home(&[none, at(5)], &[false; 2]), Ok(Some(1)));
+        assert_eq!(home(&[at(9), at(5)], &[false; 2]), Ok(Some(0)), "the copy used last");
+        assert_eq!(home(&[at(9), at(5)], &[true, false]), Ok(Some(1)), "each replica has its own");
+        assert_eq!(home(&[at(9), none], &[true, false]), Ok(None), "one replica more than copies");
+        assert_eq!(home(&[none, unknown], &[false; 2]), Err(1), "it may have the data");
+        assert_eq!(home(&[at(0), unknown], &[false; 2]), Ok(Some(0)));
     }
 
     #[test]
