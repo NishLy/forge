@@ -353,7 +353,7 @@ fn fit(mut answer: Vec<u8>, room: usize) -> Vec<u8> {
 }
 
 /// The ports in a /proc/net/tcp that listen for this VM's host. Those that programs let the kernel choose, as forge
-/// does between its own processes, are not for it.
+/// does between its own processes, are not for it. Nor is 53, where the agent answers DNS.
 fn listening(table: &str) -> Vec<u16> {
     let mut ports: Vec<u16> = table
         .lines()
@@ -362,7 +362,7 @@ fn listening(table: &str) -> Vec<u16> {
             let mut f = l.split_whitespace().skip(1);
             let (ip, port) = f.next()?.split_once(':')?;
             let port = u16::from_str_radix(port, 16).ok()?;
-            (f.nth(1)? == "0A" && (ip == "00000000" || ip == "0100007F" && port < 32768)).then_some(port)
+            (f.nth(1)? == "0A" && port != 53 && (ip == "00000000" || ip == "0100007F" && port < 32768)).then_some(port)
         })
         .collect();
     ports.sort();
@@ -469,6 +469,7 @@ mod tests {
    2: 0100007F:8825 00000000:0000 0A 00000000:00000000
    3: 0100007F:1F91 0100007F:8825 01 00000000:00000000
    4: 0100580A:0035 00000000:0000 0A 00000000:00000000
+   5: 00000000:0035 00000000:0000 0A 00000000:00000000
 ";
         assert_eq!(super::listening(table), [5000, 8080]);
     }

@@ -16,6 +16,9 @@ mod windows;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod engine;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ports;
 #[cfg(windows)]
 mod vm;
 #[cfg(windows)]

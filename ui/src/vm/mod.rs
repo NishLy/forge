@@ -7,10 +7,9 @@ mod hcs;
 mod link;
 mod p9;
 
-use crate::{engine, wsl::ID};
+use crate::{engine, ports, wsl::ID};
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::HashMap,
     env,
     fs::{self, File},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
@@ -196,6 +195,7 @@ fn start(request: serde_json::Value) -> Result<TcpStream> {
 /// Runs the Linux forge in the VM with these arguments; its exit code.
 pub fn run(args: Vec<String>, cwd: String) -> Result<i32> {
     let vars: Vec<_> = ["TERM", "FORGE_REMOTE_TOKEN"].iter().filter_map(|k| Some((k, env::var(k).ok()?))).collect();
+    let command = args.first().cloned().unwrap_or_default();
     let console = Console::new();
     let size = console.as_ref().map(|_| Console::size());
     let conn = start(serde_json::json!({ "do": "run", "args": args, "cwd": cwd, "env": vars, "tty": size }))?;
@@ -246,6 +246,29 @@ pub fn run(args: Vec<String>, cwd: String) -> Result<i32> {
         });
     }
 
+    // The holder finds out that a port is taken; who started the container must know. `run` is only told of new ones.
+    let dir = dir()?;
+    let told = Arc::new(Mutex::new(if command == "run" { taken_ports(&dir) } else { vec![] }));
+    let tell = move || {
+        let mut told = told.lock().unwrap();
+        for t in taken_ports(&dir) {
+            if !told.contains(&t) {
+                eprint!("forge: {t}{}", if tty { "\r\n" } else { "\n" });
+                told.push(t);
+            }
+        }
+    };
+    let tells = matches!(&*command, "run" | "up" | "dev" | "ps");
+    if tells {
+        let tell = tell.clone();
+        thread::spawn(move || {
+            loop {
+                tell();
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
+
     // Not std's: in a console those refuse what isn't UTF-8.
     let std_file = |h| ManuallyDrop::new(unsafe { File::from_raw_handle(GetStdHandle(h)) });
     let (mut out, mut err) = (std_file(STD_OUTPUT_HANDLE), std_file(STD_ERROR_HANDLE));
@@ -255,7 +278,15 @@ pub fn run(args: Vec<String>, cwd: String) -> Result<i32> {
         match kind {
             1 => out.write_all(&data)?,
             2 => err.write_all(&data)?,
-            3 => return Ok(i32::from_le_bytes(data.try_into().ok().context("odd exit code")?)),
+            3 => {
+                if command == "up" {
+                    thread::sleep(Duration::from_millis(600)); // the VM looks at its ports four times a second
+                }
+                if tells {
+                    tell();
+                }
+                return Ok(i32::from_le_bytes(data.try_into().ok().context("odd exit code")?));
+            }
             _ => {}
         }
     }
@@ -327,6 +358,7 @@ fn hold_vm() -> Result<()> {
     if !wait(Duration::from_secs(5), || running.try_lock().is_ok()) {
         bail!("the VM already runs");
     }
+    let _ = fs::remove_file(dir.join("ports"));
     fs::write(dir.join("kernel"), KERNEL)?;
     fs::write(dir.join("initrd"), INITRD)?;
     let pipe = format!(r"\\.\pipe\forge-vm-{}", std::process::id());
@@ -387,8 +419,9 @@ fn hold_vm() -> Result<()> {
             println!("no {letter}: in the VM ({status})");
         }
     }
+    let folder = dir.clone();
     thread::spawn(move || {
-        if let Err(e) = forward_ports(id) {
+        if let Err(e) = forward_ports(id, &folder) {
             println!("ports: {e}");
         }
     });
@@ -400,39 +433,42 @@ fn hold_vm() -> Result<()> {
     Ok(())
 }
 
-/// Makes the ports that listen in the VM reachable on this PC's localhost, as WSL does.
-fn forward_ports(vm: GUID) -> io::Result<()> {
-    let mut open: HashMap<u16, Arc<AtomicBool>> = HashMap::new();
-    for line in BufReader::new(connect(&vm, serde_json::json!({ "do": "ports" }))?).lines() {
-        let ports: Vec<u16> = serde_json::from_str(&line?)?;
-        open.retain(|port, stop| {
-            let keep = ports.contains(port);
-            if !keep {
-                stop.store(true, SeqCst);
-                for ip in ["127.0.0.1", "::1"] {
-                    let _ = TcpStream::connect((ip, *port)); // wakes its accept
-                }
-            }
-            keep
-        });
-        for port in ports {
-            if open.contains_key(&port) {
-                continue;
-            }
+/// Makes the ports that listen in the VM reachable on this PC's localhost, as WSL does. Those that this PC has no room
+/// for are in the file `ports`, for the commands to tell.
+fn forward_ports(vm: GUID, dir: &std::path::Path) -> io::Result<()> {
+    let lines = BufReader::new(connect(&vm, serde_json::json!({ "do": "ports" }))?).lines();
+    let (tx, changes) = mpsc::channel();
+    thread::spawn(move || lines.for_each(|line| drop(tx.send(line.and_then(|l| Ok(serde_json::from_str::<Vec<u16>>(&l)?))))));
+    let (mut open, mut wanted, mut told) = (ports::Open::<Arc<AtomicBool>>::new(), vec![], Vec::<String>::new());
+    loop {
+        match changes.recv_timeout(Duration::from_secs(2)) {
+            Ok(ports) => wanted = ports?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {} // a taken port may be free now
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        let close = |port, ip: &str, stop: Arc<AtomicBool>| {
+            stop.store(true, SeqCst);
+            let _ = TcpStream::connect((ip, port)); // wakes its accept
+        };
+        let taken = ports::sync(&mut open, &wanted, close, |port, ip| {
+            let listener = TcpListener::bind((ip, port))?;
             let stop = Arc::new(AtomicBool::new(false));
-            for ip in ["127.0.0.1", "::1"] {
-                match TcpListener::bind((ip, port)) {
-                    Ok(l) => {
-                        let stop = stop.clone();
-                        thread::spawn(move || forward(l, port, vm, &stop));
-                    }
-                    Err(e) => println!("port {port} on {ip}: {e}"),
-                }
-            }
-            open.insert(port, stop);
+            let stopped = stop.clone();
+            thread::spawn(move || forward(listener, port, vm, &stopped));
+            Ok(stop)
+        });
+        if taken != told {
+            taken.iter().filter(|t| !told.contains(t)).for_each(|t| println!("{t}"));
+            fs::write(dir.join("ports.new"), taken.join("\n"))?; // readers must see all of it
+            fs::rename(dir.join("ports.new"), dir.join("ports"))?;
+            told = taken;
         }
     }
-    Ok(())
+}
+
+/// The lines about ports that this PC has no room for.
+fn taken_ports(dir: &std::path::Path) -> Vec<String> {
+    fs::read_to_string(dir.join("ports")).unwrap_or_default().lines().map(Into::into).collect()
 }
 
 fn forward(listener: TcpListener, port: u16, vm: GUID, stop: &AtomicBool) {

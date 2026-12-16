@@ -59,7 +59,8 @@ The VM is `Vmmem` in Task Manager. It takes memory as it needs it, up to half of
 restart Windows. forge sets up its own distro, `forge-engine`; `wsl --unregister forge-engine` deletes it with its
 images and volumes.
 
-Published ports are on this PC's `localhost` only. Not working on Windows:
+Published ports are on this PC's `localhost` only. When another program has a port already, the forge VM can't use it:
+`up`, `dev`, `run` and `ps` say so, and forge takes the port as soon as it is free. Not working on Windows:
 
 - `build --remote-cache` and `--remote-exec` without a Dockerfile.
 - `run -p` and `--net` for Windows programs, and `run` of a folder that holds a Linux root filesystem.
