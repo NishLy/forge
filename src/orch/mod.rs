@@ -138,20 +138,28 @@ fn alive(pid: u32, marker: &str) -> bool {
     fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == marker.as_bytes()))
 }
 
-/// `name:/ctr[:ro]` -> the volume name and the rest; a host path (anything with a slash, `.` or `..`) -> None.
 /// The `-v` argument for a services-file volume: a named volume becomes the project's volume dir
 /// (created on first use, kept across runs); anything else passes through.
 pub fn volume_arg(project: &str, v: &str) -> Result<String> {
-    Ok(match named_volume(v)? {
-        Some((vol, rest)) => {
-            let host = volumes_dir(project).join(vol);
+    Ok(match resolve_volume(project, v)? {
+        Some((host, arg)) => {
             fs::create_dir_all(&host).with_context(|| format!("volume {}", host.display()))?;
-            format!("{}:{rest}", host.display())
+            arg
         }
         None => v.to_string(),
     })
 }
 
+/// A named volume's host directory, which may not exist yet, and its `-v` argument.
+pub fn resolve_volume(project: &str, v: &str) -> Result<Option<(PathBuf, String)>> {
+    Ok(named_volume(v)?.map(|(vol, rest)| {
+        let host = volumes_dir(project).join(vol);
+        let arg = format!("{}:{rest}", host.display());
+        (host, arg)
+    }))
+}
+
+/// `name:/ctr[:ro]` -> the volume name and the rest; a host path (anything with a slash, `.` or `..`) -> None.
 pub fn named_volume(v: &str) -> Result<Option<(&str, &str)>> {
     let Some((src, rest)) = v.split_once(':') else { return Ok(None) };
     if src.contains('/') || src == "." || src == ".." {
