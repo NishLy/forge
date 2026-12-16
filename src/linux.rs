@@ -281,6 +281,7 @@ fn wait_for(child: Pid) -> Result<i32> {
 }
 
 fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
+    close_inherited()?;
     // Container dies with forge: killing PID 1 tears down the whole pid namespace.
     nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).context("pdeathsig")?;
     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
@@ -303,6 +304,15 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
     let proc_dir = ctr_path(&root, "/proc", true)?;
     mount(Some("proc"), &proc_dir, Some("proc"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, None::<&str>)
         .context("mount /proc")?;
+    // Real root is also root in the container, and these files ask for no more than that.
+    if fs::read_to_string("/proc/self/uid_map")?.split_whitespace().take(2).eq(["0", "0"]) {
+        for name in ["bus", "fs", "irq", "sys", "sysrq-trigger"] {
+            let p = proc_dir.join(name);
+            if p.exists() {
+                mount_volume(&p, &p, true).with_context(|| format!("read-only /proc/{name}"))?;
+            }
+        }
+    }
 
     // Best effort: the kernel refuses it where forge itself runs in a container, and few programs need it (mongod does).
     let _ = mount(Some("sysfs"), &ctr_path(&root, "/sys", true)?, Some("sysfs"), MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, None::<&str>);
@@ -310,11 +320,7 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
 
     for v in &spec.volumes {
         let target = ctr_path(&root, &v.ctr, v.host.is_dir())?;
-        mount(Some(&v.host), &target, None::<&str>, MsFlags::MS_BIND | MsFlags::MS_REC, None::<&str>)
-            .with_context(|| format!("volume {} -> {}", v.host.display(), v.ctr))?;
-        if v.ro {
-            remount_ro(&target).with_context(|| format!("read-only volume {}", v.ctr))?;
-        }
+        mount_volume(&v.host, &target, v.ro).with_context(|| format!("volume {} -> {}", v.host.display(), v.ctr))?;
     }
 
     // pivot_root(".", ".") stacks the old root under the new one; detaching "." then drops it.
@@ -490,6 +496,34 @@ fn ctr_path(root: &Path, ctr: &str, dir: bool) -> Result<PathBuf> {
         }
     }
     Ok(p)
+}
+
+/// Bind `host` with all that is mounted under it, all of it read-only if `ro`.
+fn mount_volume(host: &Path, target: &Path, ro: bool) -> Result<()> {
+    let bind = |flags| mount(Some(host), target, None::<&str>, MsFlags::MS_BIND | flags, None::<&str>);
+    bind(MsFlags::MS_REC)?;
+    if !ro {
+        return Ok(());
+    }
+    let path = CString::new(target.as_os_str().as_encoded_bytes())?;
+    let attr = [libc::MOUNT_ATTR_RDONLY, 0, 0, 0]; // struct mount_attr: set, clear, propagation, userns
+    let r = unsafe { libc::syscall(libc::SYS_mount_setattr, libc::AT_FDCWD, path.as_ptr(), libc::AT_RECURSIVE, &attr, size_of_val(&attr)) };
+    match nix::errno::Errno::result(r) {
+        // Linux before 5.12: a remount reaches only the top mount, so leave the others out. The kernel refuses that if it would uncover what they hide.
+        Err(nix::errno::Errno::ENOSYS) => {
+            umount2(target, MntFlags::MNT_DETACH)?;
+            bind(MsFlags::empty()).context("read-only with other mounts under it needs Linux 5.12+")?;
+            remount_ro(target)
+        }
+        r => Ok(r.map(drop).context("make it read-only")?),
+    }
+}
+
+/// Close every descriptor above stderr. Ours close on exec, but one that our caller left open is a way out of the container.
+/// Async-signal-safe.
+pub fn close_inherited() -> Result<()> {
+    let r = unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) };
+    nix::errno::Errno::result(r).map(drop).context("close inherited files (needs Linux 5.9+)")
 }
 
 /// In a user namespace a bind remount must keep the flags the kernel locked on the source mount.

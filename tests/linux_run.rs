@@ -55,3 +55,32 @@ fn host_environment_stays_outside() {
     let Some((ok, out)) = sh(&["-e", "MINE=1"], "! cat /proc/*/environ | grep HOST_SECRET && [ $MINE = 1 ]") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
     assert!(ok, "{out}");
 }
+
+#[test]
+fn read_only_volumes_cover_the_mounts_under_them() {
+    // /dev is never one mount: /dev/shm is its own, and we may write there.
+    let name = format!("forge-ro-{}", std::process::id());
+    let script = format!("[ -d /h/shm ] && ! touch /h/shm/{name} && ! touch /h/{name}");
+    let Some((ok, out)) = sh(&["-v", "/dev:/h:ro"], &script) else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    let leaked = std::fs::remove_file(format!("/dev/shm/{name}")).is_ok();
+    assert!(ok && !leaked, "{out}");
+}
+
+#[test]
+fn inherited_files_stay_outside() {
+    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    // PID 1's matter too: the container's root may open them.
+    let script = "! ls /proc/self/fd/7/ && ! ls /proc/1/fd/7/ && echo kept >&2";
+    let out = Command::new("sh").args(["-c", "exec 7</; exec \"$0\" run \"$1\" -- /bin/sh -c \"$2\"", env!("CARGO_BIN_EXE_forge"), &root, script]).output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("kept"), "{out:?}");
+}
+
+#[test]
+fn real_root_cannot_write_kernel_settings() {
+    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    // Run by root of a user namespace, forge maps uid 0 to 0, as it does for the real root.
+    let script = "! echo 1 > /proc/sys/net/ipv4/ip_forward && grep -q ' /proc/sysrq-trigger .*[ ,]ro,' /proc/mounts";
+    let forge = env!("CARGO_BIN_EXE_forge");
+    let out = Command::new(forge).args(["unshare", "--", forge, "run", &root, "--", "/bin/sh", "-c", script]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}

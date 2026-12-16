@@ -427,11 +427,14 @@ fn apply_layer(rootfs: &Path, blob: &mut File, gzip: bool, owners: bool) -> Resu
             }
         entry.set_preserve_mtime(true);
         entry.set_preserve_permissions(true); // setuid bits (su, ping) only mean anything inside the userns
-        entry.unpack_in(&root)?; // refuses `..` and paths escaping through symlinks
+        // Refuses `..` and paths escaping through symlinks.
+        if !entry.unpack_in(&root)? {
+            bail!("unsafe path in layer: {}", path.display());
+        }
         if kind.is_dir() {
             // Keep dirs writable for us, or later layers can't write into e.g. a 0555 dir.
             use std::os::unix::fs::PermissionsExt;
-            let p = root.join(&path);
+            let p = root.join(path.strip_prefix("/").unwrap_or(&path)); // `/etc` is the image's, as for unpack_in
             if let Ok(m) = p.symlink_metadata().map(|m| m.permissions().mode()) {
                 fs::set_permissions(&p, fs::Permissions::from_mode(m | 0o700))?;
             }
@@ -442,6 +445,7 @@ fn apply_layer(rootfs: &Path, blob: &mut File, gzip: bool, owners: bool) -> Resu
 
 /// The real dir for `rel` if it exists and resolves inside root (no `..`, no symlink escape).
 fn safe_dir(root: &Path, rel: &Path) -> Result<Option<PathBuf>> {
+    let rel = rel.strip_prefix("/").unwrap_or(rel);
     if rel.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
         bail!("unsafe path in layer: {}", rel.display());
     }
@@ -554,6 +558,48 @@ mod tests {
         let mut l3 = layer(&blobs, |b| file(b, "link/.wh.layer0.tar", b""));
         assert!(apply_layer(&root, &mut l3, false, false).is_err());
         assert!(blobs.join("layer0.tar").exists());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// A directory entry under exactly this name: `Builder` would refuse or clean it.
+    fn raw_dir(b: &mut tar::Builder<File>, name: &str, mode: u32) {
+        let mut h = tar::Header::new_gnu();
+        h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(mode);
+        h.set_cksum();
+        b.append(&h, io::empty()).unwrap();
+    }
+
+    #[test]
+    fn directory_entries_stay_inside_the_rootfs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("forge-test-dirs-{}", std::process::id()));
+        let (root, blobs, victim) = (tmp.join("root"), tmp.join("blobs"), tmp.join("victim"));
+        for d in [&root, &blobs, &victim] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o500)).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        std::os::unix::fs::symlink(&victim, root.join("x")).unwrap();
+        for name in ["../root/x", "../victim", "x"] {
+            let mut l = layer(&blobs, |b| raw_dir(b, name, 0o755));
+            assert!(apply_layer(&root, &mut l, false, false).is_err(), "{name}");
+            assert_eq!(mode(&victim), 0o500, "{name}");
+        }
+
+        // Absolute names are the image's own; `victim` exists on the host under the same one.
+        let abs = victim.display().to_string();
+        let mut l = layer(&blobs, |b| {
+            raw_dir(b, "./", 0o755);
+            raw_dir(b, "/etc", 0o555);
+            raw_dir(b, &abs, 0o555);
+        });
+        apply_layer(&root, &mut l, false, false).unwrap();
+        assert_eq!((mode(&root.join("etc")), mode(&victim)), (0o755, 0o500));
+        assert_eq!(mode(&root.join(abs.trim_start_matches('/'))), 0o755);
         fs::remove_dir_all(tmp).unwrap();
     }
 
