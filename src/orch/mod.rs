@@ -22,7 +22,9 @@ use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -121,6 +123,96 @@ pub fn project(file: &Path) -> Result<(PathBuf, String)> {
     Ok((dir, name.unwrap_or_else(|| "root".into())))
 }
 
+/// The same, for a command that touches the project: fails if the name is taken by another directory.
+pub fn own_project(file: &Path) -> Result<(PathBuf, String)> {
+    let (dir, project) = project(file)?;
+    let running = File::open(owner_file(&project)).is_ok_and(|f| f.try_lock().is_err());
+    check_owner(&dir, &project, running)?;
+    Ok((dir, project))
+}
+
+/// The project's directory, then the pid of the process that locked the file. It is locked while the project is up
+/// or starting, and stays when the project is down, as its volumes do.
+fn owner_file(project: &str) -> PathBuf {
+    data_dir().join("projects").join(project)
+}
+
+fn owner(project: &str) -> Option<PathBuf> {
+    let text = fs::read(owner_file(project)).unwrap_or_default();
+    let dir = text.split(|b| *b == b'\n').next().filter(|l| !l.is_empty()).map(|l| PathBuf::from(std::ffi::OsString::from_vec(l.to_vec())));
+    // A project that an older forge started has no such file.
+    dir.or_else(|| Some(self::project(&read_state(project)?.file).ok()?.0))
+}
+
+fn has_volumes(project: &str) -> bool {
+    fs::read_dir(volumes_dir(project)).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// Nobody owns a name that has neither a running project, state nor volumes.
+fn check_owner(dir: &Path, project: &str, running: bool) -> Result<()> {
+    match owner(project).filter(|o| o != dir) {
+        Some(o) if running || state_dir(project).join("state.json").exists() || has_volumes(project) => {
+            let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+            let file = owner_file(project);
+            bail!(
+                "project {project} belongs to {}, not to {}, and a project's name is its directory's. Rename one of the two; \
+                 or, if you moved the directory, hand the project and its volumes over with:\n  mkdir -p {} && echo {} > {}",
+                o.display(),
+                dir.display(),
+                quote(file.parent().unwrap()),
+                quote(dir),
+                quote(&file)
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Record whose volumes these are, unless that is known. For `forge dev`, which doesn't lock the project.
+pub fn claim(dir: &Path, project: &str) -> Result<()> {
+    if owner(project).is_none() {
+        fs::create_dir_all(owner_file(project).parent().unwrap())?;
+        fs::write(owner_file(project), [dir.as_os_str().as_bytes(), b"\n"].concat())?;
+    }
+    Ok(())
+}
+
+/// The lock on a project, or the pid of who has it. Dropping the file, or the end of the process, releases it.
+fn try_lock(project: &str) -> Result<std::result::Result<File, Option<u32>>> {
+    let path = owner_file(project);
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut f = File::options().read(true).write(true).create(true).truncate(false).open(&path).with_context(|| format!("open {}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Ok(f)),
+        Err(fs::TryLockError::WouldBlock) => {
+            let mut text = vec![];
+            f.read_to_end(&mut text)?;
+            let pid = String::from_utf8_lossy(&text).lines().nth(1).and_then(|l| l.parse().ok());
+            Ok(Err(pid.filter(|p| alive(*p, "up"))))
+        }
+        Err(e) => Err(e).with_context(|| format!("lock {}", path.display())),
+    }
+}
+
+/// Become the one controller (or keeper) of a project. Hold the file for as long as that lasts.
+fn lock(dir: &Path, project: &str) -> Result<File> {
+    let start = Instant::now();
+    let mut f = loop {
+        match try_lock(project)? {
+            Ok(f) => break f,
+            Err(Some(pid)) => bail!("project {project} is already up or starting (pid {pid})"),
+            // A probe that a killed controller forked, or a command that looks, has it for a moment.
+            Err(None) if start.elapsed() > Duration::from_secs(3) => bail!("project {project} is already up or starting"),
+            Err(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    check_owner(dir, project, false)?;
+    f.set_len(0)?;
+    f.rewind()?;
+    f.write_all(&[dir.as_os_str().as_bytes(), format!("\n{}\n", std::process::id()).as_bytes()].concat())?;
+    Ok(f)
+}
+
 pub fn state_dir(project: &str) -> PathBuf {
     data_dir().join("orch").join(project)
 }
@@ -164,7 +256,7 @@ pub fn named_volume(v: &str) -> Result<Option<(&str, &str)>> {
 }
 
 pub fn ps(file: &Path) -> Result<()> {
-    let (_, project) = project(file)?;
+    let (_, project) = own_project(file)?;
     let Some(st) = read_state(&project) else {
         println!("project {project}: not running");
         return Ok(());
@@ -230,16 +322,40 @@ fn project_json(project: &str, st: &State) -> serde_json::Value {
 }
 
 pub fn down(file: &Path, volumes: bool) -> Result<()> {
-    let (_, project) = project(file)?;
-    if let Some(st) = read_state(&project) {
-        // The controller stops its replicas in reverse dependency order; then catch anything it left. Its keeper
-        // passes the signal on, and starts no new one.
-        let run: Vec<(u32, &str)> = st.keeper.iter().chain([&st.controller]).map(|p| (*p, "up")).filter(|(p, n)| alive(*p, n)).collect();
-        if let Some((first, _)) = run.first() {
-            let _ = kill(Pid::from_raw(*first as i32), Signal::SIGTERM);
+    let (_, project) = own_project(file)?;
+    if volumes && has_volumes(&project) && owner(&project).is_none() {
+        bail!("cannot tell which directory the volumes of project {project} belong to; run `forge up` here once to make them this one's");
+    }
+    let (st, holder) = (read_state(&project), try_lock(&project)?.err().flatten());
+    // The controller stops its replicas in reverse dependency order; then catch anything it left. Its keeper
+    // passes the signal on, and starts no new one.
+    let run: Vec<(u32, &str)> = holder.into_iter().chain(st.iter().flat_map(|st| st.keeper.into_iter().chain([st.controller]))).map(|p| (p, "up")).filter(|(p, n)| alive(*p, n)).collect();
+    if let Some((first, _)) = run.first() {
+        let _ = kill(Pid::from_raw(*first as i32), Signal::SIGTERM);
+        if st.is_some() {
             wait_gone(&run, Duration::from_secs(60));
         }
-        stop_left(&st);
+    }
+    if let Some(st) = &st {
+        stop_left(st);
+    }
+    // Without the lock a controller that is still starting would go on after us. Nobody starts one until we have cleaned up.
+    let start = Instant::now();
+    let mut told = false;
+    let _lock = loop {
+        let pid = match try_lock(&project)? {
+            Ok(f) => break f,
+            Err(pid) => pid,
+        };
+        if !told && start.elapsed() > Duration::from_secs(2) {
+            let pid = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+            eprintln!("forge: waiting for the controller of project {project}{pid}: it stops once the build or pull it is doing ends");
+            told = true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(st) = read_state(&project) {
+        stop_left(&st); // a controller that started meanwhile and died
     }
     let dir = state_dir(&project);
     if dir.exists() {
@@ -303,6 +419,29 @@ mod tests {
         assert_eq!(nv("plain"), None);
         assert!(super::named_volume(":/x").is_err());
         assert!(super::named_volume("a b:/x").is_err());
+    }
+
+    /// `forge down` there would otherwise stop this one's containers, or delete its volumes.
+    #[test]
+    fn a_name_belongs_to_one_directory() {
+        use super::*;
+        let project = format!("forge-test-owner-{}", std::process::id());
+        let (a, b) = (Path::new("/a/app"), Path::new("/it's/app"));
+        let held = lock(a, &project).unwrap();
+        assert!(lock(a, &project).unwrap_err().to_string().contains("already up"));
+        assert!(check_owner(a, &project, true).is_ok());
+        let err = check_owner(b, &project, true).unwrap_err().to_string();
+        assert!(err.contains("/a/app") && err.contains(r"'/it'\''s/app' > "), "{err}");
+        drop(held);
+        assert!(check_owner(b, &project, false).is_ok(), "nothing left of it");
+        fs::create_dir_all(volumes_dir(&project).join("data")).unwrap();
+        assert!(lock(b, &project).is_err());
+        claim(b, &project).unwrap();
+        assert_eq!(owner(&project).unwrap(), a, "dev takes nothing over");
+        fs::remove_dir_all(volumes_dir(&project)).unwrap();
+        drop(lock(b, &project).unwrap());
+        assert_eq!(owner(&project).unwrap(), b);
+        fs::remove_file(owner_file(&project)).unwrap();
     }
 
     #[test]

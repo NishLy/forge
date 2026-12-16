@@ -22,7 +22,7 @@ pub(super) fn names(dir: &Path) -> Vec<String> {
 
 /// `forge run` pid of a live replica.
 pub fn replica_pid(file: &Path, name: &str) -> Result<u32> {
-    let (_, project) = super::project(file)?;
+    let (_, project) = super::own_project(file)?;
     let st = read_state(&project).with_context(|| format!("project {project} is not running"))?;
     let r = st.replicas.iter().find(|r| r.name == name && alive(r.pid, &r.name));
     r.map(|r| r.pid).with_context(|| format!("{name} is not running in project {project}"))

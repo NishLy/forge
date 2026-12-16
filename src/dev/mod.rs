@@ -57,7 +57,8 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
     }
     let base = std::fs::canonicalize(file)?.parent().context("forge.toml has no parent dir")?.to_path_buf();
     let order = cfg.start_order()?;
-    let project = crate::orch::project(file)?.1;
+    let (dir, project) = crate::orch::project(file)?;
+    crate::orch::claim(&dir, &project)?;
     let policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), crate::orch::Policy::of(s)?))).collect::<Result<_>>()?;
     let net = crate::orch::Net::start(&project, "dev")?;
     let mut dev = Dev {

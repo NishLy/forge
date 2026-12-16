@@ -97,6 +97,50 @@ kill -9 "$(field controller)"; "$FORGE" down > /dev/null
 sleep 1.5
 check "down right after a kill leaves nothing" nothing_left
 
+# A start that takes a while: a second `up` and a `down` in the middle of it.
+name=slow$$
+mkdir -p "$work/a/$name/img" "$work/b/$name"
+cat > "$work/a/$name/forge.toml" <<T
+[services.$name]
+build = "img"
+cmd = ["sleep", "infinity"]
+volumes = ["data:/data"]
+T
+cp -r "$work/a/$name/." "$work/b/$name/"
+build() { printf 'FROM alpine\nRUN sleep 6 && echo %s\n' "$1-$name" > "$work/a/$name/img/Dockerfile"; }
+a() { "$FORGE" "$@" -f "$work/a/$name/forge.toml"; }
+b() { "$FORGE" "$@" -f "$work/b/$name/forge.toml"; }
+# Each project that runs it has its own network.
+copies() { [ "$(pgrep -fa "forge run --name $name-1 " | grep -o -- '--net [0-9]*' | sort -u | wc -l)" = "$1" ]; }
+controllers() { [ "$(pgrep -fc "forge up .*/$name/forge.toml")" = "$1" ]; }
+refused() { local out; out=$("$@" 2>&1) && return 1; grep -qF "$work/a/$name" <<< "$out" && grep -qF "$work/b/$name" <<< "$out"; }
+
+build 1
+a up -d > first 2>&1 & first=$!
+sleep 2
+check "a second up -d during the start is refused" bash -c "! '$FORGE' up -d -f '$work/a/$name/forge.toml' > second 2>&1 && grep -q 'already up or starting' second"
+check "... and the first one works" wait $first
+check "... with one copy" eval 'until_ 20 copies 1; sleep 2; copies 1 && controllers 2' # the keeper and its controller
+
+for c in up down ps logs enable; do check "$c from another directory of that name is refused" refused b $c; done
+check "... scale too" refused "$FORGE" scale -f "$work/b/$name/forge.toml" "$name" 2
+check "... restart too" refused "$FORGE" restart -f "$work/b/$name/forge.toml" "$name-1"
+check "... and the project still runs" copies 1
+a down > /dev/null
+check "another directory can't delete its volumes once it is down" refused b down --volumes
+check "... which are there" test -d "${state%/orch/*}/volumes/$name/data"
+
+build 2
+a up -d > first 2>&1 & first=$!
+sleep 2
+a down > /dev/null 2>&1
+check "down during the start stops it" eval 'controllers 0 && copies 0'
+sleep 8
+check "... for good" eval 'controllers 0 && copies 0'
+wait $first
+a down --volumes > /dev/null
+check "a name without a project or volumes is free" eval 'b down > /dev/null'
+
 echo
 [ "$fails" = 0 ] && echo "ALL PASSED" || echo "$fails FAILED"
 exit "$fails"

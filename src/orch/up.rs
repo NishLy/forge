@@ -8,7 +8,7 @@ use super::manage::{read_scale, restart_marker, scale_file};
 use super::plan::{self, Action, Health, Seen, Want};
 use super::check::Runs;
 use super::keep::Kept;
-use super::{CRASH_LOOP, Failing, Member, Net, Own, Policy, ReplicaState, State, alive, net_addr, project, read_state, state_dir, stop_left, volume_arg};
+use super::{CRASH_LOOP, Failing, Member, Net, Own, Policy, ReplicaState, State, alive, lock, net_addr, own_project, read_state, state_dir, stop_left, volume_arg};
 use crate::config::{Autoscale, Config, Service};
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -164,8 +164,15 @@ struct Ctl {
 }
 
 pub fn up(file: &Path) -> Result<()> {
-    let (dir, project) = project(file)?;
+    let (dir, project) = own_project(file)?;
     let mut kept = Kept::take();
+    for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        unsafe { signal(sig, SigHandler::Handler(on_stop)) }?; // first, so that a stop during the start leaves no network behind
+    }
+    let _lock = match kept.get("lock") {
+        Some(l) => l.into(),
+        None => lock(&dir, &project)?,
+    };
     let mut old = read_state(&project);
     if let Some(st) = old.as_ref().filter(|st| alive(st.controller, "up")) {
         bail!("project {project} is already up (controller pid {})", st.controller);
@@ -190,9 +197,6 @@ pub fn up(file: &Path) -> Result<()> {
         let mut b = [0u8; 16];
         while wake_r.read(&mut b).is_ok_and(|n| n > 0) && wake_tx.send(Event::Stop).is_ok() {}
     });
-    for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
-        unsafe { signal(sig, SigHandler::Handler(on_stop)) }?;
-    }
     let mut c = Ctl {
         file: std::path::absolute(file)?,
         dir,
@@ -378,6 +382,9 @@ impl Ctl {
         let now = Instant::now();
         let mut svcs = BTreeMap::new();
         for (name, s) in &cfg.services {
+            if STOP.load(Ordering::Relaxed) {
+                bail!("stopped");
+            }
             let spec = self.spec(name, s)?;
             if !self.dir.join(&spec.target).is_dir() {
                 // shortcut: pulls block the loop (and fork from a multithreaded process; only this thread prints), pre-pull with `forge pull` for big images.

@@ -182,4 +182,7 @@ Either add a rule, or check that the container resolved the name itself: a rule 
 does not cover an IP the app got some other way.
 
 **Stale state.** `project X is already up` means a controller is running: see `forge ps`, and use
-`forge down -f FILE` to stop it.
+`forge down -f FILE` to stop it. While the controller still pulls or builds, `down` waits for that to end.
+
+**`project X belongs to DIR`.** A project is named after its directory, so only one directory of a name can have a
+project or volumes. Rename one of them, or, if you moved it, run the command in the error.

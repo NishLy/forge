@@ -1,7 +1,7 @@
 //! Changing a running project (scale, restart) and single-image projects made by `forge create`.
 
 use super::check::Runs;
-use super::{alive, named_volume, project, read_state, state_dir, wait_gone};
+use super::{alive, named_volume, own_project, read_state, state_dir, wait_gone};
 use crate::config::Config;
 use crate::image::data_dir;
 use anyhow::{Context, Result, bail};
@@ -25,7 +25,7 @@ pub fn read_scale(project: &str) -> BTreeMap<String, (u32, u64)> {
 /// Run `n` replicas of a service until the project stops, whatever its file says; 0 stops the service. One with
 /// `autoscale` goes on from `n`, within its limits.
 pub fn scale(file: &Path, service: &str, n: u32) -> Result<()> {
-    let (_, project) = project(file)?;
+    let (_, project) = own_project(file)?;
     let st = read_state(&project).filter(|s| alive(s.controller, "up")).with_context(|| format!("project {project} is not running"))?;
     if !st.desired.contains_key(service) {
         bail!("project {project} has no service {service}");
@@ -47,7 +47,7 @@ pub fn restart_marker(project: &str, name: &str) -> PathBuf {
 /// Stop one replica; its controller starts a new one.
 pub fn restart(file: &Path, name: &str) -> Result<()> {
     let pid = super::inspect::replica_pid(file, name)?;
-    let (_, project) = project(file)?;
+    let (_, project) = own_project(file)?;
     if !read_state(&project).is_some_and(|s| alive(s.controller, "up")) {
         bail!("project {project} has no controller to start {name} again");
     }
@@ -88,6 +88,7 @@ pub fn create(name: &str, app: &App) -> Result<PathBuf> {
     if file.exists() || read_state(name).is_some() {
         bail!("a project named {name} already exists");
     }
+    own_project(&file)?;
     let text = services_file(name, app)?;
     let runs = Runs::new(Path::new("/"), &app.image, &app.cmd, app.env.clone())?;
     runs.check(Path::new("/"), &app.volumes).map_err(|e| anyhow::anyhow!("{e:#}"))?; // on one line, for the app's form

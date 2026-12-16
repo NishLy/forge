@@ -3,7 +3,7 @@
 //! connections wait in the sockets' queues.
 
 use super::up::{STOP, on_stop};
-use super::{detach, plan, project, read_state, state_dir, stop_left};
+use super::{detach, lock, own_project, plan, read_state, state_dir, stop_left};
 use anyhow::{Context, Result};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
@@ -26,7 +26,9 @@ const ENV: &str = "FORGE_KEPT";
 /// `forge up --keep`.
 pub fn keep(file: &Path) -> Result<()> {
     let file = std::path::absolute(file)?;
-    let (_, project) = project(&file)?;
+    let (dir, project) = own_project(&file)?;
+    // Each controller gets it too, so it stays locked if only one of us dies.
+    let lock = lock(&dir, &project)?;
     fs::create_dir_all(state_dir(&project))?;
     let log = fs::OpenOptions::new().create(true).append(true).open(detach::log_path(&file)?)?;
     for fd in [1, 2] {
@@ -35,7 +37,7 @@ pub fn keep(file: &Path) -> Result<()> {
     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         unsafe { signal(sig, SigHandler::Handler(on_stop)) }?;
     }
-    let mut kept: HashMap<String, OwnedFd> = HashMap::new();
+    let mut kept = HashMap::from([("lock".to_string(), OwnedFd::from(lock))]);
     let (mut was_up, mut fails) = (false, 0);
     loop {
         let (ours, theirs) = UnixDatagram::pair()?;
