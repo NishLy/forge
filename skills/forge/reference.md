@@ -101,6 +101,10 @@ URL or archive.
 - Every `RUN` gets `GOCACHE`, `npm_config_cache` and `PIP_CACHE_DIR` in a kept directory outside the
   image, unless the Dockerfile sets them. As root it also keeps Go's module downloads (if `GOPATH` or
   `GOMODCACHE` is set) and Cargo's registry (if `CARGO_HOME` is).
+- These caches, and `--mount=type=cache` ones, are kept for the project's directory: its builds and stages share
+  them, other projects don't, since a build can put anything in them. To share one, name it: every Dockerfile with
+  the same `id=NAME` gets that cache, so use such names only among projects you trust. `sharing=locked` lets one
+  build at a time use it. For the same reason a `RUN` step is reused only within its project.
 - After a build, the least recently used layers and compiler caches go until they take at most 5 GB, or
   `FORGE_BUILD_CACHE_GB`. Images don't count; delete them with `forge rmi`.
 

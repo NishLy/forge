@@ -2,7 +2,9 @@
 //! `fs/` holds only what the step changed. The step's key covers everything it depends on, so the same step is
 //! never run twice: it is the id, or for a `RUN`, `<key>.run` links to the last one's layer. Builds run at the
 //! same time, so a layer is never replaced. Only stages the last one needs are built. The finished image is hard-linked
-//! together from its layers. `layers/caches/` outlives the steps: compiler and download caches.
+//! together from its layers. `layers/caches/` outlives the steps: compiler and download caches. What a `RUN` finds
+//! there can change what it makes, so caches, and with them the layers of `RUN`s, belong to one project directory.
+//! Only a mount that names its cache with `id=` shares it with every project that uses the name.
 
 use super::DockerArgs;
 use super::cache::{Cache, hex};
@@ -439,18 +441,19 @@ impl Builder<'_> {
     }
 
     fn run(&mut self, i: &Instr, var: &dyn Fn(&str) -> Option<String>, args: &BTreeMap<String, String>, state: &mut State) -> Result<()> {
+        let project = digest([self.root.to_string_lossy()]);
         let mut mounts = vec![];
         for (k, v) in &i.flags {
             if k != "mount" {
                 bail!("RUN --{k} is not supported");
             }
-            mounts.push(CacheMount::parse(&one(v, var)?, &state.workdir)?);
+            mounts.push(CacheMount::parse(&one(v, var)?, &state.workdir, &project)?);
         }
         let mut env: Vec<(String, String)> = args.iter().filter(|(k, _)| state.env(k).is_none()).map(|(k, v)| (k.clone(), v.clone())).collect();
         env.extend(state.env.iter().cloned());
         let cmd = command(&i.rest);
         let key = digest(
-            ["run", &state.id, &state.user, &state.workdir, &cmd.len().to_string()]
+            ["run", &project, &state.id, &state.user, &state.workdir, &cmd.len().to_string()]
                 .into_iter()
                 .map(String::from)
                 .chain(cmd.iter().cloned())
@@ -462,7 +465,7 @@ impl Builder<'_> {
         // Held while the step runs, for `sharing=locked`.
         let mut locks = vec![];
         self.layer(state, &label, key, |b| {
-            let (defaults, default_env) = default_caches(&env, &user);
+            let (defaults, default_env) = default_caches(&env, &user, &project);
             let leftovers = defaults.iter().map(|m| m.target.clone()).collect();
             let defaults = defaults.into_iter().filter(|d| !mounts.iter().any(|m| m.target == d.target)).collect::<Vec<_>>();
             let mut volumes = vec![];
@@ -618,13 +621,14 @@ fn platform_arg(name: &str) -> Option<String> {
 }
 
 struct CacheMount {
+    /// `id=<name>`, or starts with the hash of the project it belongs to.
     id: String,
     target: String,
     locked: bool,
 }
 
 impl CacheMount {
-    fn parse(text: &str, workdir: &str) -> Result<CacheMount> {
+    fn parse(text: &str, workdir: &str, project: &str) -> Result<CacheMount> {
         let fields: Vec<(&str, &str)> = text.split(',').map(|f| f.split_once('=').unwrap_or((f, ""))).collect();
         if !fields.contains(&("type", "cache")) {
             bail!("RUN --mount is only supported with type=cache");
@@ -633,22 +637,22 @@ impl CacheMount {
         for (k, v) in fields {
             match k {
                 "type" => {}
-                "id" => id = Some(v.to_string()),
+                "id" => id = Some(format!("id={v}")),
                 "target" | "dst" | "destination" => target = Some(absolute(workdir, v)),
                 "sharing" => locked = v != "shared",
                 _ => bail!("RUN --mount=type=cache: {k} is not supported"),
             }
         }
         let target = target.filter(|t| t != "/").context("RUN --mount=type=cache needs a target")?;
-        Ok(CacheMount { id: id.unwrap_or_else(|| target.clone()), target, locked })
+        Ok(CacheMount { id: id.unwrap_or_else(|| format!("{project} {target}")), target, locked })
     }
 }
 
 /// Caches every `RUN` gets, whether the Dockerfile asks or not: what Go compiled, and what Go, Cargo, npm and
 /// pip downloaded. They hold nothing a program needs at run time, so the image is the same without them.
-fn default_caches(env: &[(String, String)], user: &str) -> (Vec<CacheMount>, Vec<(String, String)>) {
+fn default_caches(env: &[(String, String)], user: &str, project: &str) -> (Vec<CacheMount>, Vec<(String, String)>) {
     let get = |k: &str| env.iter().find(|e| e.0 == k).map(|e| e.1.as_str()).filter(|v| v.starts_with('/'));
-    let cache = |target: String| CacheMount { id: format!("forge {user} {target}"), target, locked: false };
+    let cache = |target: String| CacheMount { id: format!("{project} forge {user} {target}"), target, locked: false };
     let mut mounts = vec![cache(CACHE_MOUNT.into())];
     // These sit inside directories of the image. Only root, who would own those anyway, gets them.
     if matches!(user.split(':').next(), Some("" | "root" | "0")) {
@@ -819,14 +823,16 @@ mod tests {
 
     #[test]
     fn cache_mounts() {
-        let m = CacheMount::parse("type=cache,target=target,sharing=locked", "/src").unwrap();
-        assert_eq!((m.id.as_str(), m.target.as_str(), m.locked), ("/src/target", "/src/target", true));
-        assert!(CacheMount::parse("type=bind,target=/x", "/").is_err());
-        assert!(CacheMount::parse("type=cache", "/").is_err());
-        assert!(CacheMount::parse("type=cache,target=/x,uid=1000", "/").is_err());
+        let m = CacheMount::parse("type=cache,target=target,sharing=locked", "/src", "p1").unwrap();
+        assert_eq!((m.id.as_str(), m.target.as_str(), m.locked), ("p1 /src/target", "/src/target", true));
+        let m = CacheMount::parse("type=cache,target=/x,id=p1 /src/target", "/src", "p2").unwrap();
+        assert_eq!(m.id, "id=p1 /src/target", "no name is another project's own cache");
+        assert!(CacheMount::parse("type=bind,target=/x", "/", "p").is_err());
+        assert!(CacheMount::parse("type=cache", "/", "p").is_err());
+        assert!(CacheMount::parse("type=cache,target=/x,uid=1000", "/", "p").is_err());
 
         let env = [("GOPATH".to_string(), "/go".to_string())];
-        let targets = |user| default_caches(&env, user).0.into_iter().map(|m| m.target).collect::<Vec<_>>();
+        let targets = |user| default_caches(&env, user, "p").0.into_iter().map(|m| m.target).collect::<Vec<_>>();
         assert_eq!(targets("root:root"), [CACHE_MOUNT, "/go/pkg/mod/cache/download"]);
         assert_eq!(targets("app"), [CACHE_MOUNT]);
     }

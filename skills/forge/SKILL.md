@@ -126,7 +126,7 @@ steps from the cache. `--remote-cache http://host:port` shares that cache (bazel
 
 **Dockerfiles.** Each step is a cached layer, run in a container; stages the last one doesn't need are
 skipped. `--target STAGE` builds an earlier stage instead of the last. Go's compile cache and Go, Cargo, npm and pip downloads are kept between builds without asking;
-for others, and for Cargo's `target`, use `RUN --mount=type=cache,target=…`. Unsupported instructions and
+for others, and for Cargo's `target`, use `RUN --mount=type=cache,target=…`. Each project has its own; `id=NAME` shares one between projects. Unsupported instructions and
 flags fail the build; the reference lists what works.
 
 ## Troubleshooting (details in reference.md)
