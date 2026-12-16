@@ -19,6 +19,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -246,7 +247,7 @@ impl Net {
             let peers = self.peers.clone();
             thread::spawn(move || serve_relay(relay, peers));
             let peers = self.peers.clone();
-            thread::spawn(move || serve_dns(dns, peers, upstream_resolver()));
+            thread::spawn(move || serve_dns(dns, peers, upstream_resolver("/etc/resolv.conf".into())));
         }
 
         let rules = ruleset(&with, &self.vips, self.pasta.is_some());
@@ -473,13 +474,14 @@ fn may_ask(p: &mut Peer, query: &[u8]) -> bool {
 /// DNS on the gateway: forwarded to the host's resolver if the container may ask, REFUSED otherwise.
 /// Answers are remembered per container, so `egress` name rules can match the addresses they produced.
 // shortcut: UDP only; a truncated answer's TCP retry fails. Add TCP on port 53 if large answers matter.
-fn serve_dns(sock: UdpSocket, peers: Peers, upstream: SocketAddr) {
+fn serve_dns(sock: UdpSocket, peers: Peers, mut upstream: impl FnMut() -> SocketAddr) {
     let mut buf = [0u8; 1500];
     loop {
         let Ok((n, SocketAddr::V4(src))) = sock.recv_from(&mut buf) else { continue };
         let query = buf[..n].to_vec();
         let forward = peers.lock().unwrap().get_mut(src.ip()).is_some_and(|p| may_ask(p, &query));
         let (Ok(sock), peers) = (sock.try_clone(), peers.clone()) else { continue };
+        let upstream = upstream();
         thread::spawn(move || {
             let reply = if forward { ask(&query, upstream).ok() } else { None };
             let Some(reply) = reply.or_else(|| refused(&query)) else { return };
@@ -498,9 +500,28 @@ fn serve_dns(sock: UdpSocket, peers: Peers, upstream: SocketAddr) {
     }
 }
 
-/// First IPv4 nameserver in the host's resolv.conf; like glibc, 127.0.0.1 when there is none.
-fn upstream_resolver() -> SocketAddr {
-    let conf = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+/// Where to ask now, according to the host's resolv.conf: read again whenever it has changed, as on a new network.
+fn upstream_resolver(conf: PathBuf) -> impl FnMut() -> SocketAddr {
+    let stamp = |p: &PathBuf| fs::metadata(p).and_then(|m| Ok((m.ino(), m.len(), m.modified()?))).ok();
+    let read = |p: &PathBuf| first_nameserver(&fs::read_to_string(p).unwrap_or_default());
+    let mut seen = stamp(&conf);
+    let mut addr = read(&conf);
+    move || {
+        let now = stamp(&conf);
+        // Changed this very second: perhaps half written. A later query looks again. The same if it is gone for now.
+        if let Some((_, _, changed)) = now
+            && now != seen
+            && changed.elapsed().map_or(true, |t| t > Duration::from_secs(1))
+        {
+            addr = read(&conf);
+            seen = now;
+        }
+        addr
+    }
+}
+
+/// The first IPv4 nameserver in a resolv.conf; like glibc, 127.0.0.1 when there is none.
+fn first_nameserver(conf: &str) -> SocketAddr {
     let ip = conf.lines().filter_map(|l| l.trim().strip_prefix("nameserver")).find_map(|a| a.trim().parse::<Ipv4Addr>().ok());
     SocketAddr::from((ip.unwrap_or(Ipv4Addr::LOCALHOST), 53))
 }
@@ -616,7 +637,7 @@ mod tests {
         client.connect(dns.local_addr().unwrap()).unwrap();
         let peers = Peers::default();
         let (p, to) = (peers.clone(), upstream.local_addr().unwrap());
-        thread::spawn(move || serve_dns(dns, p, to));
+        thread::spawn(move || serve_dns(dns, p, move || to));
 
         let policy = |rules: &[&str]| {
             let egress = rules.iter().map(|r| Egress::parse(r).unwrap()).collect();
@@ -658,6 +679,26 @@ mod tests {
         assert!(asks(&["www", "example", "com"]));
         policy(&[]);
         assert!(asks(&["any", "thing"]));
+    }
+
+    #[test]
+    fn follows_the_hosts_resolver() {
+        let conf = std::env::temp_dir().join(format!("forge-resolv-{}", std::process::id()));
+        let write = |text: &str, secs| {
+            fs::write(&conf, text).unwrap();
+            fs::File::options().write(true).open(&conf).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(secs)).unwrap();
+        };
+        write("", 60); // started before the network was up
+        let mut upstream = upstream_resolver(conf.clone());
+        assert_eq!(upstream().to_string(), "127.0.0.1:53");
+        write("search lan\nnameserver ::1\nnameserver 192.168.1.1\n", 30);
+        assert_eq!(upstream().to_string(), "192.168.1.1:53");
+        write("nameserver 10.0.0.1", 0); // ... the rest of the line is still to come
+        assert_eq!(upstream().to_string(), "192.168.1.1:53");
+        write("nameserver 10.0.0.17\n", 5);
+        assert_eq!(upstream().to_string(), "10.0.0.17:53");
+        fs::remove_file(&conf).unwrap();
+        assert_eq!(upstream().to_string(), "10.0.0.17:53");
     }
 
     #[test]

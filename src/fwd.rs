@@ -7,6 +7,7 @@
 use nix::errno::Errno;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrStorage, bind, connect, setsockopt, socket, sockopt};
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -26,6 +27,9 @@ const LISTENER: u64 = 1 << 63;
 const ROUNDS: usize = 16;
 /// How long to leave new connections in the queue when none can be accepted, as with no file descriptor left.
 const PAUSE: Duration = Duration::from_millis(100);
+/// How long an address may take to accept before the next one is tried, as with a node that lost its power. The last
+/// one may take as long as the kernel tries: it can be an app that is only busy.
+const CONNECT: Duration = Duration::from_secs(3);
 
 /// `up`'s load balancer connects to a replica's forwarder from this address. The forwarder has to accept before it can
 /// dial the app, so it tells a client from here, and no other, with one byte (`READY`) that the app accepted too.
@@ -85,12 +89,20 @@ struct Conn {
     shut: [bool; 2],
     /// While `s[1]` is connecting: the addresses still to try if it fails.
     connecting: Option<Vec<SocketAddr>>,
+    /// When that connect started.
+    since: Instant,
     /// We are the balancer: `s[1]` is connected once `READY` came.
     awaits: bool,
     /// The client is the balancer: send it `READY` once `s[1]` is connected.
     tells: bool,
     /// What each socket is registered for in epoll (empty: not registered).
     ev: [EpollFlags; 2],
+}
+
+impl Conn {
+    fn can_redial(&self) -> bool {
+        self.connecting.as_ref().is_some_and(|rest| !rest.is_empty())
+    }
 }
 
 /// Accept on every listener and forward each connection where its `Dial` says. Runs until an epoll error.
@@ -136,6 +148,8 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>, awaits: bool) -> io::Result<(
     let mut buf = vec![0u8; 64 << 10];
     let mut events = vec![EpollEvent::empty(); 256];
     let mut paused: Option<Instant> = None;
+    // Connects that have another address to go on to, oldest first: when they started, and their slot.
+    let mut dialing: VecDeque<(Instant, usize)> = VecDeque::new();
     loop {
         if paused.is_some_and(|t| t.elapsed() >= PAUSE) {
             paused = None;
@@ -143,7 +157,26 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>, awaits: bool) -> io::Result<(
                 ep.add(l, listen_event(i))?;
             }
         }
-        let n = match ep.wait(&mut events, if paused.is_some() { EpollTimeout::from(PAUSE.as_millis() as u16) } else { EpollTimeout::NONE }) {
+        let mut wait = if paused.is_some() { EpollTimeout::from(PAUSE.as_millis() as u16) } else { EpollTimeout::NONE };
+        while let Some(&(since, id)) = dialing.front() {
+            let c = conns[id].as_mut().filter(|c| c.since == since && c.connecting.is_some());
+            let left = CONNECT.saturating_sub(since.elapsed());
+            if c.is_some() && !left.is_zero() {
+                if paused.is_none() {
+                    wait = EpollTimeout::from(left.as_millis() as u16 + 1);
+                }
+                break;
+            }
+            dialing.pop_front();
+            let Some(c) = c else { continue }; // connected or closed since
+            if redial(c).is_err() || sync(&ep, id, c).is_err() {
+                conns[id] = None;
+                free.push(id);
+            } else if c.can_redial() {
+                dialing.push_back((c.since, id));
+            }
+        }
+        let n = match ep.wait(&mut events, wait) {
             Ok(n) => n,
             Err(Errno::EINTR) => continue,
             Err(e) => return Err(e.into()),
@@ -183,6 +216,7 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>, awaits: bool) -> io::Result<(
                         eof: [false; 2],
                         shut: [false; 2],
                         connecting: Some(addrs),
+                        since: Instant::now(),
                         awaits,
                         tells: from.ip() == BALANCER,
                         ev: [EpollFlags::empty(); 2],
@@ -191,6 +225,9 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>, awaits: bool) -> io::Result<(
                         conns.push(None);
                         conns.len() - 1
                     });
+                    if c.can_redial() {
+                        dialing.push_back((c.since, id));
+                    }
                     conns[id] = Some(c);
                     if sync(&ep, id, conns[id].as_mut().unwrap()).is_err() {
                         conns[id] = None;
@@ -202,7 +239,12 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>, awaits: bool) -> io::Result<(
             let id = (tok >> 1) as usize;
             // Closed by an earlier event of this batch (or reused: a spurious wakeup is harmless).
             let Some(c) = conns.get_mut(id).and_then(Option::as_mut) else { continue };
-            if step(c, &mut buf).is_err() || sync(&ep, id, c).is_err() {
+            let since = c.since;
+            let done = step(c, &mut buf).is_err();
+            if c.since != since && c.can_redial() {
+                dialing.push_back((c.since, id));
+            }
+            if done || sync(&ep, id, c).is_err() {
                 conns[id] = None; // dropping the sockets closes them and takes them out of epoll
                 free.push(id);
             }
@@ -239,6 +281,15 @@ fn dial(addrs: &mut Vec<SocketAddr>, as_balancer: bool) -> io::Result<TcpStream>
     Err(last)
 }
 
+/// Give up on the address `c` is connecting to and go on to the next. The client's data is still unread.
+fn redial(c: &mut Conn) -> io::Result<()> {
+    let Some(rest) = &mut c.connecting else { return Ok(()) };
+    c.s[1] = dial(rest, c.awaits).inspect_err(|e| complain("dropped a connection", e))?;
+    c.ev[1] = EpollFlags::empty(); // the old socket left epoll when it closed
+    c.since = Instant::now();
+    Ok(())
+}
+
 /// Finish a pending connect (or move on to the next address), then move what bytes can move.
 /// Err: the connection is finished or broken.
 fn step(c: &mut Conn, buf: &mut [u8]) -> io::Result<()> {
@@ -265,11 +316,7 @@ fn step(c: &mut Conn, buf: &mut [u8]) -> io::Result<()> {
                 complain("dropped a connection", &e);
                 return Err(e);
             }
-            _ => {
-                c.s[1] = dial(rest, c.awaits).inspect_err(|e| complain("dropped a connection", e))?;
-                c.ev[1] = EpollFlags::empty(); // the old socket left epoll when it closed
-                return Ok(());
-            }
+            _ => return redial(c),
         }
     }
     for i in 0..2 {
@@ -432,6 +479,31 @@ mod tests {
         let mut v = vec![];
         let n = TcpStream::connect(balancer(vec![broken])).unwrap().read_to_end(&mut v);
         assert!(n.map_or(true, |n| n == 0));
+    }
+
+    #[test]
+    fn goes_on_after_an_address_that_never_answers() {
+        // A listener with a full queue ignores further connects, like a machine that is off.
+        let off = TcpListener::bind("127.0.0.1:0").unwrap();
+        unsafe { libc::listen(off.as_raw_fd(), 0) };
+        let a = off.local_addr().unwrap();
+        let fill: Vec<_> = (0..3).map(|_| TcpStream::connect_timeout(&a, Duration::from_millis(100))).collect();
+        assert!(fill[2].is_err());
+
+        let good = backend();
+        let via = forwarder(vec![a, a, good]);
+        let start = Instant::now();
+        let clients: Vec<_> = (0..20u8).map(|i| thread::spawn(move || round_trip(via, &[i; 100]) == [i; 100])).collect();
+        assert!(clients.into_iter().all(|t| t.join().unwrap()));
+        assert!((CONNECT * 2..CONNECT * 3).contains(&start.elapsed()), "{:?}", start.elapsed());
+
+        // The last address has no such limit.
+        let via = forwarder(vec![a]);
+        let client = thread::spawn(move || round_trip(via, b"patient"));
+        thread::sleep(CONNECT + Duration::from_millis(500));
+        thread::spawn(move || off.incoming().flatten().for_each(|mut s| drop(io::copy(&mut s.try_clone().unwrap(), &mut s))));
+        drop(fill);
+        assert_eq!(client.join().unwrap(), b"patient");
     }
 
     #[test]
