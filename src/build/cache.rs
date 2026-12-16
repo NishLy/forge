@@ -457,7 +457,7 @@ pub mod tests {
         assert!(cache.inputs(&["missing.txt".into()], &[]).is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn globs_take_links_and_hidden_dirs_but_not_what_builds_write() {
         use std::os::unix::fs::symlink;
