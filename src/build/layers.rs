@@ -1,6 +1,7 @@
-//! Builds a Dockerfile into a local image. Every step that changes files is a layer in `layers/<key>/`:
-//! `fs/` holds only what the step changed, and the key covers everything the step depends on, so the same
-//! step is never run twice. Only stages the last one needs are built. The finished image is hard-linked
+//! Builds a Dockerfile into a local image. Every step that changes files is a layer in `layers/<id>/`:
+//! `fs/` holds only what the step changed. The step's key covers everything it depends on, so the same step is
+//! never run twice: it is the id, or for a `RUN`, `<key>.run` links to the last one's layer. Builds run at the
+//! same time, so a layer is never replaced. Only stages the last one needs are built. The finished image is hard-linked
 //! together from its layers. `layers/caches/` outlives the steps: compiler and download caches.
 
 use super::DockerArgs;
@@ -150,6 +151,64 @@ pub fn build(root: &Path, opts: &DockerArgs) -> Result<(String, String)> {
     result
 }
 
+/// Copies `root/rootfs`, what the steps of a service's build made, to an image named after its content.
+pub fn from_rootfs(root: &Path) -> Result<String> {
+    let hashes = Cache::open(&super::cache_dir(), root)?;
+    let mut fields = vec!["rootfs".to_string()];
+    let mut todo = vec!["rootfs".to_string()];
+    while let Some(rel) = todo.pop() {
+        let path = root.join(&rel);
+        let meta = if rel == "rootfs" { fs::metadata(&path)? } else { path.symlink_metadata()? };
+        // What only the container's users may read is known by its size and time.
+        let stat = || format!("{} {}.{}", meta.len(), meta.mtime(), meta.mtime_nsec());
+        let content = if meta.is_symlink() {
+            fs::read_link(&path)?.to_string_lossy().into_owned()
+        } else if meta.is_file() {
+            hashes.hash(&rel).unwrap_or_else(|_| stat())
+        } else if let Ok(entries) = fs::read_dir(&path) {
+            let mut names = entries.map(|e| e?.file_name().into_string().map_err(|n| anyhow::anyhow!("{}/{}: name is not UTF-8", path.display(), n.to_string_lossy()))).collect::<Result<Vec<_>>>()?;
+            names.sort();
+            todo.extend(names.into_iter().map(|n| format!("{rel}/{n}")));
+            String::new()
+        } else {
+            stat()
+        };
+        fields.extend([rel, format!("{:o}", meta.mode()), content]);
+    }
+    hashes.save_stats()?;
+    let id = digest(fields);
+    let prefix = default_name(root);
+    let name = format!("{prefix}:{}", &id[..12]);
+    let dest = image::dir(&name);
+    let lock = image::lock(&dest)?;
+    if let Ok(config) = File::options().append(true).open(dest.join("config.json")) {
+        config.set_modified(SystemTime::now())?; // last use
+    } else {
+        let new = image::aside(&dest)?;
+        let files = new.join("rootfs");
+        fs::create_dir_all(&files)?;
+        let filled = (|| {
+            // As the container's root, who may read all of it.
+            let copied = Command::new(std::env::current_exe()?).args(["unshare", "--", "cp", "-a", "--"]).args([&root.join("rootfs/."), &files]).status()?;
+            if !copied.success() {
+                bail!("could not copy {}", root.join("rootfs").display());
+            }
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
+            let config = json!({"config": {"Env": [format!("PATH={PATH}")]}, "created": image::rfc3339(now)});
+            fs::write(new.join("ref"), &name)?;
+            fs::write(new.join("config.json"), config.to_string())?;
+            image::publish(&new, &dest)
+        })();
+        if let Err(e) = filled {
+            let _ = list::remove_tree(&new);
+            return Err(e);
+        }
+    }
+    drop(lock);
+    remove_old(&prefix);
+    Ok(name)
+}
+
 impl Builder<'_> {
     fn image(&mut self) -> Result<(String, String)> {
         let count = self.file.stages.len();
@@ -172,12 +231,14 @@ impl Builder<'_> {
         let prefix = default_name(self.root);
         let name = self.opts.tag.clone().unwrap_or_else(|| format!("{prefix}:{}", &id[..12]));
         let dest = image::dir(&name);
+        let lock = image::lock(&dest)?;
         let current = fs::read(dest.join("config.json")).ok().and_then(|c| serde_json::from_slice::<Value>(&c).ok());
         if current.is_some_and(|c| c["forge_build"] == json!(id)) {
             File::options().append(true).open(dest.join("config.json"))?.set_modified(SystemTime::now())?;
         } else {
             self.assemble(&state, &name, &dest, &config)?;
         }
+        drop(lock);
         if self.opts.tag.is_none() {
             remove_old(&prefix);
         }
@@ -186,12 +247,10 @@ impl Builder<'_> {
     }
 
     fn assemble(&mut self, state: &State, name: &str, dest: &Path, config: &Value) -> Result<()> {
-        let replaces = dest.exists();
-        if replaces && list::in_use(dest) {
+        if list::in_use(dest) {
             bail!("image {name} is in use by a running container; stop it first, or build under another name");
         }
-        let aside = |what: &str| dest.with_file_name(format!("{}.tmp{}{what}", dest.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-        let (new, old) = (aside(""), aside("0"));
+        let new = image::aside(dest)?;
         fs::create_dir_all(&new)?;
         let op = Op::Flatten { base: state.base.clone(), layers: state.layers.iter().map(|l| PathBuf::from(format!("{l}/fs"))).collect() };
         let filled = self.run_step(&Work { lower: String::new(), out: new.join("rootfs"), op }).and_then(|_| {
@@ -202,11 +261,7 @@ impl Builder<'_> {
             let _ = list::remove_tree(&new);
             return filled;
         }
-        if replaces {
-            fs::rename(dest, &old)?;
-        }
-        fs::rename(&new, dest)?;
-        if replaces { list::remove_tree(&old) } else { Ok(()) }
+        image::publish(&new, dest)
     }
 
     /// Stage `n`, after the stages it needs.
@@ -307,7 +362,9 @@ impl Builder<'_> {
 
     /// Reuses the layer for `key`, or makes it.
     fn layer(&mut self, state: &mut State, label: &str, key: String, op: impl FnOnce(&mut Self) -> Result<Op>) -> Result<()> {
-        let name = key[..32].to_string(); // short, to fit many layers in the kernel's one page of mount options
+        let short_id = |id: &str| id[..32].to_string(); // to fit many layers in the kernel's one page of mount options
+        let link = self.dir.join(format!("{}.run", short_id(&key)));
+        let name = fs::read_link(&link).ok().and_then(|l| l.into_os_string().into_string().ok()).unwrap_or_else(|| short_id(&key));
         let home = self.dir.join(&name);
         let label = short(label);
         if !self.opts.no_cache
@@ -328,7 +385,8 @@ impl Builder<'_> {
             Op::Run { .. } => digest([key.as_str(), &format!("{:?} {}", SystemTime::now(), std::process::id())]),
             _ => key,
         };
-        if matches!(op, Op::Run { .. }) {
+        let run = matches!(op, Op::Run { .. });
+        if run {
             println!("    run {label}");
         }
         let tmp = self.dir.join(format!("tmp-{}-{}", std::process::id(), self.ran));
@@ -338,12 +396,23 @@ impl Builder<'_> {
             return Err(e);
         }
         fs::write(tmp.join("id"), &id)?;
-        if home.exists() {
-            let old = self.dir.join(format!("tmp-{}-{}-old", std::process::id(), self.ran));
-            fs::rename(&home, &old)?;
-            list::remove_tree(&old)?;
+        let name = short_id(&id);
+        let home = self.dir.join(&name);
+        if home.exists() && !home.join("id").exists() {
+            fs::rename(&home, tmp.with_extension("old"))?; // disowned by `copy`; `clean` deletes it
         }
-        fs::rename(&tmp, &home)?;
+        if let Err(e) = fs::rename(&tmp, &home) {
+            // The same files are there already, and another build may be using them.
+            if !home.join("id").exists() {
+                return Err(e.into());
+            }
+            list::remove_tree(&tmp)?;
+        }
+        if run {
+            let new = tmp.with_extension("run");
+            std::os::unix::fs::symlink(&name, &new)?;
+            fs::rename(&new, &link)?;
+        }
         println!("  built {label} ({:.1}s)", start.elapsed().as_secs_f64());
         self.ran += 1;
         state.id = id;
@@ -690,6 +759,9 @@ pub fn clean(limit: Option<u64>) -> Result<Option<u64>> {
         for e in fs::read_dir(&parent)? {
             let e = e?;
             let path = e.path();
+            if path.extension().is_some_and(|x| x == "run") && !path.exists() {
+                fs::remove_file(&path)?; // its layer went in an earlier cleanup
+            }
             if !e.file_type()?.is_dir() || !caches && matches!(e.file_name().to_str(), Some("empty" | "caches")) {
                 continue;
             }

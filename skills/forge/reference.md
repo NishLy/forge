@@ -7,7 +7,7 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `image` | string | — | An OCI image reference, or a local rootfs directory. Set exactly one of `image` and `build`. |
-| `build` | string | — | A directory built with `forge build`. A `Dockerfile` there gives the image to run; its `CMD`, `ENV`, `USER` etc. apply, with `cmd` and `env` here on top. Steps must produce `DIR/rootfs`, which becomes the container's root. |
+| `build` | string | — | A directory built with `forge build`. A `Dockerfile` there gives the image to run; its `CMD`, `ENV`, `USER` etc. apply, with `cmd` and `env` here on top. Steps must produce `DIR/rootfs`; each container gets a copy of it as its root, so writes are gone when it ends (keep data in a volume). |
 | `cmd` | [string] | image CMD | Replaces the image's CMD. The ENTRYPOINT is kept. |
 | `ports` | [string] | [] | `[IP:]HOST_PORT:CONTAINER_PORT` (TCP). A bare host port listens on all interfaces. In `up`, the controller owns the host port and balances it over the healthy replicas. |
 | `volumes` | [string] | [] | `SRC:/ctr/path[:ro]`. If SRC has no `/` and isn't `.` or `..`, it is a named volume (letters, digits, `._-`). Otherwise it is a host path, relative to the forge.toml directory. |

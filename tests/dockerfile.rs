@@ -2,8 +2,9 @@
 //! Needs a rootfs with a shell, e.g. alpine's: FORGE_TEST_ROOTFS=/path/to/alpine cargo test. Skipped when unset.
 #![cfg(target_os = "linux")]
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn forge(data: &Path, args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_forge")).args(args).env("XDG_DATA_HOME", data).output().unwrap();
@@ -66,5 +67,30 @@ fn reuses_layers_and_skips_unneeded_stages() {
     fs::write(proj.join("Dockerfile"), "FROM base\nRUN exit 3\n").unwrap();
     let (ok, out) = build(&[]);
     assert!(!ok && out.contains("line 2") && out.contains("exit status: 3"), "{out}");
+    assert!(forge(&data, &["unshare", "--", "rm", "-rf", tmp.to_str().unwrap()]).0);
+}
+
+#[test]
+fn builds_at_once_keep_each_others_layers() {
+    let Ok(rootfs) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    let tmp = std::env::temp_dir().join(format!("forge-two-builds-{}", std::process::id()));
+    let (proj, data) = (tmp.join("proj"), tmp.join("data"));
+    let base = data.join("forge/images/base");
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    assert!(Command::new("cp").args(["-a", &rootfs]).arg(base.join("rootfs")).status().unwrap().success());
+    fs::write(base.join("config.json"), "{}").unwrap();
+    fs::write(proj.join("in"), "in").unwrap();
+    fs::write(proj.join("Dockerfile"), "FROM base AS one\nCOPY in /in\nRUN echo made > /made\nFROM one\nRUN sleep 4; cat /in /made\n").unwrap();
+    let proj = proj.to_str().unwrap();
+
+    let mut slow = Command::new(env!("CARGO_BIN_EXE_forge")).args(["build", "-t", "slow", proj]).env("XDG_DATA_HOME", &data).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(slow.stdout.take().unwrap()).lines().map(Result::unwrap);
+    assert!(lines.any(|l| l.contains("run RUN sleep")));
+    let (ok, out) = forge(&data, &["build", "--no-cache", "--target", "one", "-t", "one", proj]);
+    assert!(ok && slow.try_wait().unwrap().is_none(), "ends while the other still runs: {out}");
+    let rest: Vec<_> = lines.collect();
+    assert!(slow.wait().unwrap().success(), "{rest:?}");
+    assert_eq!(forge(&data, &["run", "slow", "--", "cat", "/in", "/made"]), (true, "inmade\n".into()));
     assert!(forge(&data, &["unshare", "--", "rm", "-rf", tmp.to_str().unwrap()]).0);
 }

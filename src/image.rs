@@ -39,7 +39,11 @@ pub fn dir(reference: &str) -> PathBuf {
 pub fn get(reference: &str, force_pull: bool) -> Result<Image> {
     let dir = dir(reference);
     if force_pull || !dir.join("config.json").exists() {
-        pull_in_userns(reference, &dir)?;
+        let _lock = lock(&dir)?;
+        // Another forge may have pulled it while we waited.
+        if force_pull || !dir.join("config.json").exists() {
+            pull_in_userns(reference, &dir)?;
+        }
     }
     let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
     let c = &config["config"];
@@ -54,6 +58,48 @@ pub fn get(reference: &str, force_pull: bool) -> Result<Image> {
         workdir: c["WorkingDir"].as_str().filter(|s| !s.is_empty()).unwrap_or("/").to_string(),
         user: c["User"].as_str().unwrap_or("").to_string(),
     })
+}
+
+/// Held while an image's directory is made, replaced or deleted.
+pub fn lock(dir: &Path) -> Result<File> {
+    let locks = data_dir().join("locks");
+    fs::create_dir_all(&locks)?;
+    let f = File::create(locks.join(dir.file_name().unwrap_or_default()))?;
+    f.lock()?;
+    Ok(f)
+}
+
+/// A free name beside the image `dest`, to make its successor or delete it under. Call with its lock held: what has
+/// such a name already was left by a killed pull or by `publish`, and goes unless a container may run from it.
+pub fn aside(dest: &Path) -> Result<PathBuf> {
+    let prefix = format!("{}.tmp", dest.file_name().unwrap_or_default().to_string_lossy());
+    if !list::in_use(dest) {
+        let siblings = fs::read_dir(dest.parent().unwrap_or(dest)).into_iter().flatten().flatten();
+        let old: Vec<PathBuf> = siblings
+            .filter(|e| e.file_name().to_str().and_then(|n| n.strip_prefix(&prefix)).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+            .map(|e| e.path())
+            .collect();
+        if !old.is_empty() {
+            list::remove_trees(&old)?;
+        }
+    }
+    (std::process::id()..).map(|n| dest.with_file_name(format!("{prefix}{n}"))).find(|p| !p.exists()).context("no free name")
+}
+
+/// Put `new` (named by `aside`) in the place of the image `dest`, with its lock held.
+pub fn publish(new: &Path, dest: &Path) -> Result<()> {
+    if !dest.exists() {
+        return Ok(fs::rename(new, dest)?);
+    }
+    // Swapped in one step, so a container that starts now finds one or the other.
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_encoded_bytes());
+    let (from, to) = (c(new)?, c(dest)?);
+    if unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE) } != 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("replace {}", dest.display()));
+    }
+    // `new` is the old one now. Its containers still name `dest` as their lower directory; while there are any, the
+    // files stay until the next pull, build or `rmi` of this image (`aside`).
+    if list::in_use(dest) { Ok(()) } else { list::remove_tree(new) }
 }
 
 /// `alpine` -> (registry-1.docker.io, library/alpine, latest); `ghcr.io/a/b@sha256:..` -> (ghcr.io, a/b, sha256:..).
@@ -233,25 +279,28 @@ const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
 fn pull_in_userns(reference: &str, dest: &Path) -> Result<()> {
     use nix::sys::wait::{WaitStatus, waitpid};
     use nix::unistd::{ForkResult, fork};
+    let tmp = aside(dest)?;
     match unsafe { fork() }.context("fork")? {
         ForkResult::Child => {
             // Stop pulling if forge is killed; the next pull starts over from a clean tmp dir.
             let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
-            let r = crate::linux::enter_userns(nix::sched::CloneFlags::empty()).and_then(|owners| pull(reference, dest, owners));
+            let r = crate::linux::enter_userns(nix::sched::CloneFlags::empty()).and_then(|owners| pull(reference, &tmp, owners));
             if let Err(e) = &r {
                 eprintln!("forge: {e:#}");
             }
             std::process::exit(r.is_err() as i32);
         }
         ForkResult::Parent { child } => match waitpid(child, None) {
-            Ok(WaitStatus::Exited(_, 0)) => Ok(()),
+            // Out here, as the child's user namespace hides other containers.
+            Ok(WaitStatus::Exited(_, 0)) => publish(&tmp, dest),
             _ => bail!("pull {reference} failed"),
         },
     }
 }
 
+/// Into `tmp`, which the caller renames, so a failed pull never leaves a half-unpacked image behind.
 /// `owners`: keep each file's uid/gid; needs the full subuid mapping (`enter_userns` returned true).
-fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
+fn pull(reference: &str, tmp: &Path, owners: bool) -> Result<()> {
     let (registry, repo, tag) = parse_ref(reference);
     let mut reg = Registry::new(&registry, repo, "pull");
     eprintln!("pulling {registry}/{}:{tag}", reg.repo);
@@ -268,9 +317,6 @@ fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
         manifest = reg.json(&format!("manifests/{digest}"), MANIFEST_TYPES, Some(digest))?;
     }
 
-    // Build in a temp dir and rename, so a failed pull never leaves a half-unpacked image behind.
-    let tmp = dest.with_extension(format!("tmp{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
     let rootfs = tmp.join("rootfs");
     fs::create_dir_all(&rootfs)?;
     let result = (|| -> Result<()> {
@@ -292,7 +338,7 @@ fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
                 bail!("unsupported layer type {media}");
             };
             // Opened here, not by the downloads: they all use the same temporary name.
-            jobs.push((digest, gzip, tempfile_in(&tmp)?));
+            jobs.push((digest, gzip, tempfile_in(tmp)?));
         }
         let blobs = download(reg, jobs);
         // Layers arrive in any order but must be applied in manifest order.
@@ -307,13 +353,10 @@ fn pull(reference: &str, dest: &Path, owners: bool) -> Result<()> {
         }
         Ok(())
     })();
-    if let Err(e) = result {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(e);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(tmp);
     }
-    let _ = fs::remove_dir_all(dest);
-    fs::rename(&tmp, dest)?;
-    Ok(())
+    result
 }
 
 /// Layers downloaded at once, as docker does.

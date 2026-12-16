@@ -162,7 +162,7 @@ pub fn run(dir: &Path, jobs: Option<usize>, remote_cache: Option<String>, remote
 }
 
 /// Build a `forge.toml` service's `build` dir: what `forge run` takes as its target, and a digest.
-/// That is the image its Dockerfile makes, or the `rootfs` dir its steps must produce. The digest changes whenever any step's cache key does, so callers can tell a new build from the last one.
+/// That is the image its Dockerfile makes, or one made from the `rootfs` dir its steps must produce. The digest changes whenever any step's cache key does, so callers can tell a new build from the last one.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // callers (dev, up) are Linux-only
 pub fn service(dir: &Path) -> Result<(String, String)> {
     use sha2::{Digest, Sha256};
@@ -178,11 +178,16 @@ pub fn service(dir: &Path) -> Result<(String, String)> {
     if !rootfs.is_dir() {
         bail!("{}: the build must produce a `rootfs` directory", root.display());
     }
+    // A copy, so that containers don't write into the build output, and the next build not into theirs.
+    #[cfg(target_os = "linux")]
+    let target = layers::from_rootfs(&root)?;
+    #[cfg(not(target_os = "linux"))]
+    let target = rootfs.display().to_string();
     let mut h = Sha256::new();
     for (name, key) in &keys {
         h.update(format!("{name}={key}\n"));
     }
-    Ok((rootfs.display().to_string(), h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
+    Ok((target, h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
 }
 
 /// `forge cache prune`: the build cache, all of it.
