@@ -24,6 +24,13 @@ cmd = ["sleep", "infinity"]
 image = "alpine"
 cmd = ["sleep", "infinity"]
 
+[services.half]
+image = "alpine"
+cmd = ["sh", "-c", "hostname | grep -q 1 && exec sleep infinity; exec nc -lk -p 7000 -e hostname"]
+health = { cmd = ["true"] }
+replicas = 2
+ports = ["127.0.0.1:18290:7000"]
+
 [services.down]
 image = "alpine"
 cmd = ["sleep", "infinity"]
@@ -49,6 +56,9 @@ trap '"$FORGE" down >/dev/null 2>&1; rm -rf "$work"' EXIT
 check "up" until_ 120 eval 'is api 3 && is web 1'
 check "30 connections reach 3 replicas equally" spread web-1
 check "a service that can't reach another still can't" bash -c "! timeout 20 '$FORGE' exec -f forge.toml other-1 -- nc -w 3 api 7000 </dev/null 2>/dev/null | grep -q api"
+# half-1 is "healthy" but doesn't listen: the published port must go on to half-2.
+published() { for _ in $(seq 10); do [ "$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18290; cat <&3')" = half-2 ] || return 1; done; }
+check "a published port skips a replica whose app doesn't listen" eval 'until_ 20 is half 2 && published'
 check "a name with no healthy replica refuses at once" refused down
 name=$(vip api)
 

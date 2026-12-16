@@ -6,9 +6,9 @@
 
 use nix::errno::Errno;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
-use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrStorage, connect, setsockopt, socket, sockopt};
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrStorage, bind, connect, setsockopt, socket, sockopt};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,11 @@ const LISTENER: u64 = 1 << 63;
 const ROUNDS: usize = 16;
 /// How long to leave new connections in the queue when none can be accepted, as with no file descriptor left.
 const PAUSE: Duration = Duration::from_millis(100);
+
+/// `up`'s load balancer connects to a replica's forwarder from this address. The forwarder has to accept before it can
+/// dial the app, so it tells a client from here, and no other, with one byte (`READY`) that the app accepted too.
+const BALANCER: Ipv4Addr = Ipv4Addr::new(127, 102, 119, 100);
+const READY: u8 = 6;
 
 /// The soft limit on open files before `raise_nofile`; 0: not raised.
 static NOFILE: AtomicU64 = AtomicU64::new(0);
@@ -80,12 +85,25 @@ struct Conn {
     shut: [bool; 2],
     /// While `s[1]` is connecting: the addresses still to try if it fails.
     connecting: Option<Vec<SocketAddr>>,
+    /// We are the balancer: `s[1]` is connected once `READY` came.
+    awaits: bool,
+    /// The client is the balancer: send it `READY` once `s[1]` is connected.
+    tells: bool,
     /// What each socket is registered for in epoll (empty: not registered).
     ev: [EpollFlags; 2],
 }
 
 /// Accept on every listener and forward each connection where its `Dial` says. Runs until an epoll error.
 pub fn forward(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
+    run(listeners, false)
+}
+
+/// The same when every address is another `forward`'s on this machine: one whose app refuses counts as refusing.
+pub fn balance(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
+    run(listeners, true)
+}
+
+fn run(listeners: Vec<(TcpListener, Dial)>, awaits: bool) -> io::Result<()> {
     for (l, _) in &listeners {
         l.set_nonblocking(true)?;
     }
@@ -93,19 +111,19 @@ pub fn forward(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
     for _ in 1..loops {
         let copy = listeners.iter().map(|(l, d)| Ok((l.try_clone()?, d.clone()))).collect::<io::Result<Vec<_>>>()?;
         std::thread::spawn(move || {
-            if let Err(e) = event_loop(copy) {
+            if let Err(e) = event_loop(copy, awaits) {
                 eprintln!("forge: forwarder: {e}");
             }
         });
     }
-    event_loop(listeners)
+    event_loop(listeners, awaits)
 }
 
 fn listen_event(i: usize) -> EpollEvent {
     EpollEvent::new(EpollFlags::EPOLLIN | EpollFlags::EPOLLEXCLUSIVE, LISTENER | i as u64)
 }
 
-fn event_loop(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
+fn event_loop(listeners: Vec<(TcpListener, Dial)>, awaits: bool) -> io::Result<()> {
     let ep = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
     let (mut ls, mut dials) = (vec![], vec![]);
     for (i, (l, d)) in listeners.into_iter().enumerate() {
@@ -135,8 +153,8 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
             if tok & LISTENER != 0 {
                 let i = (tok & !LISTENER) as usize;
                 loop {
-                    let s = match ls[i].accept() {
-                        Ok((s, _)) => s,
+                    let (s, from) = match ls[i].accept() {
+                        Ok(c) => c,
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(e) if matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::Interrupted) => continue,
                         Err(e) => {
@@ -150,7 +168,7 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
                         }
                     };
                     let mut addrs = dials[i]();
-                    let up = match dial(&mut addrs) {
+                    let up = match dial(&mut addrs, awaits) {
                         Ok(up) => up,
                         Err(e) => {
                             complain("dropped a connection", &e);
@@ -165,6 +183,8 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
                         eof: [false; 2],
                         shut: [false; 2],
                         connecting: Some(addrs),
+                        awaits,
+                        tells: from.ip() == BALANCER,
                         ev: [EpollFlags::empty(); 2],
                     };
                     let id = free.pop().unwrap_or_else(|| {
@@ -191,7 +211,7 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>) -> io::Result<()> {
 }
 
 /// Start a nonblocking connect to the first address that doesn't fail at once; the rest stay in `addrs`.
-fn dial(addrs: &mut Vec<SocketAddr>) -> io::Result<TcpStream> {
+fn dial(addrs: &mut Vec<SocketAddr>, as_balancer: bool) -> io::Result<TcpStream> {
     let mut last = io::Error::other("no replica takes connections now");
     while !addrs.is_empty() {
         let a = addrs.remove(0);
@@ -204,6 +224,13 @@ fn dial(addrs: &mut Vec<SocketAddr>) -> io::Result<TcpStream> {
             }
         };
         keep_alive(&fd);
+        if as_balancer {
+            let _ = setsockopt(&fd, sockopt::IpBindAddressNoPort, &true); // else each port serves one connection, not one per replica
+            if let Err(e) = bind(fd.as_raw_fd(), &SockaddrStorage::from(SocketAddrV4::new(BALANCER, 0))) {
+                last = e.into();
+                continue;
+            }
+        }
         match connect(fd.as_raw_fd(), &SockaddrStorage::from(a)) {
             Ok(()) | Err(Errno::EINPROGRESS) => return Ok(TcpStream::from(fd)),
             Err(e) => last = e.into(),
@@ -216,18 +243,30 @@ fn dial(addrs: &mut Vec<SocketAddr>) -> io::Result<TcpStream> {
 /// Err: the connection is finished or broken.
 fn step(c: &mut Conn, buf: &mut [u8]) -> io::Result<()> {
     if let Some(rest) = &mut c.connecting {
-        match c.s[1].take_error() {
-            Ok(None) if c.s[1].peer_addr().is_ok() => {
+        let connected = match c.s[1].take_error() {
+            Ok(None) if c.awaits => match (&c.s[1]).read(&mut [0]) {
+                Ok(1) => Ok(true),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+                _ => Err(ErrorKind::ConnectionRefused.into()), // closed without `READY`
+            },
+            Ok(None) => Ok(c.s[1].peer_addr().is_ok()),
+            Ok(Some(e)) | Err(e) => Err(e),
+        };
+        match connected {
+            Ok(true) => {
                 c.connecting = None;
                 let _ = c.s[1].set_nodelay(true);
+                if c.tells {
+                    (&c.s[0]).write_all(&[READY])?;
+                }
             }
-            Ok(None) => return Ok(()), // still connecting
-            Ok(Some(e)) | Err(e) if rest.is_empty() => {
+            Ok(false) => return Ok(()), // still connecting
+            Err(e) if rest.is_empty() => {
                 complain("dropped a connection", &e);
                 return Err(e);
             }
             _ => {
-                c.s[1] = dial(rest).inspect_err(|e| complain("dropped a connection", e))?;
+                c.s[1] = dial(rest, c.awaits).inspect_err(|e| complain("dropped a connection", e))?;
                 c.ev[1] = EpollFlags::empty(); // the old socket left epoll when it closed
                 return Ok(());
             }
@@ -284,7 +323,7 @@ fn sync(ep: &Epoll, id: usize, c: &mut Conn) -> io::Result<()> {
         let mut want = EpollFlags::empty();
         if c.connecting.is_some() {
             if i == 1 {
-                want = EpollFlags::EPOLLOUT;
+                want = if c.awaits { EpollFlags::EPOLLIN } else { EpollFlags::EPOLLOUT }; // a failure wakes us either way
             }
         } else {
             if !c.eof[i] && c.pending[i].is_empty() {
@@ -373,6 +412,26 @@ mod tests {
         let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again at once
         let via = forwarder(vec![dead, backend()]);
         assert_eq!(round_trip(via, b"hello"), b"hello");
+    }
+
+    #[test]
+    fn balances_past_a_replica_whose_app_refuses() {
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (broken, fine) = (forwarder(vec![dead]), forwarder(vec![backend()]));
+        let balancer = |to: Vec<SocketAddr>| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            thread::spawn(move || balance(vec![(l, Arc::new(move || to.clone()))]));
+            a
+        };
+        let via = balancer(vec![broken, fine]);
+        for _ in 0..50 {
+            assert_eq!(round_trip(via, b"hello"), b"hello");
+        }
+        assert_eq!(round_trip(fine, b"hello"), b"hello", "others see nothing of it");
+        let mut v = vec![];
+        let n = TcpStream::connect(balancer(vec![broken])).unwrap().read_to_end(&mut v);
+        assert!(n.map_or(true, |n| n == 0));
     }
 
     #[test]
