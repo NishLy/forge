@@ -49,6 +49,8 @@ hard-coded IP never matches a name rule.
 
 Steps are detected from Cargo.toml, package.json, pyproject.toml/requirements.txt and go.mod. A step
 in `forge.build.toml` with the same name replaces the detected step; other names add new steps.
+A detected Cargo, Go or Python step runs again after a change to any file in the project dir, except
+outputs, `target/`, `.git/` and `.venv/`. Files outside the project dir (`../lib`) are not looked at.
 
 ```toml
 [build.gen]

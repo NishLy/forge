@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,7 +58,7 @@ pub fn key(step: &Step, inputs: &[(String, String)], dep_keys: &[String]) -> Str
         h.update((s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
     };
-    field("forge-build-v1");
+    field("forge-build-v2");
     field(&step.cmd);
     for (k, v) in &step.env {
         field(k);
@@ -97,18 +98,29 @@ fn seg_match(p: &[u8], s: &[u8]) -> bool {
     }
 }
 
-/// Files under `root/rel` as '/'-separated paths, skipping hidden dirs and `skip` (other steps' outputs).
-fn walk(root: &Path, rel: &str, skip: &[PathBuf], out: &mut Vec<String>) -> Result<()> {
+/// Files and links under `root/rel` as '/'-separated paths, without what the globs in `skip` match (what builds write)
+/// and, unless `hidden`, without hidden dirs.
+fn walk(root: &Path, rel: &str, hidden: bool, skip: &[String], out: &mut Vec<String>) -> Result<()> {
     let dir = root.join(rel);
-    for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+    let entries = match fs::read_dir(&dir) {
+        // Gone meanwhile, or a container's data: what we can't read, a step can't either.
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => return Ok(()),
+        r => r.with_context(|| format!("read {}", dir.display()))?,
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-        if entry.file_type()?.is_dir() {
-            if !name.starts_with('.') && !skip.iter().any(|s| s == Path::new(&child)) {
-                walk(root, &child, skip, out)?;
+        let segs: Vec<&str> = child.split('/').collect();
+        if skip.iter().any(|s| glob_match(&s.split('/').collect::<Vec<_>>(), &segs)) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if hidden || !name.starts_with('.') {
+                walk(root, &child, hidden, skip, out)?;
             }
-        } else {
+        } else if kind.is_file() || kind.is_symlink() {
             out.push(child);
         }
     }
@@ -126,6 +138,15 @@ fn collect_outputs(root: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> 
         collect_outputs(root, &format!("{rel}/{}", entry?.file_name().to_string_lossy()), out)?;
     }
     Ok(())
+}
+
+/// The target of a link that leads to a directory or nowhere: there the link itself is the input, not a file behind it.
+// shortcut: what such a link to a directory outside the project leads to isn't hashed, follow it if projects depend on that.
+fn bare_link(path: &Path) -> Option<String> {
+    if fs::metadata(path).is_ok_and(|m| !m.is_dir()) {
+        return None;
+    }
+    fs::read_link(path).ok().map(|t| t.to_string_lossy().into_owned())
 }
 
 pub fn is_exec(meta: &fs::Metadata) -> bool {
@@ -175,15 +196,16 @@ impl Cache {
     }
 
     /// Expand input patterns (files, dirs, `*`/`?`/`**` globs) to sorted (path, sha256) pairs.
-    pub fn inputs(&self, patterns: &[String], skip: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    /// Hidden directories only match a pattern that names them, such as `.cargo` or `**/.*/**`.
+    pub fn inputs(&self, patterns: &[String], skip: &[String]) -> Result<Vec<(String, String)>> {
         let mut files = Vec::new();
         for pat in patterns {
             let pat = pat.trim_start_matches("./");
             if !has_wild(pat) {
                 let path = self.root.join(pat);
                 if path.is_dir() {
-                    walk(&self.root, pat, skip, &mut files)?;
-                } else if path.exists() {
+                    walk(&self.root, pat, false, skip, &mut files)?;
+                } else if path.symlink_metadata().is_ok() {
                     files.push(pat.to_string());
                 } else {
                     bail!("input {pat} does not exist");
@@ -191,19 +213,23 @@ impl Cache {
                 continue;
             }
             let segs: Vec<&str> = pat.split('/').collect();
-            let prefix = segs.iter().take_while(|s| !has_wild(s)).copied().collect::<Vec<_>>().join("/");
+            let (fixed, wild) = segs.split_at(segs.iter().take_while(|s| !has_wild(s)).count());
+            let prefix = fixed.join("/");
             if !self.root.join(&prefix).is_dir() {
                 continue; // a glob may match nothing
             }
             let mut found = Vec::new();
-            walk(&self.root, &prefix, skip, &mut found)?;
+            walk(&self.root, &prefix, wild.iter().any(|s| s.starts_with('.')), skip, &mut found)?;
             files.extend(found.into_iter().filter(|f| glob_match(&segs, &f.split('/').collect::<Vec<_>>())));
         }
         files.sort();
         files.dedup();
-        files.into_iter().map(|f| {
-            let sha = self.hash(&f)?;
-            Ok((f, sha))
+        let sha = |f: &str| bare_link(&self.root.join(f)).map_or_else(|| self.hash(f), |target| Ok(hex(&Sha256::digest(target))));
+        files.into_iter().filter_map(|f| match sha(&f) {
+            Ok(sha) => Some(Ok((f, sha))),
+            // As in `walk`.
+            Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied)) => None,
+            Err(e) => Some(Err(e)),
         }).collect()
     }
 
@@ -339,7 +365,15 @@ impl Cache {
     pub fn input_tree(&self, inputs: &[(String, String)], dep_keys: &[String]) -> Result<String> {
         let mut tree = String::new();
         for (rel, sha) in inputs {
-            let kind = if is_exec(&fs::metadata(self.root.join(rel))?) { 'x' } else { 'f' };
+            let path = self.root.join(rel);
+            let kind = if let Some(target) = bare_link(&path) {
+                self.put_blob(sha, target.as_bytes())?;
+                'l'
+            } else if is_exec(&fs::metadata(&path)?) {
+                'x'
+            } else {
+                'f'
+            };
             tree.push_str(&format!("{kind} {sha} {rel}\n"));
         }
         for k in dep_keys {
@@ -421,6 +455,34 @@ pub mod tests {
         fs::write(root.join("src/a.rs"), "changed").unwrap(); // size changes, so it is rehashed
         assert_ne!(cache.hash("src/a.rs").unwrap(), "poisoned");
         assert!(cache.inputs(&["missing.txt".into()], &[]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn globs_take_links_and_hidden_dirs_but_not_what_builds_write() {
+        use std::os::unix::fs::symlink;
+        let d = tmpdir("walk");
+        let root = d.join("proj");
+        for f in ["a/real", ".cargo/config.toml", ".git/HEAD", "sub/.well-known/x", "target/out", "made"] {
+            fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            fs::write(root.join(f), "1").unwrap();
+        }
+        symlink("a", root.join("dir")).unwrap();
+        symlink("nowhere", root.join("dangling")).unwrap();
+        nix::unistd::mkfifo(&root.join("fifo"), nix::sys::stat::Mode::S_IRWXU).unwrap(); // reading it would hang
+        let cache = Cache::open(&d.join("cache"), &root).unwrap();
+        let skip = ["target", "made", "**/.git"].map(String::from);
+        let find = |p: &[&str]| cache.inputs(&p.iter().map(|p| p.to_string()).collect::<Vec<_>>(), &skip).unwrap();
+        let names = |v: &[(String, String)]| v.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(" ");
+        assert_eq!(names(&find(&["**"])), "a/real dangling dir");
+        let all = find(&["**", "**/.*/**"]);
+        assert_eq!(names(&all), ".cargo/config.toml a/real dangling dir sub/.well-known/x");
+        // A worker gets the links as links.
+        let tree = cache.input_tree(&all, &[]).unwrap();
+        assert!(tree.contains(&format!("l {} dir\n", hex(&Sha256::digest("a")))), "{tree}");
+        fs::remove_file(root.join("dir")).unwrap();
+        symlink("sub", root.join("dir")).unwrap();
+        assert_ne!(find(&["**", "**/.*/**"]), all, "a link that leads elsewhere is a change");
     }
 
     #[test]
