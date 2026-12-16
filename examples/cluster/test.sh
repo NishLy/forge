@@ -69,6 +69,7 @@ for img in redis:alpine python:3-alpine; do
 done
 for i in 1 2 3; do start_agent $i; done
 check "agent rejects a wrong token" bash -c "sleep 1; [ \$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer nope' http://127.0.0.1:17801/node) = 401 ]"
+check "other users can't read its state and logs" [ "$(stat -c %a node1/forge/agent node1/forge/agent/state.json | tr '\n' ' ')" = "700 600 " ]
 start_ctl
 check "3 greet replicas healthy" wait_until 120 healthy greet 3
 check "store healthy (redis health check)" wait_until 30 healthy store 1

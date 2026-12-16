@@ -106,6 +106,7 @@ pub fn run(cmd: Cmd) -> Result<()> {
             }
             let ns = c.namespace_or(render.project.namespace.as_deref());
             let (name, objects) = manifests(&render, &ns)?;
+            println!("deploying project {name} to {} (context {}), namespace {ns}", c.server, c.context);
             deploy::deploy(&c, &ns, &name, &objects, Duration::from_secs(timeout), Duration::from_secs(2))
         }
         Cmd::Status { project: p, cluster } => {

@@ -186,6 +186,7 @@ pub fn up(file: &Path) -> Result<()> {
         }
         stop_left(&st);
     }
+    crate::fwd::raise_nofile();
     let log = detach::log_path(file)?;
     fs::create_dir_all(state_dir(&project))?;
     if old.is_none() {
@@ -765,7 +766,7 @@ impl Ctl {
 }
 
 /// The state holds the services' environment, which may have passwords.
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(super) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
     f.write_all(data)
@@ -803,14 +804,13 @@ pub(super) fn run_command(exe: &Path, spec: &Spec, name: &str, net: Vec<String>,
     for v in &spec.volumes {
         cmd.args(["-v", v]);
     }
-    for e in &spec.env {
-        cmd.args(["-e", e]);
-    }
+    crate::pass_env(&mut cmd, spec.env.iter().filter_map(|e| e.split_once('=')));
     for ((_, ctr), p) in spec.ports.iter().zip(publish.1) {
         cmd.args(["-p", &format!("{}:{p}:{ctr}", publish.0)]);
     }
     cmd.arg(&spec.target).arg("--").args(&spec.cmd);
     cmd.stdin(Stdio::null()).process_group(0);
+    unsafe { cmd.pre_exec(|| Ok(crate::fwd::restore_nofile())) };
     if let Some(cg) = cgroup {
         let procs = CString::new(cg.join("cgroup.procs").into_os_string().into_encoded_bytes())?;
         // Join the cgroup before exec, so the whole container starts inside it. Syscalls only: we just forked.

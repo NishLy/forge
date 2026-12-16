@@ -71,6 +71,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
                     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
                         unsafe { signal(sig, SigHandler::SigDfl) }?; // CHILD's pid means nothing in here
                     }
+                    crate::fwd::raise_nofile(); // the container's command was forked before
                     // We live in the container's netns now: dial its loopback.
                     let ports = listeners
                         .into_iter()

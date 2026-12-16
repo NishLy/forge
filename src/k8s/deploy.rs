@@ -1,7 +1,7 @@
 //! Server-side apply, prune, and rollout tracking against the API server.
 
 use super::kubeconfig::Cluster;
-use super::render::selector;
+use super::render::{MANAGED_BY, PART_OF, selector};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +27,7 @@ fn list(c: &Cluster, kind: &str, ns: &str, project: &str) -> Result<Vec<Value>> 
 }
 
 pub fn deploy(c: &Cluster, ns: &str, project: &str, objects: &[Value], timeout: Duration, poll: Duration) -> Result<()> {
+    refuse_foreign(c, ns, project, objects)?;
     let mut rendered = BTreeSet::new();
     for o in objects {
         let (kind, name) = (o["kind"].as_str().unwrap_or_default(), o["metadata"]["name"].as_str().unwrap_or_default());
@@ -51,6 +52,27 @@ pub fn deploy(c: &Cluster, ns: &str, project: &str, objects: &[Value], timeout: 
     }
     let deployments = rendered.iter().filter(|(k, _)| *k == "Deployment").map(|(_, n)| n.to_string()).collect();
     rollout(c, ns, deployments, timeout, poll)
+}
+
+/// Applying takes an object over whoever made it, so first see that each is new or this project's. All before any is changed.
+fn refuse_foreign(c: &Cluster, ns: &str, project: &str, objects: &[Value]) -> Result<()> {
+    let mut foreign = vec![];
+    for o in objects {
+        let (kind, name) = (o["kind"].as_str().unwrap_or_default(), o["metadata"]["name"].as_str().unwrap_or_default());
+        let Some(live) = c.find(&format!("{}/{name}", collection(kind, ns)?))? else { continue };
+        let l = &live["metadata"]["labels"];
+        if l[MANAGED_BY] != "forge" || l[PART_OF] != project {
+            foreign.push(format!("{}/{name}", kind.to_lowercase()));
+        }
+    }
+    if !foreign.is_empty() {
+        let names = foreign.join(" ");
+        bail!(
+            "in namespace {ns}, {names} exist and are not labelled as forge's for project {project}; nothing was changed. Use another --namespace or service name, or, if they may be replaced, hand them over with:\n  \
+             kubectl -n {ns} label --overwrite {names} {MANAGED_BY}=forge {PART_OF}={project}"
+        );
+    }
+    Ok(())
 }
 
 /// Poll the Deployments until each has rolled out; fail fast on ProgressDeadlineExceeded.
@@ -140,6 +162,8 @@ mod tests {
         Ok,
         DeadlineExceeded,
         Stuck,
+        /// Another tool's Service `api` and another project's Deployment `cache` are in the way.
+        Foreign,
     }
 
     /// A fake API server on a thread: records every request and plays a Deployment rollout over a few polls.
@@ -184,6 +208,16 @@ mod tests {
                         let item = |n: &&str| json!({"metadata": {"name": n}, "spec": {"replicas": 2}, "status": {"readyReplicas": 1, "updatedReplicas": 2, "availableReplicas": 1}});
                         json!({"items": names.iter().map(item).collect::<Vec<_>>()})
                     }
+                    ("GET", _) if !seen.lock().unwrap().iter().any(|l: &String| l.starts_with("PATCH")) => {
+                        let labels = match route {
+                            "/api/v1/namespaces/ns/services/api" if mode == Mode::Foreign => json!({"app": "api"}),
+                            "/apis/apps/v1/namespaces/ns/deployments/cache" if mode == Mode::Foreign => json!({MANAGED_BY: "forge", PART_OF: "other"}),
+                            // Not there yet.
+                            "/api/v1/namespaces/ns/persistentvolumeclaims/cache" => json!(null),
+                            _ => json!({MANAGED_BY: "forge", PART_OF: "demo"}),
+                        };
+                        if labels.is_null() { json!({"code": 404, "message": "not found"}) } else { json!({"metadata": {"name": name, "labels": labels}}) }
+                    }
                     ("GET", _) => {
                         let n = polls.entry(name.clone()).or_default();
                         *n += 1;
@@ -202,7 +236,8 @@ mod tests {
                 seen.lock().unwrap().push(format!("{method} {path}"));
                 let reply = reply.to_string();
                 let mut conn = r.into_inner();
-                write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+                let status = if reply.starts_with("{\"code\":404") { "404 Not Found" } else { "200 OK" };
+                write!(conn, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
             }
         });
         let kubeconfig = format!(
@@ -245,7 +280,15 @@ mod tests {
             ]
         );
         let polls = log.iter().filter(|l| *l == "GET /apis/apps/v1/namespaces/ns/deployments/api").count();
-        assert_eq!(polls, 5, "4 steps in progress, then rolled out");
+        assert_eq!(polls, 1 + 5, "whose it is; then 4 steps in progress, then rolled out");
+    }
+
+    #[test]
+    fn leaves_objects_of_others_alone() {
+        let (c, log) = fake_api(Mode::Foreign);
+        let err = deploy(&c, "ns", "demo", &demo(), Duration::from_secs(10), Duration::from_millis(1)).unwrap_err().to_string();
+        assert!(err.contains("service/api deployment/cache exist"), "{err}");
+        assert!(log.lock().unwrap().iter().all(|l| l.starts_with("GET")));
     }
 
     #[test]

@@ -110,11 +110,13 @@ project it finds. Unchanged steps come from the cache. Only a Dockerfile gives a
   [what is supported](skills/forge/reference.md#dockerfile).
 - `forge.build.toml` and detected steps run **on the host**, not in a container, so build only code you trust.
 - `forge cache serve` shares a build cache between machines, and with `--exec` runs build steps too.
+  It needs a `--token-file` to listen on anything but loopback.
 
 ## More
 
 - **Desktop app:** a small window to manage projects, images and volumes. See [docs/ui.md](docs/ui.md).
 - **Kubernetes:** `forge k8s deploy` applies a `forge.toml` to a cluster, and `forge k8s render` prints the manifests.
+  It leaves objects alone that forge didn't make for this project, and stops.
 - **AI assistants:** `forge mcp` serves forge's commands as MCP tools ([config](examples/mcp.json)), and
   [skills/forge](skills/forge) is a Claude skill.
 
@@ -125,7 +127,9 @@ project it finds. Unchanged steps come from the cache. Only a Dockerfile gives a
 These work in their own tests but get less attention than `run`, `build`, `dev` and `up`, and may change or go.
 
 - **Several machines:** `forge agent` runs on each node and `forge cluster up` spreads the services over them,
-  over plain HTTP. A service with named volumes stays on the node that has them. See [examples/cluster](examples/cluster).
+  over plain HTTP, so use a private network or a VPN: an agent refuses other addresses without `--insecure-http`.
+  Every replica's port is open on its node's address. A service with named volumes stays on the node that has
+  them. See [examples/cluster](examples/cluster).
 - **Kubelet:** `forge cri` serves the Kubernetes CRI. Build with `--features cri`.
 - **Windows:** `forge.exe` is the command and the desktop app in one file. It runs Linux images and projects in
   a small VM of its own or in WSL 2, and Windows programs from a folder in an AppContainer. See

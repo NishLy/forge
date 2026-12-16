@@ -27,7 +27,7 @@ use super::agent::{HealthReq, NodeInfo, Rep as AgentRep, StartReq, volumes};
 use super::plan::{self, Action, Health, Seen, Want};
 use super::up::{Backends, DRAIN, GRACE, STOP, on_stop, proxy};
 use super::{State, alive, named_volume, project, wait_gone};
-use crate::config::Config;
+use crate::config::{Config, Service};
 use crate::image::data_dir;
 use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
@@ -100,7 +100,7 @@ impl Client {
         let nf: NodesFile = toml::from_str(&text).with_context(|| format!("in {}", nodes_file.display()))?;
         let tf = std::path::absolute(nodes_file)?.parent().unwrap().join(&nf.token_file);
         let token = fs::read_to_string(&tf).with_context(|| format!("token file {}", tf.display()))?.trim().to_string();
-        let agent = |secs| ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(secs))).build().into();
+        let agent = |secs| ureq::Agent::config_builder().proxy(None).http_status_as_error(false).timeout_global(Some(Duration::from_secs(secs))).build().into();
         Ok((Client { token, fast: agent(2), slow: agent(600) }, nf.nodes))
     }
 
@@ -196,6 +196,23 @@ struct Ctl {
     proxies: HashMap<SocketAddr, Backends>,
 }
 
+/// What a service asks to keep closed, or to reach, that a cluster doesn't give it.
+fn exposed(name: &str, s: &Service, publish: &[(SocketAddr, u16)]) -> Vec<String> {
+    let mut out = vec![];
+    for (addr, ctr) in publish.iter().filter(|(a, _)| a.ip().is_loopback()) {
+        out.push(format!("warning: service {name}: {addr} is only where this machine listens; port {ctr} of each replica is also open, without a password, to whoever reaches its node's address"));
+    }
+    if !s.ingress.is_empty() {
+        out.push(format!("warning: service {name}: `ingress` does nothing in a cluster; whoever reaches a node's address can connect"));
+    }
+    if !s.egress.is_empty() {
+        out.push(format!("warning: service {name}: `egress` is ignored: replicas in a cluster reach no outside address at all"));
+    } else if s.internet {
+        out.push(format!("service {name}: replicas in a cluster have no internet access"));
+    }
+    out
+}
+
 fn state_dir(project: &str) -> PathBuf {
     data_dir().join("cluster").join(project)
 }
@@ -212,6 +229,7 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
         bail!("project {project} is already up (controller pid {})", st.controller);
     }
     let (client, addrs) = Client::new(nodes_file)?;
+    crate::fwd::raise_nofile();
     fs::create_dir_all(state_dir(&project))?;
     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         unsafe { signal(sig, SigHandler::Handler(on_stop)) }?;
@@ -263,6 +281,9 @@ impl Ctl {
                 }
             }
             let publish: Vec<(SocketAddr, u16)> = s.ports.iter().map(|p| crate::parse_port(p)).collect::<Result<_>>().with_context(|| format!("service {name}"))?;
+            for w in exposed(name, s, &publish) {
+                eprintln!("forge: {w}");
+            }
             let hc = s.health.as_ref();
             let mut req = StartReq {
                 project: self.project.clone(),
@@ -656,6 +677,16 @@ pub fn down(file: &Path, nodes_file: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_what_a_cluster_leaves_open() {
+        let cfg = Config::parse("[services.a]\nimage='x'\ninternet=false\ningress=['b']\n[services.b]\nimage='x'\negress=['a.com']\n[services.c]\nimage='x'\ninternet=false").unwrap();
+        let said = |n: &str, at: &str| exposed(n, &cfg.services[n], &[(at.parse().unwrap(), 6379)]).join("\n");
+        let a = said("a", "127.0.0.1:1");
+        assert!(a.contains("port 6379 of each replica is also open") && a.contains("`ingress` does nothing"), "{a}");
+        assert!(said("b", "10.0.0.1:1").contains("`egress` is ignored"));
+        assert_eq!(said("c", "10.0.0.1:1"), "");
+    }
 
     fn load(free_cpus: f64, same_service: usize, replicas: usize) -> Option<Load> {
         Some(Load { free_cpus, free_memory_mb: 1024, same_service, replicas })

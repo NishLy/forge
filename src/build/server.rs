@@ -64,6 +64,9 @@ pub fn serve(listen: &str, dir: &Path, token_file: Option<&Path>, max_size_mb: O
             Some(Sha256::digest(t.as_bytes()).into())
         }
         None if exec => bail!("--exec runs any command a client sends; it needs --token-file"),
+        None if !std::net::ToSocketAddrs::to_socket_addrs(listen).with_context(|| format!("listen on {listen}"))?.all(|a| a.ip().is_loopback()) => {
+            bail!("--listen {listen}: whoever reaches this cache can change what others' builds produce; give it a --token-file, or listen on 127.0.0.1")
+        }
         None => None,
     };
     let st = State::open(dir, token, max_size_mb.map(|m| m << 20), exec)?;
@@ -325,6 +328,11 @@ mod tests {
         // An exec worker refuses to start without a token.
         let err = serve("127.0.0.1:0", &d, None, None, true).unwrap_err();
         assert!(err.to_string().contains("--token-file"), "{err}");
+        // So does a plain cache that other machines can reach.
+        for listen in ["0.0.0.0:0", "[::]:0"] {
+            let err = serve(listen, &d, None, None, false).unwrap_err();
+            assert!(err.to_string().contains("--token-file"), "{err}");
+        }
     }
 
     #[cfg(unix)]

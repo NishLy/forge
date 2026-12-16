@@ -19,6 +19,7 @@ health = { cmd = ["wget", "-qO-", "http://127.0.0.1/"], interval_secs = 1 }
 [services.locked]
 image = "alpine"
 cmd = ["sleep", "infinity"]
+env = { TOKEN = "crash-test-secret" }
 egress = ["example.com:80"]
 
 [services.noisy]
@@ -42,8 +43,15 @@ nothing_left() { ! pgrep -f "forge run --name (web|noisy|locked)-|forge net --ke
 cleanup() { [ -n "${load:-}" ] && kill "$load" 2>/dev/null; "$FORGE" down >/dev/null 2>&1; rm -rf "$work"; }
 trap cleanup EXIT
 
+ulimit -Sn 1000
 "$FORGE" up -d || exit 1
 check "up" until_ 120 is web 2
+check "a service gets its env" [ "$("$FORGE" exec -f forge.toml locked-1 -- sh -c 'echo $TOKEN')" = crash-test-secret ]
+# The pattern must not be in our own command line.
+check "... which no command line shows" eval '! cat /proc/[0-9]*/cmdline 2>/dev/null | grep -qa "crash-test-[s]ecret"'
+limit() { awk '/^Max open files/ { print $4 }' "/proc/$1/limits"; }
+check "the controller may open more files than we" [ "$(limit "$(field controller)")" -gt 1000 ]
+check "... but not a service's command" [ "$("$FORGE" exec -f forge.toml locked-1 -- awk '/^Max open files/ { print $4 }' /proc/1/limits)" = 1000 ]
 
 (while true; do curl -s -o /dev/null -m 10 -w '%{exitcode} %{http_code}\n' "$URL"; sleep 0.02; done > requests) & load=$!
 before=$(pids)

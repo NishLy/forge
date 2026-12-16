@@ -56,6 +56,7 @@ pub fn probe(run_pid: u32, p: &Probe, timeout: Duration) -> bool {
                 if crate::linux::close_inherited().is_err() {
                     return 126;
                 }
+                crate::fwd::restore_nofile();
                 let env = crate::dev::app_env(app);
                 // execvpe looks in our PATH, not in `env`'s.
                 if let Some(path) = env.iter().find(|v| v.to_bytes().starts_with(b"PATH=")) {

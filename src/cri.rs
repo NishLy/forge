@@ -66,6 +66,9 @@ struct State {
     images: Vec<String>,
 }
 
+/// The variable that hands a [`Launch`] over: command lines are public, and it has the container's environment.
+const LAUNCH: &str = "FORGE_CRI_LAUNCH";
+
 /// What a launcher needs to start one container.
 #[derive(Serialize, Deserialize)]
 struct Launch {
@@ -78,10 +81,10 @@ struct Launch {
 #[derive(Clone)]
 struct Cri(Arc<Mutex<State>>);
 
-pub fn main(listen: Option<String>, launch_json: Option<String>) -> Result<()> {
+pub fn main(listen: Option<String>, launched: bool) -> Result<()> {
     // Before any runtime exists: linux::run unshares namespaces, which needs a single-threaded process.
-    if let Some(json) = launch_json {
-        std::process::exit(launch(&json)?);
+    if launched {
+        std::process::exit(launch(&std::env::var(LAUNCH).context(LAUNCH)?)?);
     }
     let listen = listen.unwrap_or_else(|| format!("unix:///run/user/{}/forge/cri.sock", nix::unistd::getuid()));
     let path = PathBuf::from(listen.strip_prefix("unix://").context("--listen: only unix:// sockets are supported")?);
@@ -495,7 +498,8 @@ impl RuntimeService for Cri {
         };
         let json = serde_json::to_string(&launch).map_err(internal)?;
         let mut child = tokio::process::Command::new(std::env::current_exe().map_err(internal)?)
-            .args(["cri", "--launch", &json])
+            .args(["cri", "--launch"])
+            .env(LAUNCH, json)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

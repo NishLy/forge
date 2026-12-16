@@ -15,7 +15,7 @@
 //! no longer our children. A replica that was stopping is stopped again.
 
 use super::health;
-use super::up::{GRACE, Spec, cgroup, cgroup_parent, probe_for, run_command};
+use super::up::{GRACE, Spec, cgroup, cgroup_parent, probe_for, run_command, write_private};
 use super::{alive, named_volume, volume_arg};
 use crate::image::data_dir;
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -120,13 +121,17 @@ struct Agent {
 
 type Reply = std::result::Result<Value, (u16, String)>;
 
-pub fn agent(listen: SocketAddr, token_file: &Path, name: Option<String>, cpus: Option<f64>, memory_mb: Option<u64>) -> Result<()> {
+pub fn agent(listen: SocketAddr, token_file: &Path, insecure_http: bool, name: Option<String>, cpus: Option<f64>, memory_mb: Option<u64>) -> Result<()> {
+    if !insecure_http && !private(listen.ip()) {
+        bail!("--listen {listen}: anyone who can reach that address or sits on the way could read the token, which is sent unencrypted; use a private or VPN (WireGuard, Tailscale) address, or accept it with --insecure-http");
+    }
     let token = fs::read_to_string(token_file).with_context(|| format!("token file {}", token_file.display()))?.trim().to_string();
     if token.len() < 16 {
         bail!("{}: token must be at least 16 characters", token_file.display());
     }
     let dir = data_dir().join("agent");
     fs::create_dir_all(dir.join("logs"))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?; // the state and the logs may have secrets
     let st: AgentState = fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     if st.pid != std::process::id() && alive(st.pid, "agent") {
         bail!("an agent (pid {}) already uses {}", st.pid, dir.display());
@@ -171,6 +176,15 @@ pub fn agent(listen: SocketAddr, token_file: &Path, name: Option<String>, cpus: 
         thread::spawn(move || a.handle(req));
     }
     Ok(())
+}
+
+/// An address that only this machine, its own network or a VPN reaches.
+fn private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        // 100.64.0.0/10 is shared address space, which Tailscale uses.
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || u32::from(ip) >> 22 == 0x6440_0000 >> 22,
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
 }
 
 fn mem_total_mb() -> u64 {
@@ -405,7 +419,7 @@ impl Agent {
     fn save(&self, reps: &[Rep]) {
         let st = AgentState { pid: std::process::id(), replicas: reps.to_vec(), volumes: self.used.lock().unwrap().clone() };
         let tmp = self.dir.join("state.json.tmp");
-        let res = serde_json::to_vec_pretty(&st).map_err(std::io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, self.dir.join("state.json")));
+        let res = serde_json::to_vec_pretty(&st).map_err(std::io::Error::other).and_then(|b| write_private(&tmp, &b)).and_then(|_| fs::rename(&tmp, self.dir.join("state.json")));
         if let Err(e) = res {
             eprintln!("forge agent: write state: {e}");
         }
@@ -453,6 +467,16 @@ mod tests {
         // An agent from before this says nothing, which isn't the same as having none.
         let old: NodeInfo = serde_json::from_str(r#"{"name":"a","cpus":1.0,"memory_mb":1,"used_cpus":0.0,"used_memory_mb":0,"replicas":0}"#).unwrap();
         assert_eq!(old.volumes, None);
+    }
+
+    #[test]
+    fn plain_http_stays_on_private_addresses() {
+        for (ip, ok) in [("127.0.0.2", true), ("10.0.0.5", true), ("192.168.1.2", true), ("100.101.1.2", true), ("100.128.0.1", false), ("169.254.1.1", true), ("::1", true), ("fd00::1", true), ("fe80::1", true), ("::ffff:10.0.0.1", true),
+            ("0.0.0.0", false), ("::", false), ("8.8.8.8", false), ("100.63.0.1", false), ("2001:db8::1", false), ("::ffff:8.8.8.8", false)] {
+            assert_eq!(private(ip.parse().unwrap()), ok, "{ip}");
+        }
+        let err = agent("0.0.0.0:0".parse().unwrap(), Path::new("/no/token"), false, None, None, None).unwrap_err();
+        assert!(err.to_string().contains("--insecure-http"), "{err}");
     }
 
     #[test]
