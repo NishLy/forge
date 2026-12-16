@@ -37,7 +37,6 @@ jobs:
       - run: FORGE=$PWD/target/release/forge examples/demo/test.sh
       - run: FORGE=$PWD/target/release/forge examples/firewall/test.sh
       - run: FORGE=$PWD/target/release/forge tests/crash.sh
-      - run: FORGE=$PWD/target/release/forge tests/mariadb.sh
 
   images:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

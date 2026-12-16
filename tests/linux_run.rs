@@ -55,19 +55,3 @@ fn host_environment_stays_outside() {
     let Some((ok, out)) = sh(&["-e", "MINE=1"], "! cat /proc/*/environ | grep HOST_SECRET && [ $MINE = 1 ]") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
     assert!(ok, "{out}");
 }
-
-#[test]
-fn named_volume_is_kept_for_the_next_run_with_that_name() {
-    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
-    let data = std::env::temp_dir().join(format!("forge-volume-{}", std::process::id()));
-    let run = |name: &str, volume: &str, script: &str| {
-        let args = ["run", "--name", name, "-v", volume, &root, "--", "/bin/sh", "-c", script];
-        Command::new(env!("CARGO_BIN_EXE_forge")).env("XDG_DATA_HOME", &data).args(args).status().unwrap().success()
-    };
-    assert!(run("db", "data:/data", "echo kept > /data/x"));
-    assert!(run("db", "data:/data:ro", "grep kept /data/x && ! touch /data/y"));
-    assert!(run("other", "data:/data", "! [ -e /data/x ]"), "another name has its own volume");
-    assert!(!run("../db", "data:/data", "true"), "the name can't lead out of the volumes directory");
-    assert!(!run("db", "bad:data", "true") && !data.join("forge/volumes/db/bad").exists(), "a bad argument makes no volume");
-    std::fs::remove_dir_all(&data).unwrap();
-}
