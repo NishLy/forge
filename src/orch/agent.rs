@@ -15,7 +15,7 @@
 //! no longer our children. A replica that was stopping is stopped again.
 
 use super::health;
-use super::up::{GRACE, Spec, cgroup, cgroup_parent, probe_for, run_command};
+use super::up::{GRACE, Spec, cgroup, cgroup_parent, probe_for, run_command, write_private};
 use super::{alive, named_volume, volume_arg};
 use crate::image::data_dir;
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,6 +27,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -122,6 +123,7 @@ pub fn agent(listen: SocketAddr, token_file: &Path, insecure_http: bool, name: O
     }
     let dir = data_dir().join("agent");
     fs::create_dir_all(dir.join("logs"))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?; // the state and the logs may have secrets
     let st: AgentState = fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     if st.pid != std::process::id() && alive(st.pid, "agent") {
         bail!("an agent (pid {}) already uses {}", st.pid, dir.display());
@@ -381,7 +383,7 @@ impl Agent {
     fn save(&self, reps: &[Rep]) {
         let st = AgentState { pid: std::process::id(), replicas: reps.to_vec() };
         let tmp = self.dir.join("state.json.tmp");
-        let res = serde_json::to_vec_pretty(&st).map_err(std::io::Error::other).and_then(|b| fs::write(&tmp, b)).and_then(|_| fs::rename(&tmp, self.dir.join("state.json")));
+        let res = serde_json::to_vec_pretty(&st).map_err(std::io::Error::other).and_then(|b| write_private(&tmp, &b)).and_then(|_| fs::rename(&tmp, self.dir.join("state.json")));
         if let Err(e) = res {
             eprintln!("forge agent: write state: {e}");
         }

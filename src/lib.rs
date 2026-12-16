@@ -47,7 +47,7 @@ enum Cmd {
         /// Forward a host TCP port into the container: [IP:]HOST_PORT:CONTAINER_PORT. Linux only.
         #[arg(short, long = "publish")]
         publish: Vec<String>,
-        /// Set an environment variable: KEY=VALUE.
+        /// Set an environment variable: KEY=VALUE, or KEY to take the value from forge's own environment.
         #[arg(short, long = "env")]
         env: Vec<String>,
         /// Join the project network held by this `forge net` pid (used by `dev`/`up`). Linux only.
@@ -298,9 +298,9 @@ enum Cmd {
         /// Socket to serve on [default: unix:///run/user/$UID/forge/cri.sock].
         #[arg(long, value_name = "unix:///PATH")]
         listen: Option<String>,
-        /// Internal: run one CRI container from this JSON, as the server's child.
+        /// Internal: run one CRI container, described in $FORGE_CRI_LAUNCH, as the server's child.
         #[arg(long, hide = true)]
-        launch: Option<String>,
+        launch: bool,
     },
     /// Serve forge's commands as Model Context Protocol tools over stdio, for Claude and other MCP clients. Linux only.
     Mcp,
@@ -404,6 +404,27 @@ fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
         Err(_) => host.parse().with_context(bad)?,
     };
     Ok((host, ctr))
+}
+
+/// Where a parent `forge` puts the value of `-e KEY`. Not under KEY itself: a service's PATH or LD_PRELOAD is not for forge.
+const ENV_PREFIX: &str = "FORGE_RUN_ENV_";
+
+/// Give a `forge run` child these variables for its container, with only their names on the command line, which every local user can read.
+#[cfg(target_os = "linux")]
+fn pass_env<'a>(cmd: &mut std::process::Command, env: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    for (k, v) in env.into_iter().filter(|(k, _)| !k.is_empty()) {
+        cmd.arg(format!("--env={k}")).env(format!("{ENV_PREFIX}{k}"), v);
+    }
+}
+
+/// `-e KEY=VALUE` as it is; `-e KEY` with the value that [`pass_env`] or else the user's environment has for it, if any.
+fn env_arg(e: String) -> Result<Option<String>> {
+    if e.contains('=') {
+        return Ok(Some(e));
+    }
+    let Some(v) = std::env::var_os(format!("{ENV_PREFIX}{e}")).or_else(|| std::env::var_os(&e)) else { return Ok(None) };
+    let v = v.into_string().ok().with_context(|| format!("-e {e}: its value is not UTF-8"))?;
+    Ok(Some(format!("{e}={v}")))
 }
 
 /// What a live `forge run` process was started with: its image (or rootfs dir) and `-v` arguments.
@@ -643,7 +664,9 @@ pub fn main() -> Result<()> {
     if spec.cmd.is_empty() {
         bail!("no command given and the image has none");
     }
-    spec.env.extend(env);
+    for e in env {
+        spec.env.extend(env_arg(e)?);
+    }
     if let Ok(term) = std::env::var("TERM") {
         spec.env.push(format!("TERM={term}"));
     }
@@ -668,6 +691,18 @@ mod tests {
         assert_eq!(parse_port("127.0.0.1:8080:80").unwrap(), (([127, 0, 0, 1], 8080).into(), 80));
         assert!(parse_port("8080").is_err());
         assert!(parse_port("x:80").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn passes_env_off_the_command_line() {
+        let mut cmd = std::process::Command::new("forge");
+        pass_env(&mut cmd, [("DB_PASSWORD", "s3cret"), ("LD_PRELOAD", "/x.so"), ("", "y")]);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--env=DB_PASSWORD", "--env=LD_PRELOAD"]);
+        let env: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap())).collect();
+        assert_eq!(env, [("FORGE_RUN_ENV_DB_PASSWORD", "s3cret"), ("FORGE_RUN_ENV_LD_PRELOAD", "/x.so")]);
+        assert_eq!(env_arg("A=b=c".into()).unwrap().as_deref(), Some("A=b=c"));
+        assert_eq!(env_arg("FORGE_TEST_UNSET".into()).unwrap(), None);
     }
 
     #[cfg(unix)]

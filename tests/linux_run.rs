@@ -55,3 +55,16 @@ fn host_environment_stays_outside() {
     let Some((ok, out)) = sh(&["-e", "MINE=1"], "! cat /proc/*/environ | grep HOST_SECRET && [ $MINE = 1 ]") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
     assert!(ok, "{out}");
 }
+
+/// How `up` and `dev` hand a service its environment.
+#[test]
+fn env_by_name_reaches_only_the_container() {
+    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    let script = "[ $PASSWORD = s3cret ] && [ $HOST = h ] && [ $LD_PRELOAD = /none.so ] && [ -z \"${UNSET+x}\" ] && ! cat /proc/*/environ | grep FORGE_RUN";
+    let out = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .envs([("FORGE_RUN_ENV_PASSWORD", "s3cret"), ("PASSWORD", "not this"), ("HOST", "h"), ("FORGE_RUN_ENV_LD_PRELOAD", "/none.so")])
+        .args(["run", "--env=PASSWORD", "-e", "HOST", "-e", "UNSET", "-e", "LD_PRELOAD", &root, "--", "/bin/sh", "-c", script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
