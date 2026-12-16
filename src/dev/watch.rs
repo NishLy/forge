@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime};
 const DELAY: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(500);
 // `rootfs` is what a `build` service's build produces; watching it would restart the service twice per edit.
-const IGNORED: [&str; 4] = ["target", ".git", "node_modules", "rootfs"];
+// Python in a container with the sources mounted writes `__pycache__` after each edit.
+const IGNORED: [&str; 5] = ["target", ".git", "node_modules", "rootfs", "__pycache__"];
 
 /// Watches directories or files recursively: with the kernel's events, or by looking again where there are none.
 pub struct Watch {
@@ -52,6 +53,14 @@ impl Watch {
             paths.extend(self.seen.iter().filter(|(p, f)| old.get(*p) != Some(f)).map(|(p, _)| p.clone()));
             paths.extend(old.into_keys().filter(|p| !self.seen.contains_key(p)));
         }
+        paths
+    }
+
+    /// All that changed until now.
+    pub fn drain(&mut self) -> Vec<PathBuf> {
+        self.next = Instant::now(); // look at the polled files too
+        let mut paths = self.changes(Duration::from_millis(20)); // the last events may be on their way
+        paths.extend(self.events.try_iter());
         paths
     }
 

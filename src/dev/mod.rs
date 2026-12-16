@@ -29,6 +29,8 @@ extern "C" fn on_stop(_: libc::c_int) {
 const UP_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(100);
+/// Builds in a row because files change during each one.
+const REBUILDS: usize = 3;
 
 struct Dev<'a> {
     cfg: &'a Config,
@@ -74,27 +76,37 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
         only,
         debug,
     };
-    dev.prepare()?;
+    // Watching starts before the first build, so that an edit during it counts.
     let roots = dev.watch_roots()?;
     let mut watch = watch::Watch::new(&roots.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
+    dev.prepare(&mut watch, &roots)?;
 
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         unsafe { libc::signal(sig, on_stop as *const () as libc::sighandler_t) };
     }
     let res = dev.order.clone().into_iter().try_for_each(|n| dev.start(n));
     if res.is_ok() {
-        // No drain here: builds ran before the watcher existed and containers only write under the
-        // ignored `rootfs`, so anything seen now is a real edit (e.g. one saved while services started).
+        // `prepare` took what the builds wrote, so anything seen now is an edit (e.g. one saved while services started).
         let mut pending = watch::Debounce::default();
+        // What changed during the last restart, while one restart follows from another.
+        let mut before: Vec<PathBuf> = vec![];
         while !STOP.load(Ordering::Relaxed) {
-            for p in watch.changes(TICK) {
-                let hit = roots.iter().filter(|(_, r)| watch::matches(r, &p)).map(|(s, _)| s.to_string());
+            let hit = services(&roots, &watch.changes(TICK));
+            if !hit.is_empty() {
+                before.clear();
                 pending.add(hit, Instant::now());
             }
             if let Some(changed) = pending.take(Instant::now()) {
-                dev.restart(&changed);
-                // Builds and restarts write into watched dirs; those writes are not edits.
-                watch.skip();
+                let others = dev.restart(&changed, &mut watch, &roots);
+                pending.add(others, Instant::now());
+                // Saved while the containers restarted, or written by them. Those do it each time.
+                let during = watch.drain();
+                let (again, new): (Vec<_>, Vec<_>) = during.iter().cloned().partition(|p| before.contains(p));
+                if let Some(p) = again.iter().find(|p| !services(&roots, std::slice::from_ref(p)).is_empty()) {
+                    eprintln!("forge dev: {} changes at each restart, so its container seems to write it; save it again if that was you", p.display());
+                }
+                pending.add(services(&roots, &new), Instant::now());
+                before = during;
             }
             dev.reap();
         }
@@ -105,6 +117,11 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
     }
     // Ctrl-C during start-up is a normal way out, not an error.
     res.or_else(|e| if STOP.load(Ordering::Relaxed) { Ok(()) } else { Err(e) })
+}
+
+/// The services that watch any of these paths.
+fn services(roots: &[(&str, PathBuf)], paths: &[PathBuf]) -> BTreeSet<String> {
+    roots.iter().filter(|(_, r)| paths.iter().any(|p| watch::matches(r, p))).map(|(s, _)| s.to_string()).collect()
 }
 
 /// `changed` plus everything that depends on it, directly or not, in start order.
@@ -120,15 +137,38 @@ fn restart_set<'a>(cfg: &Config, order: &[&'a str], changed: &BTreeSet<String>) 
 
 impl<'a> Dev<'a> {
     /// Pull images and run builds up front, so start-up time doesn't eat into health checks.
-    fn prepare(&mut self) -> Result<()> {
-        for n in self.order.clone() {
-            let svc = &self.cfg.services[n];
-            match &svc.image {
-                Some(img) if !self.base.join(img).is_dir() => drop(crate::image::get(img, false)?),
-                _ => self.build(n)?,
+    fn prepare(&mut self, watch: &mut watch::Watch, roots: &[(&str, PathBuf)]) -> Result<()> {
+        let order = self.order.clone();
+        for img in order.iter().filter_map(|n| self.cfg.services[*n].image.as_ref()) {
+            if !self.base.join(img).is_dir() {
+                crate::image::get(img, false)?;
             }
         }
-        Ok(())
+        self.build_all(order.iter().map(|n| n.to_string()).collect(), &order, watch, roots).1
+    }
+
+    /// Build `todo`, and again while files of the services in `set` change: an edit during a build may have missed it.
+    /// What the build itself wrote only costs a look at the cache. Also returns the services outside `set` that changed.
+    fn build_all(&mut self, mut todo: BTreeSet<String>, set: &[&str], watch: &mut watch::Watch, roots: &[(&str, PathBuf)]) -> (BTreeSet<String>, Result<()>) {
+        let mut others = BTreeSet::new();
+        for i in 1.. {
+            let res = todo.iter().try_for_each(|n| self.build(n));
+            let (mine, rest): (BTreeSet<_>, BTreeSet<_>) = services(roots, &watch.drain()).into_iter().partition(|n| set.contains(&n.as_str()));
+            others.extend(rest);
+            // The others in `set` see their changes when they restart.
+            let mine: BTreeSet<_> = mine.into_iter().filter(|n| self.cfg.services[n].build.is_some()).collect();
+            if mine.is_empty() || i == REBUILDS || STOP.load(Ordering::Relaxed) {
+                if !mine.is_empty() {
+                    eprintln!("forge dev: files of {} change during each build; save again if your last edit is missing", Vec::from_iter(mine).join(", "));
+                }
+                return (others, res);
+            }
+            if res.is_ok() {
+                todo.clear();
+            }
+            todo.extend(mine);
+        }
+        unreachable!()
     }
 
     /// Incremental `forge build` of the service's dir; unchanged sources are cache hits.
@@ -297,13 +337,15 @@ impl<'a> Dev<'a> {
     }
 
     /// Rebuild what changed, then restart it and its dependents. Failures are reported, not fatal: fix and save again.
-    fn restart(&mut self, changed: &BTreeSet<String>) {
-        // Build before stopping anything, so a broken build leaves the old version running.
-        if let Err(e) = changed.iter().try_for_each(|n| self.build(n)) {
-            eprintln!("forge dev: {e:#}");
-            return;
-        }
+    /// Returns the services that changed during the builds and weren't restarted.
+    fn restart(&mut self, changed: &BTreeSet<String>, watch: &mut watch::Watch, roots: &[(&str, PathBuf)]) -> BTreeSet<String> {
         let set = restart_set(self.cfg, &self.order, changed);
+        // Build before stopping anything, so a broken build leaves the old version running.
+        let (others, built) = self.build_all(changed.clone(), &set, watch, roots);
+        if let Err(e) = built {
+            eprintln!("forge dev: {e:#}");
+            return others;
+        }
         eprintln!("forge dev: restarting {}", set.join(", "));
         for n in set.iter().rev() {
             self.stop(n);
@@ -311,9 +353,10 @@ impl<'a> Dev<'a> {
         for n in set {
             if let Err(e) = self.start(n) {
                 eprintln!("forge dev: {e:#}");
-                return;
+                break;
             }
         }
+        others
     }
 }
 

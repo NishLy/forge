@@ -59,6 +59,9 @@ pub struct Step {
     pub deps: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Globs for what the step's tools write besides the outputs: never an input of any step.
+    #[serde(skip)]
+    pub scratch: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -206,8 +209,12 @@ fn build_keyed(root: &Path, steps: &BTreeMap<String, Step>, opts: &Opts) -> Resu
     dag::check(steps)?;
     let cache = Cache::open(&opts.cache_dir, root)?;
     let remote = opts.remote.as_deref().map(Remote::new);
-    // Input globs never descend into outputs, so a step's results can't feed back into its own key.
-    let skip: Vec<PathBuf> = steps.values().flat_map(|s| &s.outputs).filter_map(|o| cache::safe_rel(o).ok()).collect();
+    // Input globs never match outputs, so a step's results can't feed back into its own key.
+    let outputs = steps.values().flat_map(|s| &s.outputs).filter_map(|o| cache::safe_rel(o).ok());
+    let skip: Vec<String> = outputs
+        .map(|o| o.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/"))
+        .chain(steps.values().flat_map(|s| s.scratch.clone()))
+        .collect();
     let mut waiting: HashMap<&str, usize> = steps.iter().map(|(n, s)| (n.as_str(), s.deps.len())).collect();
     let mut ready: Vec<&str> = steps.iter().rev().filter(|(_, s)| s.deps.is_empty()).map(|(n, _)| n.as_str()).collect();
     let mut keys: HashMap<&str, String> = HashMap::new();
@@ -279,7 +286,7 @@ fn build_keyed(root: &Path, steps: &BTreeMap<String, Step>, opts: &Opts) -> Resu
 }
 
 /// `remote` is the remote cache and whether to run uncached steps on its worker.
-fn run_step(root: &Path, step: &Step, dep_keys: &[String], tree_keys: &[String], cache: &Cache, remote: Option<(&Remote, bool)>, skip: &[PathBuf]) -> Result<(String, Outcome)> {
+fn run_step(root: &Path, step: &Step, dep_keys: &[String], tree_keys: &[String], cache: &Cache, remote: Option<(&Remote, bool)>, skip: &[String]) -> Result<(String, Outcome)> {
     let (remote, remote_exec) = (remote.map(|r| r.0), remote.is_some_and(|r| r.1));
     let inputs = cache.inputs(&step.inputs, skip)?;
     let key = cache::key(step, &inputs, dep_keys);
@@ -303,6 +310,14 @@ fn run_step(root: &Path, step: &Step, dep_keys: &[String], tree_keys: &[String],
         }
     }
     exec(root, step)?;
+    // A remote step ran on just the files in its key. This one may have read a later edit: then its result must not
+    // be kept for the files we looked at, nor what follows from it, so it gets a key that no build asks for.
+    // shortcut: an edit that is undone before the step ends isn't seen, compare times of change too if that bites.
+    if cache.inputs(&step.inputs, skip).ok() != Some(inputs) {
+        let key = cache::key(step, &[], &[key, format!("{:?} {}", std::time::SystemTime::now(), std::process::id())]);
+        cache.store(&key, &step.outputs)?;
+        return Ok((key, Outcome::Built));
+    }
     let manifest = cache.store(&key, &step.outputs)?;
     if let Some(r) = remote {
         cache.push(r, &key, &manifest);
@@ -394,6 +409,29 @@ mod tests {
         assert_eq!(build(), expect([("a", Cached), ("b", Cached), ("c", Cached)]));
         assert_eq!(fs::read_to_string(root.join("out_b/f")).unwrap(), "AB");
         assert_eq!(fs::read_to_string(root.join("log")).unwrap().lines().count(), 6, "3 + 1 + 2 commands ran");
+    }
+
+    #[test]
+    fn an_edit_during_a_step_is_not_cached_as_the_old_files() {
+        use Outcome::*;
+        let d = tmpdir("midway");
+        let root = d.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("in"), "old").unwrap();
+        let o = opts(&d.join("cache"), 4, None);
+        let run = |edit: &str| {
+            let s = steps(&format!("[build.a]\ncmd = \"{edit}cat in > out_a\"\ninputs = [\"in\"]\noutputs = [\"out_a\"]\n[build.b]\ncmd = \"cat out_a > out_b\"\noutputs = [\"out_b\"]\ndeps = [\"a\"]\n"));
+            let r = build(&root, &s, &o).unwrap();
+            (r["a"], r["b"], fs::read_to_string(root.join("out_b")).unwrap())
+        };
+        // The step itself plays the user who saves `in` after it was hashed.
+        let edit = "[ -e saved ] || echo -n new > in; touch saved; ";
+        assert_eq!(run(edit), (Built, Built, "new".into()));
+        fs::write(root.join("in"), "old").unwrap();
+        assert_eq!(run(edit), (Built, Built, "old".into()), "not what was made of `new`");
+        assert_eq!(run(edit), (Cached, Cached, "old".into()));
+        fs::write(root.join("in"), "new").unwrap();
+        assert_eq!(run(edit), (Built, Built, "new".into()));
     }
 
     /// Each of 3 steps waits until all 3 have started: passes only if they run concurrently.

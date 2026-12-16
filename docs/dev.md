@@ -11,9 +11,9 @@ them all in reverse start order.
 - **Logs.** All stdout/stderr is merged, each line prefixed with `svc |` (colored on a terminal).
   `--only svc` shows one service's lines.
 - **Hot reload.** Changes under a service's `watch` paths or `build` dir (ignoring `target/`, `.git/`,
-  `node_modules/`) are debounced for 200 ms, then that service is rebuilt (if it has `build`) and it and
+  `node_modules/`, `__pycache__/`) are debounced for 200 ms, then that service is rebuilt (if it has `build`) and it and
   everything that depends on it are restarted. Other services keep running. If the build fails, the old
-  version keeps running. On Windows, files on `C:\` and other drives are checked every half second or more,
+  version keeps running. A file saved during a build or restart causes another one. On Windows, files on `C:\` and other drives are checked every half second or more,
   depending on how many there are.
 - **Builds.** A `build` service's dir is built with `forge build` (steps from its
   `forge.build.toml`, else its `Dockerfile`, else a detected Cargo/npm/Python/Go project). A Dockerfile

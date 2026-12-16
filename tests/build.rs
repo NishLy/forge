@@ -55,3 +55,49 @@ fn second_build_is_all_cache_hits() {
     assert_eq!(fs::read_to_string(proj.join("greeting.txt")).unwrap(), "hi again\n");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// Files that a compiler takes in besides its own sources are inputs too.
+#[test]
+fn every_file_the_compiler_reads_is_an_input() {
+    let tmp = std::env::temp_dir().join(format!("forge-e2e-embed-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let data = tmp.join("data");
+    let write = |path: &str, text: &str| {
+        fs::create_dir_all(tmp.join(path).parent().unwrap()).unwrap();
+        fs::write(tmp.join(path), text).unwrap();
+    };
+    write("rs/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nlib = { path = \"lib\" }\n[workspace]\nmembers = [\"lib\"]\n");
+    write("rs/src/main.rs", "fn main() { print!(\"{}{}{}\", include_str!(\"../text.txt\"), lib::NAME, env!(\"FROM_CONFIG\")); }\n");
+    write("rs/text.txt", "1");
+    write("rs/lib/Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write("rs/lib/src/lib.rs", "pub const NAME: &str = \"1\";\n");
+    write("rs/.cargo/config.toml", "[env]\nFROM_CONFIG = \"1\"\n");
+    assert!(Command::new("cargo").arg("generate-lockfile").current_dir(tmp.join("rs")).status().unwrap().success());
+    write("go/go.mod", "module app\n\ngo 1.21\n");
+    write("go/main.go", "package main\n\nimport _ \"embed\"\n\n//go:embed text.txt\nvar a string\n\n//go:embed .well-known/x\nvar b string\n\nfunc main() { print(a, b) }\n");
+    write("go/text.txt", "1");
+    write("go/.well-known/x", "1");
+
+    let check = |proj: &str, bin: &str, want: &str, edits: &[(&str, &str, &str)]| {
+        let proj = tmp.join(proj);
+        let run = || {
+            let out = Command::new(proj.join(bin)).output().unwrap();
+            String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+        };
+        build(&proj, &data);
+        assert_eq!(run(), want);
+        for (file, text, want) in edits {
+            fs::write(proj.join(file), text).unwrap();
+            build(&proj, &data);
+            assert_eq!(run(), *want, "after an edit of {file}");
+            assert!(build(&proj, &data).contains(" 0 built, 1 cached"), "nothing changed since");
+        }
+    };
+    check("rs", "target/release/app", "111", &[("text.txt", "2", "211"), ("lib/src/lib.rs", "pub const NAME: &str = \"2\";\n", "221"), (".cargo/config.toml", "[env]\nFROM_CONFIG = \"2\"\n", "222")]);
+    if Command::new("go").arg("version").output().is_ok_and(|o| o.status.success()) {
+        check("go", "bin/app", "11", &[("text.txt", "2", "21"), (".well-known/x", "2", "22")]);
+    } else {
+        eprintln!("go not installed: skipping the Go project");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
