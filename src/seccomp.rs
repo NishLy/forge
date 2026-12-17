@@ -1,5 +1,5 @@
-//! The system call filter every container command runs under. Container root keeps its capabilities in its
-//! own user namespace, so this blocks what would let it reach rarely used kernel code: nested namespaces and
+//! The system call filter every container command runs under. Container root has some capabilities (see caps.rs)
+//! in its own user namespace, so this blocks what would let it reach rarely used kernel code: nested namespaces and
 //! mounts, kernel modules, BPF, io_uring, keyrings and typing into the user's terminal.
 
 use anyhow::{Context, Result};

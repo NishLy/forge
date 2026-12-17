@@ -14,6 +14,7 @@ mod seccomp;
 #[cfg(all(feature = "cri", target_os = "linux"))]
 mod cri;
 mod build;
+mod caps;
 mod config;
 mod k8s;
 #[cfg(target_os = "linux")]
@@ -50,6 +51,9 @@ enum Cmd {
         /// Set an environment variable: KEY=VALUE, or KEY to take the value from forge's own environment.
         #[arg(short, long = "env")]
         env: Vec<String>,
+        /// Give the container's root a capability that it doesn't have by default, e.g. NET_ADMIN. Repeatable. Linux only.
+        #[arg(long, value_name = "NAME")]
+        cap_add: Vec<String>,
         /// Join the project network held by this `forge net` pid (used by `dev`/`up`). Linux only.
         /// Without --ip, share the holder's network namespace itself (like a CRI pod's containers).
         #[arg(long)]
@@ -365,6 +369,8 @@ pub struct RunSpec {
     pub workdir: String,
     /// Run the command as this user (image `User` syntax: name or uid, optional `:group`); empty = root.
     pub user: String,
+    /// The capabilities that the command can have, as bits.
+    pub caps: u64,
     pub volumes: Vec<Volume>,
     pub ports: Vec<(SocketAddr, u16)>,
     /// Project network to join: the holder's pid and our address on it (None: share the holder's netns).
@@ -453,8 +459,8 @@ pub fn needs_linux() -> bool {
 
 /// The whole command line program. A library so that the Windows desktop app can contain it.
 pub fn main() -> Result<()> {
-    let (name, volumes, publish, env, net, target, cmd) = match Cli::parse().cmd {
-        Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.map(|n| (n, ip)), target, cmd),
+    let (name, volumes, publish, env, cap_add, net, target, cmd) = match Cli::parse().cmd {
+        Cmd::Run { name, volumes, publish, env, cap_add, net, ip, target, cmd } => (name, volumes, publish, env, cap_add, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
         Cmd::Up { file, detach, keep } => {
             return match (detach, keep) {
@@ -637,6 +643,7 @@ pub fn main() -> Result<()> {
         env: if cfg!(windows) { vec![] } else { vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(), "HOME=/root".into()] },
         workdir: "/".into(),
         user: String::new(),
+        caps: caps::with(&cap_add)?,
         volumes,
         ports,
         net,

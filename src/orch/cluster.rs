@@ -297,6 +297,7 @@ impl Ctl {
                 ports: publish.iter().map(|p| p.1).collect(),
                 cpus: s.cpus.unwrap_or(0.0),
                 memory_mb: s.memory_mb.unwrap_or(0),
+                cap_add: s.cap_add.clone(),
                 check: HealthReq { cmd: hc.map(|h| h.cmd.clone()), interval_secs: hc.map_or(5, |h| h.interval_secs).max(1), retries: hc.map_or(3, |h| h.retries).max(1) },
             };
             // Stable across builds, unlike DefaultHasher: agents keep the label across controller upgrades.

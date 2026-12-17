@@ -333,6 +333,7 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
     sethostname(&spec.name).context("sethostname")?;
     loopback_up();
     crate::seccomp::install()?; // before the command exists: it could take over this process
+    crate::caps::bound(spec.caps).context("limit capabilities")?;
 
     // Single-threaded child: safe to replace the environment wholesale before exec.
     wipe_env();
@@ -365,6 +366,7 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
                 let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
                 unsafe { std::env::set_var("HOME", home(&passwd, getuid().as_raw())) };
             }
+            crate::caps::keep(spec.caps).context("drop capabilities")?;
             let err = execvp(&argv[0], &argv).unwrap_err();
             bail!("exec {}: {err}", spec.cmd[0])
         }

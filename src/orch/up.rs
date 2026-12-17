@@ -67,6 +67,22 @@ pub(super) struct Spec {
     /// CPU quota in µs per 100ms period.
     pub(super) cpu_quota: Option<u64>,
     pub(super) memory_mb: Option<u64>,
+    #[serde(default)]
+    pub(super) more: More,
+}
+
+/// Keys that came later. Without them a service keeps the hash it had, so that a new forge doesn't replace its replicas.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct More {
+    pub(super) cap_add: Vec<String>,
+}
+
+impl Hash for More {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        if *self != More::default() {
+            self.cap_add.hash(h);
+        }
+    }
 }
 
 struct Svc {
@@ -486,6 +502,7 @@ impl Ctl {
             ports: s.ports.iter().map(|p| crate::parse_port(p)).collect::<Result<_>>().with_context(|| format!("service {name}"))?,
             cpu_quota: s.cpus.map(|c| (c * 100_000.0) as u64),
             memory_mb: s.memory_mb,
+            more: More { cap_add: s.cap_add.clone() },
         })
     }
 
@@ -829,6 +846,7 @@ pub(super) fn run_command(exe: &Path, spec: &Spec, name: &str, net: Vec<String>,
     for v in &spec.volumes {
         cmd.args(["-v", v]);
     }
+    cmd.args(spec.more.cap_add.iter().map(|c| format!("--cap-add={c}")));
     crate::pass_env(&mut cmd, spec.env.iter().filter_map(|e| e.split_once('=')));
     for ((_, ctr), p) in spec.ports.iter().zip(publish.1) {
         cmd.args(["-p", &format!("{}:{p}:{ctr}", publish.0)]);
@@ -915,5 +933,25 @@ pub(super) fn proxy(listener: TcpListener, backends: Backends) {
     });
     if let Err(e) = crate::fwd::forward(vec![(listener, dial)]) {
         eprintln!("forge: load balancer {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new forge must not replace the replicas of a service that didn't change.
+    #[test]
+    fn new_keys_change_no_hash() {
+        let spec = Spec { target: "x".into(), build: None, cmd: vec![], env: vec![], volumes: vec![], ports: vec![], cpu_quota: None, memory_mb: Some(1), more: More::default() };
+        let hash = |v: &dyn Fn(&mut DefaultHasher)| {
+            let mut h = DefaultHasher::new();
+            v(&mut h);
+            h.finish()
+        };
+        let old = hash(&|h| (&spec.target, &spec.build, &spec.cmd, &spec.env, &spec.volumes, &spec.ports, &spec.cpu_quota, &spec.memory_mb).hash(h));
+        assert_eq!(hash(&|h| spec.hash(h)), old);
+        let more = Spec { more: More { cap_add: vec!["NET_ADMIN".into()] }, ..spec.clone() };
+        assert_ne!(hash(&|h| more.hash(h)), old);
     }
 }

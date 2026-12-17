@@ -97,3 +97,40 @@ fn env_by_name_reaches_only_the_container() {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn commands_have_dockers_capabilities() {
+    // Effective, permitted and bounding.
+    let script = "grep -c 00000000a80425fb /proc/self/status | grep -qx 3 && grep -qx 'CapInh:.0*' /proc/self/status && ! ip link set lo mtu 1400
+        touch /tmp/caps && chown 1:1 /tmp/caps";
+    let Some((ok, out)) = sh(&[], script) else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    assert!(ok, "{out}");
+    let (ok, out) = sh(&["--cap-add", "net_admin"], "ip link set lo mtu 1400 && grep -q 'CapBnd:.00000000a80435fb' /proc/self/status").unwrap();
+    assert!(ok, "{out}");
+}
+
+/// `up` passes `cap_add` on, and health checks and `exec` have what the container's commands have.
+#[test]
+fn capabilities_of_services_exec_and_health_checks() {
+    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    let dir = std::env::temp_dir().join(format!("forge-caps-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let service = |name: &str, add: &str| format!("[services.{name}]\nimage = '{root}'\ncmd = ['sleep', '100']\nvolumes = ['./out:/mnt']\n{add}
+        health = {{ cmd = ['sh', '-c', 'if ip link set lo mtu 1400; then echo may; else echo may not; fi > /mnt/{name}'], interval_secs = 1 }}\n");
+    std::fs::write(dir.join("forge.toml"), service("plain", "") + &service("admin", "cap_add = ['NET_ADMIN']")).unwrap();
+    let forge = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_forge")).current_dir(&dir).env("XDG_DATA_HOME", dir.join("data")).args(args).output().unwrap();
+    let up = forge(&["up", "-d"]);
+    let read = |name: &str| std::fs::read_to_string(dir.join("out").join(name)).unwrap_or_default();
+    for _ in 0..200 {
+        if !read("plain").is_empty() && !read("admin").is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let exec = |replica: &str| forge(&["exec", "-f", "forge.toml", replica, "--", "ip", "link", "set", "lo", "mtu", "1300"]).status.success();
+    let seen = (read("plain"), read("admin"), exec("plain-1"), exec("admin-1"));
+    forge(&["down"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(seen, ("may not\n".into(), "may\n".into(), false, true), "{up:?}");
+}
+

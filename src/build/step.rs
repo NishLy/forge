@@ -67,6 +67,7 @@ pub fn main() -> Result<()> {
                 env,
                 workdir,
                 user,
+                caps: crate::caps::DEFAULT,
                 volumes: volumes.into_iter().map(|(host, ctr, ro)| crate::Volume { host, ctr, ro }).collect(),
                 ports: vec![],
                 net: net.map(|(holder, addr)| (holder, Some(addr))),

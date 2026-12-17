@@ -204,6 +204,7 @@ impl<'a> Dev<'a> {
         for v in &svc.volumes {
             cmd.arg("-v").arg(crate::orch::volume_arg(&self.project, v)?);
         }
+        cmd.args(svc.cap_add.iter().map(|c| format!("--cap-add={c}")));
         crate::pass_env(&mut cmd, svc.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         cmd.arg(svc.image.as_ref().unwrap_or_else(|| &self.built[name])).arg("--").args(&svc.cmd);
         let attached = self.debug == Some(name);

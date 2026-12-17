@@ -66,6 +66,9 @@ pub struct Service {
     pub cpus: Option<f64>,
     /// Memory limit per replica in MiB (`forge up`, needs cgroup v2 delegation).
     pub memory_mb: Option<u64>,
+    /// Capabilities that the containers' root has on top of the default ones, e.g. `NET_ADMIN`.
+    #[serde(default)]
+    pub cap_add: Vec<String>,
     /// Outbound internet access; off still leaves the project network.
     #[serde(default = "yes")]
     pub internet: bool,
@@ -188,6 +191,7 @@ impl Config {
             if s.cpus.is_some_and(|c| c.is_nan() || c <= 0.0) {
                 bail!("service {name}: cpus must be > 0");
             }
+            crate::caps::with(&s.cap_add).with_context(|| format!("service {name}"))?;
             if let Some(a) = &s.autoscale
                 && (s.replicas == 0 || a.max < s.replicas || !(1..=100).contains(&a.cpu))
             {
@@ -285,6 +289,7 @@ mod tests {
         assert!(err("[services.a]\nimage='x'\nbuild='.'").contains("exactly one"));
         assert!(err("[services.a]").contains("exactly one"));
         assert!(Config::parse("[services.a]\nimage='x'\ntypo=1").is_err());
+        assert!(Config::parse("[services.a]\nimage='x'\ncap_add=['NET_ADMN']").is_err());
         assert!(err("[services.a]\nimage='x'\ningress=['zz']").contains("unknown service"));
         let ports = |a: &str, b: &str| Config::parse(&format!("[services.a]\nimage='x'\nports=['{a}']\n[services.b]\nimage='x'\nports=['{b}']"));
         for (a, b) in [("127.0.0.1:80:1", "127.0.0.1:80:2"), ("80:1", "127.0.0.1:80:1"), ("[::1]:80:1", "[::]:80:1"), ("127.0.0.1:80:1", "[::]:80:1")] {

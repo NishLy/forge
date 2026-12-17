@@ -138,8 +138,8 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 ## Limits
 
 - **Isolation** comes from Linux namespaces, with container root mapped to your own user, and a seccomp filter
-  that refuses [dangerous system calls](skills/forge/reference.md#system-call-filter). Root in a container keeps
-  its capabilities inside its namespace. Don't rely on it to contain hostile code.
+  that refuses [dangerous system calls](skills/forge/reference.md#system-call-filter). Root in a container has
+  Docker's default capabilities, inside its namespace; `--cap-add` and `cap_add` add more. Don't rely on it to contain hostile code.
 - **32-bit programs** don't run in containers: the seccomp filter refuses their system calls.
 - **CPU and memory limits** apply in `forge up` only and need cgroup v2 delegation. Without it, forge warns and
   runs without limits. To get it: `systemd-run --user --scope -p Delegate=yes forge up`.

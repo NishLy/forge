@@ -64,6 +64,10 @@ pub fn render(cfg: &Config, project: &str, ns: &str, images: &[String], service_
         if limits != json!({}) {
             container["resources"] = json!({"limits": limits});
         }
+        if !s.cap_add.is_empty() {
+            let names: Vec<String> = s.cap_add.iter().map(|c| c.to_ascii_uppercase().trim_start_matches("CAP_").into()).collect();
+            container["securityContext"] = json!({"capabilities": {"add": names}});
+        }
         if let Some(h) = &s.health {
             let probe = json!({"exec": {"command": h.cmd}, "periodSeconds": h.interval_secs, "failureThreshold": h.retries});
             container["readinessProbe"] = probe.clone();
@@ -297,13 +301,14 @@ mod tests {
     #[test]
     fn renders_limits_cidrs_and_shared_volumes() {
         let cfg = Config::parse(
-            "[services.a]\nimage='x'\ncpus=0.5\nmemory_mb=256\nreplicas=2\nvolumes=['data:/d:ro']\negress=['10.1.2.3/8:443','1.1.1.1']\n\
+            "[services.a]\nimage='x'\ncpus=0.5\nmemory_mb=256\ncap_add=['cap_net_admin']\nreplicas=2\nvolumes=['data:/d:ro']\negress=['10.1.2.3/8:443','1.1.1.1']\n\
              [services.b]\nimage='y'\nvolumes=['data:/d']\nports=['8080:80']\ningress=['a']",
         )
         .unwrap();
         let m = render(&cfg, "p", "default", &[], "ClusterIP").unwrap();
         let c = &find(&m, "Deployment", "a")["spec"]["template"]["spec"]["containers"][0];
         assert_eq!(c["resources"], json!({"limits": {"cpu": "500m", "memory": "256Mi"}}));
+        assert_eq!(c["securityContext"], json!({"capabilities": {"add": ["NET_ADMIN"]}}));
         assert_eq!(c["volumeMounts"][0]["readOnly"], true);
         let egress = &find(&m, "NetworkPolicy", "a")["spec"]["egress"];
         assert_eq!(egress[2], json!({"to": [{"ipBlock": {"cidr": "10.0.0.0/8"}}], "ports": [{"port": 443, "protocol": "TCP"}]}));
