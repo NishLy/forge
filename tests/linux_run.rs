@@ -97,3 +97,74 @@ fn env_by_name_reaches_only_the_container() {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn commands_have_dockers_capabilities() {
+    // Effective, permitted and bounding.
+    let script = "grep -c 00000000a80425fb /proc/self/status | grep -qx 3 && grep -qx 'CapInh:.0*' /proc/self/status && ! ip link set lo mtu 1400
+        touch /tmp/caps && chown 1:1 /tmp/caps";
+    let Some((ok, out)) = sh(&[], script) else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    assert!(ok, "{out}");
+    let (ok, out) = sh(&["--cap-add", "net_admin"], "ip link set lo mtu 1400 && grep -q 'CapBnd:.00000000a80435fb' /proc/self/status").unwrap();
+    assert!(ok, "{out}");
+}
+
+/// `up` passes `cap_add` on, and health checks and `exec` have what the container's commands have.
+#[test]
+fn capabilities_of_services_exec_and_health_checks() {
+    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    let dir = std::env::temp_dir().join(format!("forge-caps-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let service = |name: &str, add: &str| format!("[services.{name}]\nimage = '{root}'\ncmd = ['sleep', '100']\nvolumes = ['./out:/mnt']\n{add}
+        health = {{ cmd = ['sh', '-c', 'if ip link set lo mtu 1400; then echo may; else echo may not; fi > /mnt/{name}'], interval_secs = 1 }}\n");
+    std::fs::write(dir.join("forge.toml"), service("plain", "") + &service("admin", "cap_add = ['NET_ADMIN']")).unwrap();
+    let forge = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_forge")).current_dir(&dir).env("XDG_DATA_HOME", dir.join("data")).args(args).output().unwrap();
+    let up = forge(&["up", "-d"]);
+    let read = |name: &str| std::fs::read_to_string(dir.join("out").join(name)).unwrap_or_default();
+    for _ in 0..200 {
+        if !read("plain").is_empty() && !read("admin").is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let exec = |replica: &str| forge(&["exec", "-f", "forge.toml", replica, "--", "ip", "link", "set", "lo", "mtu", "1300"]).status.success();
+    let seen = (read("plain"), read("admin"), exec("plain-1"), exec("admin-1"));
+    let itself = forge(&["exec", "-f", "forge.toml", "plain-1", "--", "/proc/self/exe", "--version"]);
+    forge(&["down"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(seen, ("may not\n".into(), "may\n".into(), false, true), "{up:?}");
+    assert!(!itself.status.success() && itself.stdout.is_empty(), "forge ran in the container: {itself:?}");
+}
+
+
+#[test]
+fn processes_are_limited() {
+    let Some((ok, out)) = sh(&[], "[ $(ulimit -u) = 4096 ]") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    assert!(ok, "{out}");
+    // Far below the user's own process count: the container's processes alone count.
+    let (ok, out) = sh(&["--pids", "30"], "for i in $(seq 10); do sleep 1 & done; wait; ! (for i in $(seq 40); do sleep 1 & done; wait) 2>/dev/null").unwrap();
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn the_hosts_forge_is_out_of_reach() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    // A copy of its own: the mode of the real one is at stake.
+    let dir = std::env::temp_dir().join(format!("forge-exe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let forge = dir.join("forge");
+    std::fs::copy(env!("CARGO_BIN_EXE_forge"), &forge).unwrap();
+    let mode = || std::fs::metadata(&forge).unwrap().permissions().mode() & 0o7777;
+    let before = mode();
+    let run = |cmd: &[&str]| Command::new(&forge).args(["run", "-p", "127.0.0.1:0:80", "-v", &format!("{}:/mnt", dir.display()), &root, "--"]).args(cmd).output().unwrap();
+    let out = run(&["sh", "-c", "sleep 0.2; [ -d /proc/2 ] && ! chmod 4777 /proc/1/exe && ! chmod 4777 /proc/2/exe"]);
+    std::fs::write(dir.join("script"), "#! /proc/self/exe --version\n").unwrap();
+    std::fs::set_permissions(dir.join("script"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("/proc/self/exe", dir.join("link")).unwrap();
+    let itself = [&["/proc/self/exe", "--version"][..], &["/mnt/link", "--version"], &["/mnt/script"]].map(run);
+    let after = mode();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success() && after == before, "{before:o} -> {after:o}, {out:?}");
+    assert!(itself.iter().all(|o| o.status.code() == Some(127) && o.stdout.is_empty()), "forge ran in the container: {itself:?}");
+}

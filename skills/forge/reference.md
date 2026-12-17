@@ -21,6 +21,8 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 | `health.retries` | integer | 3 | Consecutive failures before a replica counts as unhealthy (`up` replaces it). |
 | `cpus` | float > 0 | none | CPU cores per replica. Used by `up` only, and needs cgroup v2 delegation. |
 | `memory_mb` | integer | none | Memory limit per replica in MiB. Used by `up` only, and needs cgroup v2 delegation. |
+| `pids` | integer > 0 | 4096 | Most processes and threads per replica. Used by `up` only, and needs cgroup v2 delegation of `pids`. |
+| `cap_add` | [string] | [] | Capabilities for the containers' root on top of the default ones, e.g. `["NET_ADMIN"]`. `exec` and health checks have them too. See [Capabilities](#capabilities). |
 | `internet` | bool | true | Outbound internet. `false` keeps the project network and refuses DNS for outside names. |
 | `egress` | [string] | [] (all) | If set, the only outside destinations allowed. Needs `internet = true`. |
 | `ingress` | [string] | [] (all) | If set, the only services whose containers may connect to this one. |
@@ -158,6 +160,21 @@ So containers in a container don't work, and Chromium needs `--no-sandbox`, as i
 Each container has its own `/dev`: the usual device nodes, `/dev/pts`, and a 64 MiB `/dev/shm`. `/sys` is
 read-only, and so are `/proc/sys` and the like when real root runs forge.
 
+## Capabilities
+
+Container root, also in `RUN` steps, `forge exec` and health checks, has Docker's default capabilities: CHOWN,
+DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID, SETPCAP, NET_BIND_SERVICE, NET_RAW, SYS_CHROOT, MKNOD,
+AUDIT_WRITE and SETFCAP. They count inside the container's namespaces only. Another user has none. A program that
+changes the container's network settings fails with "Operation not permitted" without
+`forge run --cap-add NET_ADMIN`, or `cap_add` in forge.toml.
+
+With SYS_PTRACE, or with every capability, container root can reach forge's own process, and through it change the
+mode of the forge binary on the host if the user owns that. Add those only for code you trust.
+
+Where the kernel has Landlock (Linux 5.13+, enabled by most distributions), container commands can run only files
+inside the container, so not forge itself through `/proc/self/exe`. Commands from `forge exec` and health checks
+and the container's own processes can't inspect each other: `strace -p` and `/proc/PID/environ` fail between them.
+
 ## Troubleshooting
 
 **AppArmor blocks user namespaces** (Ubuntu 23.10+, `kernel.apparmor_restrict_unprivileged_userns=1`).
@@ -177,8 +194,9 @@ switches users. The fix needs root:
 `sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $USER` (and the uidmap package).
 With a range but broken helpers, the error is `newuidmap/newgidmap failed`.
 
-**cgroup limits.** `cpus` and `memory_mb` need a cgroup v2 subtree delegated to the user, with the
-`cpu`/`memory` controllers. Without it, `up` warns once and runs the replicas without limits. Run it
+**cgroup limits.** `cpus`, `memory_mb` and `pids` need a cgroup v2 subtree delegated to the user, with the
+`cpu`/`memory`/`pids` controllers. Without it, `up` warns once and runs the replicas without limits (no warning
+for the default `pids`). `forge run` limits a container to 4096 processes (`--pids`) without a cgroup, but not with `--net`. Run it
 in a delegated scope: `systemd-run --user --scope -p Delegate=yes forge up`.
 
 **Internet path.** `dev`/`up` log `internet via pasta` or `internet via the built-in relay (TCP and DNS

@@ -67,6 +67,23 @@ pub(super) struct Spec {
     /// CPU quota in µs per 100ms period.
     pub(super) cpu_quota: Option<u64>,
     pub(super) memory_mb: Option<u64>,
+    #[serde(default)]
+    pub(super) more: More,
+}
+
+/// Keys that came later. Without them a service keeps the hash it had, so that a new forge doesn't replace its replicas.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct More {
+    pub(super) cap_add: Vec<String>,
+    pub(super) pids: Option<u64>,
+}
+
+impl Hash for More {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        if *self != More::default() {
+            (&self.cap_add, self.pids).hash(h);
+        }
+    }
 }
 
 struct Svc {
@@ -486,6 +503,7 @@ impl Ctl {
             ports: s.ports.iter().map(|p| crate::parse_port(p)).collect::<Result<_>>().with_context(|| format!("service {name}"))?,
             cpu_quota: s.cpus.map(|c| (c * 100_000.0) as u64),
             memory_mb: s.memory_mb,
+            more: More { cap_add: s.cap_add.clone(), pids: s.pids },
         })
     }
 
@@ -829,6 +847,7 @@ pub(super) fn run_command(exe: &Path, spec: &Spec, name: &str, net: Vec<String>,
     for v in &spec.volumes {
         cmd.args(["-v", v]);
     }
+    cmd.args(spec.more.cap_add.iter().map(|c| format!("--cap-add={c}")));
     crate::pass_env(&mut cmd, spec.env.iter().filter_map(|e| e.split_once('=')));
     for ((_, ctr), p) in spec.ports.iter().zip(publish.1) {
         cmd.args(["-p", &format!("{}:{p}:{ctr}", publish.0)]);
@@ -862,19 +881,21 @@ pub(super) fn probe_for(cmd: Option<&Vec<String>>, port: Option<u16>) -> Probe {
     }
 }
 
-/// A cgroup with the spec's CPU and memory limits, if the user's systemd slice delegates those controllers.
+/// A cgroup with the spec's CPU, memory and process limits, if the user's systemd slice delegates those controllers.
 // shortcut: creates the group directly under our parent slice instead of asking systemd for a scope over D-Bus; do that if systemd starts reaping them.
 pub(super) fn cgroup(parent: Option<&(PathBuf, String)>, warned: &mut HashSet<&'static str>, dir_name: String, spec: &Spec) -> Option<PathBuf> {
     let limits = [
-        ("cpu", "cpu.max", spec.cpu_quota.map(|q| format!("{q} 100000"))),
-        ("memory", "memory.max", spec.memory_mb.map(|m| (m << 20).to_string())),
+        ("cpu", "cpu.max", spec.cpu_quota.map(|q| format!("{q} 100000")), true),
+        ("memory", "memory.max", spec.memory_mb.map(|m| (m << 20).to_string()), true),
+        // Only a limit that the user asked for is worth a warning.
+        ("pids", "pids.max", Some(spec.more.pids.unwrap_or(crate::PIDS).to_string()), spec.more.pids.is_some()),
     ];
     let mut set = vec![];
-    for (ctl, file, value) in limits {
+    for (ctl, file, value, warn) in limits {
         let Some(value) = value else { continue };
         match parent {
             Some((_, have)) if have.split_whitespace().any(|c| c == ctl) => set.push((file, value)),
-            _ if warned.insert(ctl) => {
+            _ if warn && warned.insert(ctl) => {
                 eprintln!(
                     "forge: warning: {ctl} limits need cgroup v2 delegation of `{ctl}`; skipping them. \
                      Start forge under a delegated scope to get it: systemd-run --user --scope -p Delegate=yes forge up"
@@ -915,5 +936,41 @@ pub(super) fn proxy(listener: TcpListener, backends: Backends) {
     });
     if let Err(e) = crate::fwd::forward(vec![(listener, dial)]) {
         eprintln!("forge: load balancer {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new forge must not replace the replicas of a service that didn't change.
+    #[test]
+    fn new_keys_change_no_hash() {
+        let spec = Spec { target: "x".into(), build: None, cmd: vec![], env: vec![], volumes: vec![], ports: vec![], cpu_quota: None, memory_mb: Some(1), more: More::default() };
+        let hash = |v: &dyn Fn(&mut DefaultHasher)| {
+            let mut h = DefaultHasher::new();
+            v(&mut h);
+            h.finish()
+        };
+        let old = hash(&|h| (&spec.target, &spec.build, &spec.cmd, &spec.env, &spec.volumes, &spec.ports, &spec.cpu_quota, &spec.memory_mb).hash(h));
+        assert_eq!(hash(&|h| spec.hash(h)), old);
+        let more = Spec { more: More { cap_add: vec!["NET_ADMIN".into()], pids: None }, ..spec.clone() };
+        assert_ne!(hash(&|h| more.hash(h)), old);
+        let more = Spec { more: More { cap_add: vec![], pids: Some(10) }, ..spec.clone() };
+        assert_ne!(hash(&|h| more.hash(h)), old);
+    }
+
+    #[test]
+    fn replicas_get_a_process_limit() {
+        let dir = std::env::temp_dir().join(format!("forge-cg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut spec = Spec { target: "x".into(), build: None, cmd: vec![], env: vec![], volumes: vec![], ports: vec![], cpu_quota: None, memory_mb: None, more: More::default() };
+        let parent = Some((dir.clone(), "cpu memory pids".into()));
+        let max = |spec: &Spec, name: &str| fs::read_to_string(cgroup(parent.as_ref(), &mut HashSet::new(), name.into(), spec).unwrap().join("pids.max")).unwrap();
+        let default = max(&spec, "a");
+        spec.more.pids = Some(10);
+        let set = max(&spec, "b");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((default.as_str(), set.as_str()), ("4096", "10"));
     }
 }

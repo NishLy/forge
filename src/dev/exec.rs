@@ -74,8 +74,11 @@ pub fn exec(svc: &str, run_pid: Option<u32>, cmd: &[String]) -> Result<i32> {
     };
     let init = init_pid(run_pid).with_context(|| format!("{svc}: container is not up (forge run pid {run_pid})"))?;
     let app = app_pid(init);
+    let caps = crate::caps::of(init).context("read the container's capabilities")?;
     enter(init, &["user", "mnt", "pid", "uts", "ipc", "net"])?;
     crate::seccomp::install()?;
+    crate::caps::bound(caps).context("limit capabilities")?;
+    crate::linux::exec_only_inside()?;
     let env = app_env(app);
     let term = std::env::var_os("TERM"); // describes our terminal, not the one the app was started from
     crate::linux::wipe_env(); // before the fork, which the container sees
@@ -91,8 +94,11 @@ pub fn exec(svc: &str, run_pid: Option<u32>, cmd: &[String]) -> Result<i32> {
             if let Some(t) = term {
                 unsafe { std::env::set_var("TERM", t) };
             }
-            let err = execvp(&argv[0], &argv).unwrap_err();
-            eprintln!("forge: exec {}: {err}", cmd[0]);
+            let err = match crate::caps::keep(caps).context("drop capabilities") {
+                Ok(()) => execvp(&argv[0], &argv).unwrap_err().into(),
+                Err(e) => e,
+            };
+            eprintln!("forge: exec {}: {err:#}", cmd[0]);
             std::process::exit(127);
         }
         ForkResult::Parent { child } => {

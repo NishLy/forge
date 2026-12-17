@@ -127,6 +127,7 @@ fn launch(json: &str) -> Result<i32> {
         })
         .collect::<Result<_>>()?;
     let uid = c.linux.as_ref().and_then(|l| l.security_context.as_ref()?.run_as_user.as_ref()).map(|u| u.value.to_string());
+    let caps = capabilities(c.linux.as_ref().and_then(|l| l.security_context.as_ref()))?;
     let spec = crate::RunSpec {
         name: l.hostname,
         root: img.rootfs,
@@ -134,6 +135,8 @@ fn launch(json: &str) -> Result<i32> {
         env,
         workdir: if c.working_dir.is_empty() { img.workdir } else { c.working_dir },
         user: uid.unwrap_or(img.user),
+        caps,
+        pids: crate::PIDS,
         volumes,
         ports: vec![],
         net: Some((l.holder, None)),
@@ -144,6 +147,19 @@ fn launch(json: &str) -> Result<i32> {
         bail!("no command given and the image has none");
     }
     crate::linux::run(&spec)
+}
+
+/// As containerd does it: ALL first, then the names.
+fn capabilities(sc: Option<&LinuxContainerSecurityContext>) -> Result<u64> {
+    use crate::caps::{ALL, DEFAULT, parse};
+    if sc.is_some_and(|s| s.privileged) {
+        return Ok(ALL);
+    }
+    let Some(c) = sc.and_then(|s| s.capabilities.as_ref()) else { return Ok(DEFAULT) };
+    let all = |l: &[String]| l.iter().any(|n| n.eq_ignore_ascii_case("ALL"));
+    let bits = |l: &[String]| l.iter().filter(|n| !n.eq_ignore_ascii_case("ALL")).try_fold(0, |set, n| anyhow::Ok(set | parse(n)?));
+    let base = if all(&c.drop_capabilities) { 0 } else if all(&c.add_capabilities) { ALL } else { DEFAULT };
+    Ok((base | bits(&c.add_capabilities)?) & !bits(&c.drop_capabilities)?)
 }
 
 fn state_file() -> PathBuf {
