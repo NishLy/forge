@@ -87,7 +87,7 @@ unsafe fn text(p: PWSTR) -> String {
 fn check(what: &str, hr: HRESULT, said: &str) -> Result<()> {
     match hr as u32 {
         _ if hr >= 0 => Ok(()),
-        0x8037011B | 0x80070005 => bail!("Windows doesn't let you run virtual machines yet ({what}: access denied). Set up the forge VM in the app's Settings, or choose WSL there. If you have set it up, sign out of Windows and in again."),
+        0x8037011B | 0x80070005 => bail!("Windows doesn't let you run virtual machines yet ({what}: access denied). Use WSL 2: choose it in the app's Settings or set FORGE_ENGINE=wsl. Or set up the forge VM in Settings, which says what right that gives. If you have set it up, sign out of Windows and in again."),
         hr => bail!("{what}: 0x{hr:08X} {said}"),
     }
 }
@@ -161,13 +161,21 @@ pub fn user() -> Result<String> {
 
 /// May this process run VMs? Administrators (elevated) and Hyper-V Administrators may.
 pub fn allowed() -> bool {
-    ["S-1-5-32-544", "S-1-5-32-578"].iter().any(|group| unsafe {
+    member("S-1-5-32-544") || member(ADMINISTRATORS)
+}
+
+/// Hyper-V Administrators.
+pub const ADMINISTRATORS: &str = "S-1-5-32-578";
+
+/// Is this process' user in the group, as of the last sign-in?
+pub fn member(group: &str) -> bool {
+    unsafe {
         let (mut sid, mut member) = (null_mut(), 0);
         ConvertStringSidToSidW(wide(group).as_ptr(), &mut sid);
         let ok = CheckTokenMembership(null_mut(), sid, &mut member);
         LocalFree(sid);
         ok != 0 && member != 0
-    })
+    }
 }
 
 /// The DNS servers that Windows uses.

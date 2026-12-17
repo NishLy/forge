@@ -80,7 +80,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(term::Terminals::default())
         .invoke_handler(tauri::generate_handler![
-            about, licenses, engine, choose_engine, set_up_vm, ps, up, down, scale, restart, create, remove, logs, stats, images, build, pull, rmi, search, volumes, volume_rm,
+            about, licenses, engine, choose_engine, set_up_vm, undo_set_up_vm, ps, up, down, scale, restart, create, remove, logs, stats, images, build, pull, rmi, search, volumes, volume_rm,
             open_port, files, file_read, file_write, file_delete, file_export, file_import,
             term::term_open, term::term_write, term::term_resize, term::term_close
         ])
@@ -121,11 +121,12 @@ fn licenses() -> Option<&'static str> {
     None
 }
 
-/// Which Linux engine is used, and whether this user may run the VM. None where there is no choice.
+/// Which Linux engine is used, whether this user may run the VM, and who made the user a Hyper-V administrator:
+/// `forge`, `unknown` or nobody. None where there is no choice.
 #[tauri::command]
-fn engine() -> Option<(String, bool)> {
+fn engine() -> Option<(&'static str, bool, Option<&'static str>)> {
     #[cfg(windows)]
-    return Some((engine::choice(), vm::allowed()));
+    return Some((engine::choice(), vm::allowed(), vm::added_by()));
     #[cfg(not(windows))]
     None
 }
@@ -142,6 +143,15 @@ fn choose_engine(engine: &str) -> Result<(), String> {
 async fn set_up_vm() -> Reply {
     #[cfg(windows)]
     return blocking(|| vm::set_up().map(|_| String::new()).map_err(|e| format!("{e:#}"))).await;
+    #[cfg(not(windows))]
+    Err("only Windows needs this".into())
+}
+
+/// Takes the user out of Hyper-V Administrators again.
+#[tauri::command]
+async fn undo_set_up_vm() -> Reply {
+    #[cfg(windows)]
+    return blocking(|| vm::undo_set_up().map(|_| String::new()).map_err(|e| format!("{e:#}"))).await;
     #[cfg(not(windows))]
     Err("only Windows needs this".into())
 }

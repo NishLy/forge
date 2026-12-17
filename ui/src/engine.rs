@@ -1,4 +1,4 @@
-//! Which Linux engine the commands use on Windows: forge's own VM, or WSL.
+//! Which Linux engine the commands use on Windows: WSL, or forge's own VM.
 
 #[cfg(windows)]
 use crate::{vm, wsl};
@@ -10,11 +10,20 @@ pub fn dir() -> Result<PathBuf> {
     Ok(PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?).join("forge"))
 }
 
-/// `vm` or `wsl`: FORGE_ENGINE, else the choice made in the app, else our VM.
-pub fn choice() -> String {
-    let chosen = || fs::read_to_string(dir().ok()?.join("engine")).ok();
-    let e = env::var("FORGE_ENGINE").ok().or_else(chosen).unwrap_or_default();
-    if e.trim() == "wsl" { "wsl" } else { "vm" }.into()
+/// `vm` or `wsl`: FORGE_ENGINE, else the choice made in the app, else the default.
+pub fn choice() -> &'static str {
+    let dir = dir().ok();
+    let chosen = dir.as_ref().and_then(|d| fs::read_to_string(d.join("engine")).ok());
+    // In doubt there is one: its images and projects must not seem gone.
+    let has_vm = dir.is_some_and(|d| d.join("vm").join("disk.vhdx").try_exists().unwrap_or(true));
+    pick([env::var("FORGE_ENGINE").ok(), chosen], has_vm)
+}
+
+/// The first of `asked` that names an engine. Else WSL, as our VM needs a right that is close to an administrator's;
+/// but who has a disk of the VM used it when it was the default, and keeps it.
+fn pick(asked: [Option<String>; 2], has_vm: bool) -> &'static str {
+    let asked = asked.iter().flatten().find_map(|e| ["vm", "wsl"].into_iter().find(|n| *n == e.trim()));
+    asked.unwrap_or(if has_vm { "vm" } else { "wsl" })
 }
 
 pub fn choose(engine: &str) -> Result<()> {
@@ -99,6 +108,17 @@ fn linux_args(mut args: Vec<String>, exists: impl Fn(&str) -> bool) -> Vec<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_vm_is_only_for_who_chose_or_has_it() {
+        let pick = |env: Option<&str>, chosen: Option<&str>, has_vm| super::pick([env.map(Into::into), chosen.map(Into::into)], has_vm);
+        assert_eq!(pick(None, None, false), "wsl", "a new install");
+        assert_eq!(pick(None, None, true), "vm", "an install from when the VM was the default");
+        assert_eq!(pick(None, Some("wsl\n"), true), "wsl");
+        assert_eq!(pick(None, Some("vm"), false), "vm");
+        assert_eq!(pick(Some("wsl"), Some("vm"), true), "wsl");
+        assert_eq!(pick(Some("hyperv"), Some("vm"), false), "vm", "not an engine");
+    }
+
     #[test]
     fn passes_logins_only_to_commands_that_need_them() {
         let config = std::cell::Cell::new(r#"{"auths":{"ghcr.io":{"auth":"dTpw"}}}"#);

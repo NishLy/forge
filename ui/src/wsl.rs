@@ -63,12 +63,14 @@ fn install() -> Result<()> {
         fs::write(&tar, ROOTFS)?;
         let out = wsl().args(["--import", DISTRO]).arg(&dir).arg(&tar).args(["--version", "2"]).stdin(Stdio::null()).output();
         let _ = fs::remove_file(&tar);
-        let out = out.context("start wsl.exe")?;
-        if !out.status.success() {
-            let said = [out.stdout, out.stderr].concat();
+        let failed = match out {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => Some(String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).trim().to_string()),
+            Err(e) => Some(format!("wsl.exe: {e}")),
+        };
+        if let Some(said) = failed {
             bail!(
-                "Linux containers need WSL 2. To install it, run `wsl --install --no-distribution` in a terminal as administrator and restart Windows.\n{}",
-                String::from_utf8_lossy(&said).trim()
+                "Linux containers need WSL 2, which is missing or doesn't work here. To install it, run `wsl --install --no-distribution` in a terminal as administrator and restart Windows. Where WSL can't be used, choose the forge VM in the app's Settings, which says what right it needs.\n{said}"
             );
         }
     }

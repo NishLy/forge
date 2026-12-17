@@ -31,15 +31,16 @@ function engineSection() {
   const draw = async () => {
     const found = await invoke('engine')
     if (!found) return
-    const [engine, allowed] = found
-    const choices = [['vm', 'forge VM', 'system'], ['wsl', 'WSL 2', 'terminal']].map(([value, text, name]) => button(name, text, {
+    const [engine, allowed, addedBy] = found
+    const choices = [['wsl', 'WSL 2', 'terminal'], ['vm', 'forge VM', 'system']].map(([value, text, name]) => button(name, text, {
       'aria-pressed': String(engine === value),
       onclick: () => invoke('choose_engine', { engine: value }).then(draw).catch(e => fail('Cannot change the engine', e)),
     }))
     section.replaceChildren(h('h3', {}, 'Linux engine'),
-      row('Run containers in', 'Each engine has its own images, volumes and projects. What runs in the other one keeps running.',
+      row('Run containers in', "WSL 2 is the usual choice. The forge VM is for a PC without WSL, and needs a right close to an administrator's. Each engine has its own images, volumes and projects. What runs in the other one keeps running.",
         h('div', { class: 'choices', role: 'group', 'aria-label': 'Linux engine' }, choices)),
-      engine === 'vm' && !allowed ? row('Set up the forge VM', 'Windows asks for an administrator once. Then sign out of Windows and in again.', button('settings', 'Set up', { onclick: setUp })) : '')
+      engine === 'vm' && !allowed ? row('Set up the forge VM', 'It needs you to be in the Hyper-V Administrators group, which is close to being an administrator. Windows asks for an administrator once. Then sign out of Windows and in again.', button('settings', 'Set up', { onclick: setUp })) : '',
+      addedBy ? row('Hyper-V Administrators', 'You are in this group: every program you run can control virtual machines on this PC, which is close to being an administrator. In forge only the forge VM needs it.', button('trash', 'Leave the group', { onclick: () => leave(engine, addedBy) })) : '')
     section.hidden = false
   }
   const setUp = async () => {
@@ -49,6 +50,17 @@ function engineSection() {
       section.append(h('p', { role: 'status' }, 'Done. Sign out of Windows and in again, or restart if the VM still does not start.'))
     } catch (e) {
       fail('Cannot set up the forge VM', e)
+    }
+  }
+  const leave = async (engine, addedBy) => {
+    const who = addedBy === 'forge' ? 'forge added you when it set up its VM.' : 'forge cannot tell whether it added you or someone else did: other programs, such as Hyper-V Manager, may need this too.'
+    const vm = engine === 'vm' ? ' The forge VM, which you use now, will not start any more until you set it up again; its images, volumes and projects stay on the disk.' : ''
+    if (!(await ask('Leave Hyper-V Administrators?', `${who}${vm} Windows asks for an administrator.`, 'Leave the group'))) return
+    try {
+      await invoke('undo_set_up_vm')
+      section.append(h('p', { role: 'status' }, 'Done. Programs lose the right when you sign out of Windows and in again.'))
+    } catch (e) {
+      fail('Cannot leave Hyper-V Administrators', e)
     }
   }
   draw().catch(e => fail('Cannot read the engine', e))

@@ -1,4 +1,4 @@
-//! forge's own VM: Linux containers on Windows without WSL. The first command that needs it starts a process that
+//! forge's own VM: Linux containers on Windows without WSL, for who chooses it (engine.rs). The first command that needs it starts a process that
 //! holds the VM (`hold`); it ends when nothing has run for a minute. Commands talk to the agent in it (src/vm.rs of
 //! the forge crate) over Hyper-V sockets, each connection starting with one line of JSON.
 
@@ -492,24 +492,59 @@ pub fn allowed() -> bool {
     hcs::allowed()
 }
 
+/// The file that says that `set_up` made the user a Hyper-V administrator.
+fn added() -> Result<PathBuf> {
+    Ok(dir()?.join("added-to-hyper-v-administrators"))
+}
+
+/// Who made the user a Hyper-V administrator: `forge`, or `unknown` as versions before didn't write it down.
+pub fn added_by() -> Option<&'static str> {
+    if added().is_ok_and(|f| f.exists()) { Some("forge") } else { hcs::member(hcs::ADMINISTRATORS).then_some("unknown") }
+}
+
 /// Lets this user run the VM, once, as administrator: turns on Virtual Machine Platform and adds the user to
 /// Hyper-V Administrators, which Windows sees after the next sign-in.
 pub fn set_up() -> Result<()> {
     let script = format!(
         "$ErrorActionPreference='Stop'; \
          Enable-WindowsOptionalFeature -Online -NoRestart -FeatureName VirtualMachinePlatform | Out-Null; \
-         try {{ Add-LocalGroupMember -SID S-1-5-32-578 -Member '{0}' }} catch [Microsoft.PowerShell.Commands.MemberExistsException] {{ }}",
+         try {{ Add-LocalGroupMember -SID {} -Member '{}' }} catch [Microsoft.PowerShell.Commands.MemberExistsException] {{ exit 3 }}",
+        hcs::ADMINISTRATORS,
         hcs::user()?
     );
-    // PowerShell's own encoding: UTF-16 in base64.
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let outer = format!("try {{ $p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -EncodedCommand {}' -ErrorAction Stop }} catch {{ exit 2 }}; exit $p.ExitCode", base64(&bytes));
-    let status = Command::new("powershell").args(["-NoProfile", "-Command", &outer]).creation_flags(CREATE_NO_WINDOW).status()?;
-    match status.code() {
-        Some(0) => Ok(()),
+    match as_administrator(&script)? {
+        Some(0) => Ok(fs::write(added()?, "")?),
+        Some(3) => Ok(()), // not our doing
         Some(2) => bail!("Windows was not changed: setting up the VM needs an administrator's yes"),
         _ => bail!("Windows could not turn on Virtual Machine Platform or add you to Hyper-V Administrators"),
     }
+}
+
+/// Takes the user out of Hyper-V Administrators, from the next sign-in on. Virtual Machine Platform stays, as WSL
+/// needs it, and so do the VM's files.
+pub fn undo_set_up() -> Result<()> {
+    let script = format!(
+        "$ErrorActionPreference='Stop'; \
+         try {{ Remove-LocalGroupMember -SID {} -Member '{}' }} catch [Microsoft.PowerShell.Commands.MemberNotFoundException] {{ }}",
+        hcs::ADMINISTRATORS,
+        hcs::user()?
+    );
+    match as_administrator(&script)? {
+        Some(0) => {
+            let _ = fs::remove_file(added()?); // it isn't there if an older version added the user
+            Ok(())
+        }
+        Some(2) => bail!("Windows was not changed: this needs an administrator's yes"),
+        _ => bail!("Windows could not take you out of Hyper-V Administrators"),
+    }
+}
+
+/// Runs a PowerShell script after Windows asked for an administrator; its exit code, 2 if the answer was no.
+fn as_administrator(script: &str) -> Result<Option<i32>> {
+    // PowerShell's own encoding: UTF-16 in base64.
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let outer = format!("try {{ $p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -EncodedCommand {}' -ErrorAction Stop }} catch {{ exit 2 }}; exit $p.ExitCode", base64(&bytes));
+    Ok(Command::new("powershell").args(["-NoProfile", "-Command", &outer]).creation_flags(CREATE_NO_WINDOW).status()?.code())
 }
 
 fn base64(data: &[u8]) -> String {

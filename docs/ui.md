@@ -43,21 +43,32 @@ you open the app from Explorer.
 Everything else runs in a Linux engine, which you choose in Settings (or with `FORGE_ENGINE=vm` or `wsl` for one
 command). Each engine has its own images, volumes and projects.
 
-**forge VM**, the default, is a small virtual machine of forge's own and needs no WSL. It starts with the first
-command, in about a second, and ends when nothing has run in it for a minute; the open window counts as use. It
-needs Windows 11 with virtualization on in the firmware, and the right to run virtual machines: *Set up* in Settings
-turns on Virtual Machine Platform and adds you to the Hyper-V Administrators group, once, as administrator. Programs
-you run then have that right too, which is close to being an administrator. Its files are in
-`%LOCALAPPDATA%\forge\vm`: `disk.vhdx` has the images and volumes, and `vm.log` says what went wrong. The
-space of what you delete goes back to Windows within a few minutes. Names resolve as they do on Windows, also those
-that only a VPN knows; on older builds of Windows, only Windows' first DNS server is asked.
+**WSL 2** is the default. Without WSL, install it with `wsl --install --no-distribution` as administrator and
+restart Windows; until then, commands that need Linux say so and change nothing. forge sets up its own distro,
+`forge-engine`; `wsl --unregister forge-engine` deletes it with its images and volumes.
+
+**forge VM**, only if you choose it, is a small virtual machine of forge's own for PCs without WSL. It was the default
+before: a PC that has its disk goes on using it until you choose WSL 2, and nothing moves from one engine to the other.
+It starts with the first command, in about a second, and ends when nothing has run in it for a minute; the open window
+counts as use. It needs Windows 11 with virtualization on in the firmware, and the right to run virtual machines:
+*Set up* in Settings turns on Virtual Machine Platform and adds you to the Hyper-V Administrators group, once, as
+administrator. **Every program you run then has that right too, which is close to being an administrator**, until you
+leave the group. Its files are in `%LOCALAPPDATA%\forge\vm`: `disk.vhdx` has the images and volumes, and `vm.log` says
+what went wrong. The space of what you delete goes back to Windows within a few minutes. Names resolve as they do on
+Windows, also those that only a VPN knows; on older builds of Windows, only Windows' first DNS server is asked.
+
+To take the right back, also after changing to WSL 2, use *Leave the group* in Settings, or run this in PowerShell as
+administrator, and sign out of Windows and in again:
+
+```powershell
+Remove-LocalGroupMember -SID S-1-5-32-578 -Member "$env:COMPUTERNAME\YOUR-USER-NAME"
+```
+
+The VM then doesn't start any more, but its disk stays; setting it up again brings everything back. forge notes when
+it added you. An older version didn't, so the app asks you to be sure that no other program needs the group.
 
 The VM is `Vmmem` in Task Manager. It takes memory as it needs it, up to half of the PC's and at most 8 GB;
 `FORGE_VM_MEMORY=16` in your environment variables makes that 16 GB from its next start, and an empty VM a bit larger.
-
-**WSL 2** needs no such right. Without WSL, install it with `wsl --install --no-distribution` as administrator and
-restart Windows. forge sets up its own distro, `forge-engine`; `wsl --unregister forge-engine` deletes it with its
-images and volumes.
 
 Logins for private registries: the engine reads `%USERPROFILE%\.docker\config.json` (or the folder in `DOCKER_CONFIG`),
 if that file itself has one under `auths`. With `credsStore` in it, as Docker Desktop writes, the login is in Windows'
