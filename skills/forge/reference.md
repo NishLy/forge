@@ -77,7 +77,10 @@ env = { CGO_ENABLED = "0" }
 ```
 
 The local cache is in `$XDG_DATA_HOME/forge/cache`. `--remote-cache URL` reads from and writes to a
-shared HTTP cache in the bazel-remote layout.
+shared HTTP cache in the bazel-remote layout, with the bearer token in `FORGE_REMOTE_TOKEN`. If
+`FORGE_REMOTE_TOKEN_URL` is set, only that URL gets the token. `forge mcp` needs it: without it,
+`forge_build` sends the token nowhere, since the assistant picks the URL. A cached step's files, links and empty directories come back with
+their modes, but setuid and setgid bits only from the local cache.
 
 ## Dockerfile
 
@@ -98,6 +101,10 @@ URL or archive.
 - Every `RUN` gets `GOCACHE`, `npm_config_cache` and `PIP_CACHE_DIR` in a kept directory outside the
   image, unless the Dockerfile sets them. As root it also keeps Go's module downloads (if `GOPATH` or
   `GOMODCACHE` is set) and Cargo's registry (if `CARGO_HOME` is).
+- These caches, and `--mount=type=cache` ones, are kept for the project's directory: its builds and stages share
+  them, other projects don't, since a build can put anything in them. To share one, name it: every Dockerfile with
+  the same `id=NAME` gets that cache, so use such names only among projects you trust. `sharing=locked` lets one
+  build at a time use it. For the same reason a `RUN` step is reused only within its project.
 - After a build, the least recently used layers and compiler caches go until they take at most 5 GB, or
   `FORGE_BUILD_CACHE_GB`. Images don't count; delete them with `forge rmi`.
 
@@ -105,7 +112,7 @@ URL or archive.
 
 | Path | Contents |
 |---|---|
-| `images/<ref>/` | Pulled and built images: a rootfs and config.json. |
+| `images/<name>/` | Pulled and built images: a rootfs, config.json, and the reference in `ref`. `<name>` is the reference, such as `alpine`; one with `/`, `:`, `@` or `_` also gets a hash. |
 | `containers/<name>-<pid>/` | The overlay of a running image container, removed when it exits. |
 | `volumes/<project>/<name>/` | Named volumes. |
 | `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `up.log` holds the log of a project started with `up -d` or `forge_up`, read by `logs`, and `logs/<replica>.log` each replica's own output (when `up` doesn't run in a terminal). A log that grows past 10 MB becomes `NAME.log.1`, in place of the one before. `scale.json` holds `forge scale` counts. `down` removes them all. |

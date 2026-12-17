@@ -100,7 +100,7 @@ enum Cmd {
         #[arg(short, long)]
         jobs: Option<usize>,
         /// Shared HTTP cache in the bazel-remote layout, e.g. http://cache:8080. Linux only for now.
-        /// Bearer token: set FORGE_REMOTE_TOKEN.
+        /// Bearer token: set FORGE_REMOTE_TOKEN, and FORGE_REMOTE_TOKEN_URL to send it to that URL only.
         #[arg(long)]
         remote_cache: Option<String>,
         /// Run uncached steps on a `forge cache serve --exec` worker at URL, which is also the remote cache. Linux only for now.
@@ -303,7 +303,13 @@ enum Cmd {
         launch: bool,
     },
     /// Serve forge's commands as Model Context Protocol tools over stdio, for Claude and other MCP clients. Linux only.
-    Mcp,
+    /// Containers get only host directories below the one this is started in. Build steps run on the host all the same,
+    /// and a forge.toml can mount what it likes.
+    Mcp {
+        /// Let the tools use any file or directory of yours: in volumes, as a project or as a rootfs.
+        #[arg(long)]
+        allow_host_paths: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -613,11 +619,11 @@ pub fn main() -> Result<()> {
             #[cfg(not(target_os = "linux"))]
             bail!("cri is Linux only ({listen:?}, {launch:?})");
         }
-        Cmd::Mcp => {
+        Cmd::Mcp { allow_host_paths } => {
             #[cfg(target_os = "linux")]
-            return mcp::serve();
+            return mcp::serve(allow_host_paths);
             #[cfg(not(target_os = "linux"))]
-            bail!("mcp is Linux only for now");
+            bail!("mcp is Linux only for now ({allow_host_paths})");
         }
         Cmd::Exec { file, service, cmd } => {
             #[cfg(target_os = "linux")]

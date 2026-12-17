@@ -1,5 +1,6 @@
 //! Content-addressed build cache: `cas/<sha256>` holds file blobs, `ac/<key>` holds a step's output
-//! manifest (one `<kind> <sha256> <path>` line per file; kind f = file, x = executable, l = symlink).
+//! manifest, a line each for its files `f<mode> <sha256> <path>`, links `l <sha256 of the target> <path>` and
+//! directories `d<mode> - <path>`. Modes are octal. A blob that doesn't match its hash any more counts as missing.
 
 use super::Step;
 use super::remote::Remote;
@@ -58,7 +59,7 @@ pub fn key(step: &Step, inputs: &[(String, String)], dep_keys: &[String]) -> Str
         h.update((s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
     };
-    field("forge-build-v2");
+    field("forge-build-v3");
     field(&step.cmd);
     for (k, v) in &step.env {
         field(k);
@@ -127,11 +128,11 @@ fn walk(root: &Path, rel: &str, hidden: bool, skip: &[String], out: &mut Vec<Str
     Ok(())
 }
 
-/// Every output entry under `rel` (a file, a symlink, or a directory walked recursively).
+/// Every output entry under `rel` (a file, a symlink, or a directory and what is in it).
 fn collect_outputs(root: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
     let meta = fs::symlink_metadata(root.join(rel)).with_context(|| format!("output {rel} missing"))?;
+    out.push(rel.to_string());
     if !meta.is_dir() {
-        out.push(rel.to_string());
         return Ok(());
     }
     for entry in fs::read_dir(root.join(rel))? {
@@ -149,11 +150,41 @@ fn bare_link(path: &Path) -> Option<String> {
     fs::read_link(path).ok().map(|t| t.to_string_lossy().into_owned())
 }
 
-pub fn is_exec(meta: &fs::Metadata) -> bool {
+fn mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
-    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777;
     #[cfg(not(unix))]
-    return { let _ = meta; false };
+    return if meta.is_dir() { 0o755 } else { 0o644 };
+}
+
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    return fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    #[cfg(not(unix))]
+    return { let _ = (path, mode); Ok(()) };
+}
+
+/// A manifest line's kind, mode, hash and path.
+fn entry(line: &str) -> Option<(char, u32, &str, &str)> {
+    let mut f = line.splitn(3, ' ');
+    let (kind, sha, rel) = (f.next()?, f.next()?, f.next()?);
+    let letter = kind.chars().next()?;
+    let mode = if kind == "l" { 0 } else { u32::from_str_radix(&kind[letter.len_utf8()..], 8).ok()? };
+    (matches!(letter, 'f' | 'd' | 'l') && mode <= 0o7777 && (letter == 'd' || is_digest(sha))).then_some((letter, mode, sha, rel))
+}
+
+/// The blobs a manifest needs, with the paths they are for.
+fn blobs(manifest: &str) -> impl Iterator<Item = (&str, &str)> {
+    manifest.lines().filter_map(entry).filter(|e| e.0 != 'd').map(|e| (e.2, e.3))
+}
+
+/// A manifest from another machine, without its setuid and setgid bits: nobody there may give this user's rights away.
+pub fn no_setuid(manifest: &str) -> String {
+    let line = |l: &str| match entry(l) {
+        Some((kind @ ('f' | 'd'), mode, sha, rel)) => format!("{kind}{:o} {sha} {rel}\n", mode & if kind == 'd' { 0o1777 } else { 0o777 }),
+        _ => format!("{l}\n"),
+    };
+    manifest.split_inclusive('\n').map(|l| l.strip_suffix('\n').map_or_else(|| l.into(), line)).collect()
 }
 
 impl Cache {
@@ -255,17 +286,19 @@ impl Cache {
         for rel in entries {
             let path = self.root.join(&rel);
             let meta = fs::symlink_metadata(&path)?;
-            let (kind, sha) = if meta.is_symlink() {
+            let (kind, sha) = if meta.is_dir() {
+                (format!("d{:o}", mode(&meta)), "-".into())
+            } else if meta.is_symlink() {
                 let target = fs::read_link(&path)?.to_string_lossy().into_owned();
                 let sha = hex(&Sha256::digest(target.as_bytes()));
                 self.put_blob(&sha, target.as_bytes())?;
-                ('l', sha)
+                ("l".into(), sha)
             } else {
                 let sha = self.hash(&rel)?;
                 if !self.blob(&sha).exists() {
                     write_atomic(&self.blob(&sha), |tmp| Ok(fs::copy(&path, tmp).map(|_| ())?))?;
                 }
-                (if is_exec(&meta) { 'x' } else { 'f' }, sha)
+                (format!("f{:o}", mode(&meta)), sha)
             };
             manifest.push_str(&format!("{kind} {sha} {rel}\n"));
         }
@@ -280,27 +313,57 @@ impl Cache {
         write_atomic(&self.blob(sha), |tmp| Ok(fs::write(tmp, data)?))
     }
 
-    /// Write a manifest's files back into the project, skipping ones that already match.
+    /// A blob's content. One that is damaged goes, so that whoever makes it next stores it again.
+    fn read_blob(&self, sha: &str) -> Result<Vec<u8>> {
+        let path = self.blob(sha);
+        let data = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        if hex(&Sha256::digest(&data)) != sha {
+            let _ = fs::remove_file(&path);
+            bail!("{} is damaged", path.display());
+        }
+        Ok(data)
+    }
+
+    /// Write a manifest's entries back into the project, skipping ones that already match.
     // shortcut: stale extra files inside an output dir are left in place, upgrade to pruning output dirs once nothing else writes there.
     pub fn restore(&self, manifest: &str, outputs: &[String]) -> Result<()> {
         let allowed: Vec<PathBuf> = outputs.iter().map(|o| safe_rel(o)).collect::<Result<_>>()?;
-        for line in manifest.lines() {
-            let mut f = line.splitn(3, ' ');
-            let (Some(kind), Some(sha), Some(rel)) = (f.next(), f.next(), f.next()) else { bail!("bad manifest line {line:?}") };
-            if !is_digest(sha) {
-                bail!("bad digest in manifest line {line:?}");
-            }
+        let mut missing = allowed.clone();
+        let mut dirs = vec![];
+        for line in manifest.split_inclusive('\n') {
+            let line = line.strip_suffix('\n').context("the manifest is cut off")?;
+            let (kind, want, sha, rel) = entry(line).with_context(|| format!("bad manifest line {line:?}"))?;
             let relp = safe_rel(rel)?;
             // Guards against a poisoned (remote) manifest writing outside the step's outputs.
             if !allowed.iter().any(|a| relp.starts_with(a)) {
                 bail!("manifest path {rel} is not under the step's outputs");
             }
+            missing.retain(|o| *o != relp);
             self.no_symlink_parents(&relp)?;
             let path = self.root.join(&relp);
             fs::create_dir_all(path.parent().unwrap_or(&self.root))?;
+            let current = fs::symlink_metadata(&path).ok();
             match kind {
-                "l" => {
-                    let target = String::from_utf8(fs::read(self.blob(sha))?)?;
+                'd' => {
+                    // Not through a link: the mode would go to a directory elsewhere.
+                    let now = match current {
+                        Some(m) if m.is_dir() => mode(&m),
+                        other => {
+                            if other.is_some() {
+                                fs::remove_file(&path)?;
+                            }
+                            fs::create_dir(&path)?;
+                            mode(&fs::symlink_metadata(&path)?)
+                        }
+                    };
+                    if now & 0o700 != 0o700 {
+                        set_mode(&path, now | 0o700)?; // until what is in it has been written
+                    }
+                    dirs.push((path, want));
+                }
+                'l' => {
+                    // May lead anywhere, as the step's did: nothing here follows it.
+                    let target = String::from_utf8(self.read_blob(sha)?)?;
                     if fs::read_link(&path).is_ok_and(|t| t == Path::new(&target)) {
                         continue;
                     }
@@ -310,22 +373,24 @@ impl Cache {
                     #[cfg(not(unix))]
                     bail!("cannot restore symlink {rel} on this OS");
                 }
-                "f" | "x" => {
-                    let current = fs::symlink_metadata(&path).ok().filter(|m| m.is_file());
-                    if current.is_some_and(|m| is_exec(&m) == (kind == "x")) && self.hash(rel).is_ok_and(|h| h == sha) {
+                _ => {
+                    if current.is_some_and(|m| m.is_file() && mode(&m) == want) && self.hash(rel).is_ok_and(|h| h == sha) {
                         continue;
                     }
+                    let data = self.read_blob(sha)?;
                     write_atomic(&path, |tmp| {
-                        fs::copy(self.blob(sha), tmp)?;
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            fs::set_permissions(tmp, fs::Permissions::from_mode(if kind == "x" { 0o755 } else { 0o644 }))?;
-                        }
-                        Ok(())
+                        fs::write(tmp, data)?;
+                        Ok(set_mode(tmp, want)?)
                     })?;
                 }
-                _ => bail!("bad manifest kind {kind:?}"),
+            }
+        }
+        if let Some(o) = missing.first() {
+            bail!("the manifest lacks the output {}", o.display());
+        }
+        for (path, want) in dirs.iter().rev() {
+            if mode(&fs::symlink_metadata(path)?) != *want {
+                set_mode(path, *want)?;
             }
         }
         Ok(())
@@ -344,9 +409,8 @@ impl Cache {
 
     /// Fetch `ac/<key>` and its blobs from the remote into the local cache. None = remote miss.
     pub fn pull(&self, remote: &Remote, key: &str) -> Option<String> {
-        let manifest = String::from_utf8(remote.get(&format!("ac/{key}"))?).ok()?;
-        for line in manifest.lines() {
-            let sha = line.split(' ').nth(1)?;
+        let manifest = no_setuid(&String::from_utf8(remote.get(&format!("ac/{key}"))?).ok()?);
+        for (sha, _) in blobs(&manifest) {
             if self.blob(sha).exists() {
                 continue;
             }
@@ -368,11 +432,9 @@ impl Cache {
             let path = self.root.join(rel);
             let kind = if let Some(target) = bare_link(&path) {
                 self.put_blob(sha, target.as_bytes())?;
-                'l'
-            } else if is_exec(&fs::metadata(&path)?) {
-                'x'
+                "l".into()
             } else {
-                'f'
+                format!("f{:o}", mode(&fs::metadata(&path)?))
             };
             tree.push_str(&format!("{kind} {sha} {rel}\n"));
         }
@@ -384,15 +446,15 @@ impl Cache {
 
     /// Upload the tree's blobs the remote lacks. false = the remote is down or a file changed.
     pub fn upload(&self, remote: &Remote, tree: &str) -> bool {
-        tree.lines().filter_map(|l| l.split_once(' ')?.1.split_once(' ')).all(|(sha, rel)| {
+        blobs(tree).all(|(sha, rel)| {
             let path = format!("cas/{sha}");
-            remote.has(&path) || fs::read(self.blob(sha)).or_else(|_| fs::read(self.root.join(rel))).is_ok_and(|d| remote.put(&path, &d))
+            remote.has(&path) || self.read_blob(sha).or_else(|_| Ok::<_, io::Error>(fs::read(self.root.join(rel))?)).is_ok_and(|d| remote.put(&path, &d))
         })
     }
 
     pub fn push(&self, remote: &Remote, key: &str, manifest: &str) {
-        for sha in manifest.lines().filter_map(|l| l.split(' ').nth(1)) {
-            match fs::read(self.blob(sha)) {
+        for (sha, _) in blobs(manifest) {
+            match self.read_blob(sha) {
                 Ok(data) if remote.put(&format!("cas/{sha}"), &data) => {}
                 _ => return, // remote is down or a blob vanished: don't publish a manifest with holes
             }
@@ -493,10 +555,87 @@ pub mod tests {
         let cache = Cache::open(&d.join("cache"), &root).unwrap();
         let ab = hex(&Sha256::digest(b"x"));
         cache.put_blob(&ab, b"x").unwrap();
-        assert!(cache.restore(&format!("f {ab} ../evil\n"), &["out".into()]).is_err());
-        assert!(cache.restore(&format!("f {ab} other/file\n"), &["out".into()]).is_err());
-        assert!(cache.restore("f ../../etc/passwd out/file\n", &["out".into()]).is_err(), "digest is a file name");
-        cache.restore(&format!("f {ab} out/file\n"), &["out".into()]).unwrap();
+        assert!(cache.restore(&format!("f644 {ab} ../evil\n"), &["out".into()]).is_err());
+        assert!(cache.restore(&format!("f644 {ab} other/file\n"), &["out".into()]).is_err());
+        assert!(cache.restore("f644 ../../etc/passwd out/file\n", &["out".into()]).is_err(), "digest is a file name");
+        cache.restore(&format!("d755 - out\nf644 {ab} out/file\n"), &["out".into()]).unwrap();
         assert_eq!(fs::read(root.join("out/file")).unwrap(), b"x");
+    }
+
+    /// A project with an `out` directory, and its cache.
+    #[cfg(unix)]
+    fn project(name: &str) -> (PathBuf, PathBuf, Cache) {
+        let d = tmpdir(name);
+        let root = d.join("proj");
+        fs::create_dir_all(root.join("out")).unwrap();
+        let cache = Cache::open(&d.join("cache"), &root).unwrap();
+        (d, root, cache)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_gives_back_modes_directories_and_links() {
+        let (_, root, cache) = project("restore-modes");
+        let modes = [("out/empty", 0o1777), ("out/closed", 0o555), ("out/key", 0o600), ("out/closed/tool", 0o4755), ("out", 0o750)];
+        fs::create_dir(root.join("out/empty")).unwrap();
+        fs::create_dir(root.join("out/closed")).unwrap();
+        fs::write(root.join("out/key"), "k").unwrap();
+        fs::write(root.join("out/closed/tool"), "t").unwrap();
+        std::os::unix::fs::symlink("/bin/busybox", root.join("out/sh")).unwrap();
+        let now = |p: &str| mode(&fs::symlink_metadata(root.join(p)).unwrap());
+        modes.iter().for_each(|(p, m)| set_mode(&root.join(p), *m).unwrap());
+        let out = ["out".to_string()];
+        let manifest = cache.store("k", &out).unwrap();
+
+        let restored = |manifest: &str| {
+            cache.restore(manifest, &out).unwrap();
+            assert_eq!(fs::read_link(root.join("out/sh")).unwrap(), Path::new("/bin/busybox"));
+            assert_eq!(fs::read(root.join("out/closed/tool")).unwrap(), b"t");
+            modes.map(|(p, _)| now(p))
+        };
+        assert_eq!(restored(&manifest), modes.map(|m| m.1), "over what is there");
+        set_mode(&root.join("out/closed"), 0o700).unwrap();
+        fs::remove_dir_all(root.join("out")).unwrap();
+        assert_eq!(restored(&manifest), modes.map(|m| m.1), "from nothing");
+        // From another machine no file comes setuid.
+        assert_eq!(restored(&no_setuid(&manifest)), [0o1777, 0o555, 0o600, 0o755, 0o750]);
+        set_mode(&root.join("out/closed"), 0o700).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_does_not_follow_links() {
+        let (d, root, cache) = project("restore-links");
+        let out = ["out".to_string()];
+        let victim = d.join("victim");
+        fs::create_dir(&victim).unwrap();
+        set_mode(&victim, 0o700).unwrap();
+        let (target, x) = (victim.to_str().unwrap(), hex(&Sha256::digest(b"x")));
+        let link = hex(&Sha256::digest(target));
+        cache.put_blob(&link, target.as_bytes()).unwrap();
+        cache.put_blob(&x, b"x").unwrap();
+        let to_victim = format!("d755 - out\nl {link} out/a\n");
+        assert!(cache.restore(&format!("{to_victim}f644 {x} out/a/f\n"), &out).is_err());
+        assert!(cache.restore(&format!("{to_victim}d777 - out/a/d\n"), &out).is_err());
+        cache.restore(&format!("{to_victim}d777 - out/a\n"), &out).unwrap();
+        assert!(fs::symlink_metadata(root.join("out/a")).unwrap().is_dir());
+        assert_eq!((mode(&fs::metadata(&victim).unwrap()), fs::read_dir(&victim).unwrap().count()), (0o700, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_damaged_entries() {
+        let (_, root, cache) = project("restore-damage");
+        let out = ["out".to_string()];
+        fs::write(root.join("out/f"), "good").unwrap();
+        let manifest = cache.store("k", &out).unwrap();
+        for m in ["", &manifest[..manifest.len() - 1], manifest.lines().last().unwrap(), "f644 out/f\n"] {
+            assert!(cache.restore(m, &out).is_err(), "{m:?}");
+        }
+        let blob = cache.blob(&hex(&Sha256::digest(b"good")));
+        fs::write(&blob, "evil").unwrap();
+        fs::remove_file(root.join("out/f")).unwrap();
+        assert!(cache.restore(&manifest, &out).is_err());
+        assert!(!root.join("out/f").exists() && !blob.exists());
     }
 }

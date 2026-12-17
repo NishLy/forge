@@ -51,7 +51,7 @@ fn build(proj: &Path, data: &Path, args: &[&str], token: Option<&str>) -> (Strin
 
 const SHELL: &str = r#"
 [build.gen]
-cmd = "mkdir -p gen && tr a-z A-Z < msg.txt > gen/upper.txt && ln -sf upper.txt gen/link && cp tool.sh gen/tool.sh"
+cmd = "mkdir -p gen && tr a-z A-Z < msg.txt > gen/upper.txt && ln -sf upper.txt gen/link && cp tool.sh gen/tool.sh && chmod 640 gen/upper.txt && mkdir -p gen/empty"
 inputs = ["msg.txt", "tool.sh"]
 outputs = ["gen"]
 [build.use]
@@ -134,6 +134,8 @@ fn shared_cache_and_remote_exec() {
     }
     assert_eq!(fs::read_link(sh4.join("gen/link")).unwrap(), Path::new("upper.txt"));
     assert_eq!(fs::metadata(sh4.join("gen/tool.sh")).unwrap().permissions(), fs::metadata(sh.join("gen/tool.sh")).unwrap().permissions());
+    assert!(sh2.join("gen/empty").is_dir() && sh4.join("gen/empty").is_dir());
+    assert_eq!(fs::metadata(sh2.join("gen/upper.txt")).unwrap().permissions(), fs::metadata(sh.join("gen/upper.txt")).unwrap().permissions());
     if go {
         let (out, err) = build(&go4, &tmp.join("d4"), &rx, Some(TOKEN));
         assert!(out.contains("1 steps: 0 built, 1 remote-exec, 0 cached"), "{out}{err}");

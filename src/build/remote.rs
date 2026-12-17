@@ -1,6 +1,7 @@
 //! HTTP remote cache in the bazel-remote layout: `GET`/`PUT {url}/cas/<sha256>` and `{url}/ac/<key>`.
 //! With `--remote-exec`, `POST {url}/exec` runs a step on the server (see `server.rs`).
-//! A bearer token, if the server wants one, comes from `FORGE_REMOTE_TOKEN`.
+//! A bearer token, if the server wants one, comes from `FORGE_REMOTE_TOKEN`. With `FORGE_REMOTE_TOKEN_URL` it goes to
+//! that server only. Redirects never carry it.
 //! Every failure is a warning: the build falls back to local work and stops using the remote.
 
 use anyhow::Result;
@@ -15,12 +16,22 @@ pub struct Remote {
     agent: ureq::Agent,
 }
 
+/// The URL that `FORGE_REMOTE_TOKEN` is for. `forge mcp` sets it to nothing if the user didn't set it, so that no URL
+/// an assistant picks gets the token.
+pub const TOKEN_URL: &str = "FORGE_REMOTE_TOKEN_URL";
+
 impl Remote {
     pub fn new(url: &str) -> Remote {
+        let base = url.trim_end_matches('/').to_string();
+        let mut token = std::env::var("FORGE_REMOTE_TOKEN").ok().filter(|t| !t.is_empty());
+        if token.is_some() && std::env::var_os(TOKEN_URL).is_some_and(|u| u.to_string_lossy().trim_end_matches('/') != base) {
+            eprintln!("warning: FORGE_REMOTE_TOKEN is not sent to {base}: {TOKEN_URL} doesn't name that server");
+            token = None;
+        }
         Remote {
-            base: url.trim_end_matches('/').to_string(),
+            base,
             dead: AtomicBool::new(false),
-            token: std::env::var("FORGE_REMOTE_TOKEN").ok().filter(|t| !t.is_empty()),
+            token,
             #[cfg(target_os = "linux")]
             agent: ureq::Agent::config_builder()
                 .http_status_as_error(false)

@@ -118,7 +118,8 @@ project it finds. Unchanged steps come from the cache. Only a Dockerfile gives a
 - **Kubernetes:** `forge k8s deploy` applies a `forge.toml` to a cluster, and `forge k8s render` prints the manifests.
   It leaves objects alone that forge didn't make for this project, and stops.
 - **AI assistants:** `forge mcp` serves forge's commands as MCP tools ([config](examples/mcp.json)), and
-  [skills/forge](skills/forge) is a Claude skill.
+  [skills/forge](skills/forge) is a Claude skill. The tools take paths below the directory the server starts in; start
+  it with `--allow-host-paths` for others. Build steps run on the host, and a `forge.toml` can mount any of your files.
 
 `forge --help` lists every command.
 
