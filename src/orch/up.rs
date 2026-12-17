@@ -828,6 +828,7 @@ impl Ctl {
     }
 }
 
+/// Does `old` differ from `new` in nothing but the image digest?
 fn same_but_image(new: &Spec, old: &Spec) -> bool {
     serde_json::to_value(Spec { image: old.image.clone(), ..new.clone() }).ok() == serde_json::to_value(old).ok()
 }
