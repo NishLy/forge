@@ -273,15 +273,15 @@ enum Cmd {
         #[arg(long)]
         volumes: bool,
     },
-    /// Experimental: run a node agent for `forge cluster`: an HTTP+JSON API that runs replicas on this machine. Linux only.
+    /// Experimental: run a node agent for `forge cluster`: a JSON API over TLS that runs replicas on this machine. It prints the line that names it in the nodes file. Linux only.
     Agent {
-        /// Address to serve on, e.g. 10.0.0.5:7700; published replica ports bind to its IP.
+        /// Address to serve on, e.g. 10.0.0.5:7700. Replicas publish their ports on the node's loopback only.
         #[arg(long)]
         listen: SocketAddr,
         /// File holding the bearer token every request must carry.
         #[arg(long)]
         token_file: PathBuf,
-        /// Serve on a public address or all of them, although anyone on the way can read the token and the requests.
+        /// Serve plain HTTP instead of TLS, on a private address only: anyone on the way can read the token and the requests.
         #[arg(long)]
         insecure_http: bool,
         /// Node name (default: hostname).
@@ -334,7 +334,7 @@ enum ClusterCmd {
 struct ClusterArgs {
     #[arg(short, long, default_value = "forge.toml")]
     file: PathBuf,
-    /// Agent addresses and token file.
+    /// The agents' addresses and keys, and the token file.
     #[arg(long, default_value = "nodes.toml")]
     nodes: PathBuf,
 }

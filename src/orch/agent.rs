@@ -1,11 +1,12 @@
-//! `forge agent`: the opt-in node agent that `forge cluster up` drives over HTTP+JSON.
+//! `forge agent`: the opt-in node agent that `forge cluster up` drives over HTTP+JSON, in TLS (link.rs).
 //!
 //! - `GET /node`: name, capacity and current allocations ([`NodeInfo`]).
 //! - `GET /replicas`: every replica with pid, health and published host ports ([`Rep`]).
 //! - `POST /replicas`: start one ([`StartReq`]); the agent picks the host ports.
 //! - `DELETE /replicas/<project>/<name>`: SIGTERM, then SIGKILL after a grace period.
+//! - `CONNECT /port/<port>`: after `200`, the link carries a connection to that published port of a replica.
 //!
-//! Every request needs `Authorization: Bearer <token>`. Replicas are `forge run` children, probed
+//! Every request needs `Authorization: Bearer <token>` and the caller's `Forge-Cluster` version. Replicas are `forge run` children, probed
 //! and cgroup-limited the way `forge up` does it, and listed in `$XDG_DATA_HOME/forge/agent/state.json`.
 //!
 //! Restart: replicas run in their own process groups and log to `agent/logs/`, so they outlive the
@@ -15,18 +16,19 @@
 //! no longer our children. A replica that was stopping is stopped again.
 
 use super::health;
+use super::link::{self, API, API_HEADER, Head, Link, Server};
 use super::up::{GRACE, More, Spec, cgroup, cgroup_parent, probe_for, run_command, write_private};
 use super::{alive, named_volume, volume_arg};
 use crate::image::data_dir;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Read;
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -56,7 +58,7 @@ pub struct StartReq {
     pub env: Vec<String>,
     /// Named volumes only, `name:/path[:ro]`; each lives on this node, under the agent's data dir.
     pub volumes: Vec<String>,
-    /// Container ports to publish on the agent's listen address.
+    /// Container ports to publish on the node's loopback; the controller reaches them through the agent.
     pub ports: Vec<u16>,
     /// Requests, checked against the node's capacity; 0 = none (and no cgroup limit).
     pub cpus: f64,
@@ -96,6 +98,9 @@ pub struct NodeInfo {
     /// (0: not known). None from an agent too old to say.
     #[serde(default)]
     pub volumes: Option<BTreeMap<String, u64>>,
+    /// What it speaks ([`API`]); 0 from an older forge.
+    #[serde(default)]
+    pub api: u32,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -123,11 +128,14 @@ struct Agent {
     pulls: Mutex<()>,
 }
 
+/// How long a request may take to arrive.
+const ARRIVE: Duration = Duration::from_secs(10);
+
 type Reply = std::result::Result<Value, (u16, String)>;
 
 pub fn agent(listen: SocketAddr, token_file: &Path, insecure_http: bool, name: Option<String>, cpus: Option<f64>, memory_mb: Option<u64>) -> Result<()> {
-    if !insecure_http && !private(listen.ip()) {
-        bail!("--listen {listen}: anyone who can reach that address or sits on the way could read the token, which is sent unencrypted; use a private or VPN (WireGuard, Tailscale) address, or accept it with --insecure-http");
+    if insecure_http && !private(listen.ip()) {
+        bail!("--listen {listen}: with --insecure-http, anyone who can reach that address or sits on the way could read the token; leave the option out for TLS, or use a private or VPN (WireGuard, Tailscale) address");
     }
     let token = fs::read_to_string(token_file).with_context(|| format!("token file {}", token_file.display()))?.trim().to_string();
     if token.len() < 16 {
@@ -146,15 +154,17 @@ pub fn agent(listen: SocketAddr, token_file: &Path, insecure_http: bool, name: O
     for r in gone.iter().filter_map(|r| r.cgroup.as_ref()) {
         let _ = fs::remove_dir(r);
     }
-    // shortcut: plain HTTP, so the token and requests can be read on the wire; keep agents on a trusted network, or add TLS before crossing untrusted links.
-    let server = tiny_http::Server::http(listen).map_err(|e| anyhow!("listen {listen}: {e}"))?;
+    let (key, key_name) = link::identity(&dir)?;
+    let server = Arc::new(Server::new((!insecure_http).then_some(key))?);
+    let listener = TcpListener::bind(listen).with_context(|| format!("listen {listen}"))?;
+    crate::fwd::raise_nofile();
     let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
     let a = Arc::new(Agent {
         name: name.unwrap_or(host),
         cpus: cpus.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()) as f64),
         memory_mb: memory_mb.unwrap_or_else(mem_total_mb),
         token,
-        ip: listen.ip(),
+        ip: Ipv4Addr::LOCALHOST.into(),
         exe: std::env::current_exe()?,
         dir,
         cgroup: cgroup_parent(),
@@ -175,11 +185,20 @@ pub fn agent(listen: SocketAddr, token_file: &Path, insecure_http: bool, name: O
     }
     drop(reps);
     println!("forge agent {}: listening on {listen} ({} cpus, {} MiB)", a.name, a.cpus, a.memory_mb);
-    for req in server.incoming_requests() {
-        let a = a.clone();
-        thread::spawn(move || a.handle(req));
+    println!("forge agent {}: for the nodes file: {{ addr = \"{}\", {} }}", a.name, listener.local_addr()?, if insecure_http { "insecure_http = true".into() } else { format!("key = \"{key_name}\"") });
+    loop {
+        match listener.accept() {
+            Ok((sock, _)) => {
+                let (a, server) = (a.clone(), server.clone());
+                link::spawn(move || {
+                    if let Ok((head, link)) = server.accept(sock, ARRIVE) {
+                        a.handle(head, link);
+                    }
+                });
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)), // as with no file descriptor left
+        }
     }
-    Ok(())
 }
 
 /// An address that only this machine, its own network or a VPN reaches.
@@ -259,35 +278,47 @@ fn validate(r: &StartReq) -> std::result::Result<(), String> {
 }
 
 impl Agent {
-    fn handle(self: &Arc<Self>, mut req: tiny_http::Request) {
-        let (code, body) = match self.route(&mut req) {
+    fn handle(self: &Arc<Self>, head: Head, mut link: Link) {
+        let mut up = None;
+        let (code, body) = match self.route(&head, &mut link, &mut up) {
             Ok(v) => (200, v),
             Err((code, e)) => (code, json!({ "error": e })),
         };
-        let header = tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
-        let _ = req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(code).with_header(header));
+        if let Some(up) = up {
+            if link.write_all(b"HTTP/1.1 200 \r\n\r\n").and_then(|()| link.flush()).is_ok() {
+                let _ = link::pump(link, up);
+            }
+            return;
+        }
+        let _ = link::reply(&mut link, code, &body.to_string());
     }
 
-    fn route(self: &Arc<Self>, req: &mut tiny_http::Request) -> Reply {
-        let auth = req.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str());
-        if !authorized(auth, &self.token) {
+    /// `up`: the connection to hand the link to, after a CONNECT.
+    fn route(self: &Arc<Self>, head: &Head, link: &mut Link, up: &mut Option<TcpStream>) -> Reply {
+        if !authorized(head.get("Authorization"), &self.token) {
             return Err((401, "missing or wrong bearer token".into()));
         }
+        if head.get(API_HEADER) != Some(&API.to_string()) {
+            return Err((400, "this agent and the `forge cluster` that asks have different forge versions; use the same on every machine".into()));
+        }
         let ser = |v: serde_json::Result<Value>| v.map_err(|e| (500, e.to_string()));
-        let url = req.url().to_string();
+        let (method, url) = (head.word(0), head.word(1));
         let parts: Vec<&str> = url.split('/').collect();
-        match (req.method(), &parts[1..]) {
-            (tiny_http::Method::Get, ["node"]) => ser(serde_json::to_value(self.info())),
-            (tiny_http::Method::Get, ["replicas"]) => ser(serde_json::to_value(&*self.reps.lock().unwrap())),
-            (tiny_http::Method::Post, ["replicas"]) => {
-                let mut body = vec![];
-                req.as_reader().take(1 << 20).read_to_end(&mut body).map_err(|e| (400, e.to_string()))?;
+        match (method, parts.get(1..).unwrap_or(&[])) {
+            ("GET", ["node"]) => ser(serde_json::to_value(self.info())),
+            ("GET", ["replicas"]) => ser(serde_json::to_value(&*self.reps.lock().unwrap())),
+            ("POST", ["replicas"]) => {
+                let body = head.body(link, 1 << 20).map_err(|e| (400, e.to_string()))?;
                 let r: StartReq = serde_json::from_slice(&body).map_err(|e| (400, e.to_string()))?;
                 let rep = self.start(r)?;
                 ser(serde_json::to_value(rep))
             }
-            (tiny_http::Method::Delete, ["replicas", project, name]) => self.stop(project, name),
-            _ => Err((404, format!("no route {} {url}", req.method()))),
+            ("DELETE", ["replicas", project, name]) => self.stop(project, name),
+            ("CONNECT", ["port", port]) => {
+                *up = Some(self.dial(port)?);
+                Ok(Value::Null)
+            }
+            _ => Err((404, format!("no route {method} {url}"))),
         }
     }
 
@@ -308,6 +339,7 @@ impl Agent {
             used_memory_mb: reps.iter().map(|r| r.req.memory_mb).sum(),
             replicas: reps.len(),
             volumes: Some(held),
+            api: API,
         }
     }
 
@@ -425,6 +457,15 @@ impl Agent {
     }
 
     /// Write then rename, so a restarted agent never reads half a file.
+    /// A connection to a port that one of the replicas publishes, and to no other.
+    fn dial(&self, port: &str) -> std::result::Result<TcpStream, (u16, String)> {
+        let port: u16 = port.parse().map_err(|_| (400, format!("bad port {port:?}")))?;
+        if !self.reps.lock().unwrap().iter().any(|r| r.published.iter().any(|(_, h)| *h == port)) {
+            return Err((404, format!("no replica publishes port {port}")));
+        }
+        TcpStream::connect_timeout(&(self.ip, port).into(), Duration::from_secs(2)).map_err(|e| (502, e.to_string()))
+    }
+
     fn save(&self, reps: &[Rep]) {
         let st = AgentState { pid: std::process::id(), replicas: reps.to_vec(), volumes: self.used.lock().unwrap().clone() };
         let tmp = self.dir.join("state.json.tmp");
@@ -484,7 +525,7 @@ mod tests {
             ("0.0.0.0", false), ("::", false), ("8.8.8.8", false), ("100.63.0.1", false), ("2001:db8::1", false), ("::ffff:8.8.8.8", false)] {
             assert_eq!(private(ip.parse().unwrap()), ok, "{ip}");
         }
-        let err = agent("0.0.0.0:0".parse().unwrap(), Path::new("/no/token"), false, None, None, None).unwrap_err();
+        let err = agent("0.0.0.0:0".parse().unwrap(), Path::new("/no/token"), true, None, None, None).unwrap_err();
         assert!(err.to_string().contains("--insecure-http"), "{err}");
     }
 

@@ -128,9 +128,9 @@ project it finds. Unchanged steps come from the cache. Only a Dockerfile gives a
 These work in their own tests but get less attention than `run`, `build`, `dev` and `up`, and may change or go.
 
 - **Several machines:** `forge agent` runs on each node and `forge cluster up` spreads the services over them,
-  over plain HTTP, so use a private network or a VPN: an agent refuses other addresses without `--insecure-http`.
-  Every replica's port is open on its node's address. A service with named volumes stays on the node that has
-  them. See [examples/cluster](examples/cluster).
+  over TLS. Each agent prints its line for the nodes file, with the key that the controller knows it by.
+  Replicas' ports are open on their node's loopback only: the controller reaches them through the agents.
+  A service with named volumes stays on the node that has them. See [examples/cluster](examples/cluster).
 - **Kubelet:** `forge cri` serves the Kubernetes CRI. Build with `--features cri`.
 - **Windows:** `forge.exe` is the command and the desktop app in one file. It runs Linux images and projects in
   WSL 2, or in a small VM of its own if you choose that, and Windows programs from a folder in an AppContainer. See
