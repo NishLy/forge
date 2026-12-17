@@ -88,6 +88,7 @@ export async function run(what, command, args, online) {
     text = plain(text).trimEnd()
     if (!text) return
     log(text, what)
+    if (text.includes('is taken on this PC')) showConsole(true) // the port's button would open the other program
     online?.(text.trim())
   }
   log('started', what)

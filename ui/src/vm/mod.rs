@@ -1,4 +1,4 @@
-//! forge's own VM: Linux containers on Windows without WSL. The first command that needs it starts a process that
+//! forge's own VM: Linux containers on Windows without WSL, for who chooses it (engine.rs). The first command that needs it starts a process that
 //! holds the VM (`hold`); it ends when nothing has run for a minute. Commands talk to the agent in it (src/vm.rs of
 //! the forge crate) over Hyper-V sockets, each connection starting with one line of JSON.
 
@@ -7,10 +7,9 @@ mod hcs;
 mod link;
 mod p9;
 
-use crate::{engine, wsl::ID};
+use crate::{engine, ports, wsl::ID};
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::HashMap,
     env,
     fs::{self, File},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
@@ -101,13 +100,13 @@ fn running(dir: &std::path::Path) -> Option<(GUID, String)> {
     held(dir).then(|| (vm, build.to_string()))
 }
 
-/// The VM's id, after starting it if it doesn't run.
-fn ensure() -> Result<GUID> {
+/// The VM's id, after starting it if it doesn't run, and whether it is of this build.
+fn ensure() -> Result<(GUID, bool)> {
     let dir = dir()?;
     if let Some((vm, build)) = running(&dir)
         && build == ID
     {
-        return Ok(vm);
+        return Ok((vm, true));
     }
     // The app starts several commands at once.
     let lock = File::create(dir.join("lock"))?;
@@ -115,7 +114,7 @@ fn ensure() -> Result<GUID> {
     if let Some((vm, build)) = running(&dir) {
         // Another version's VM goes, unless it has projects.
         if build == ID || !retire(&dir, &vm) {
-            return Ok(vm);
+            return Ok((vm, build == ID));
         }
     }
     // One may be on its way out.
@@ -138,7 +137,7 @@ fn ensure() -> Result<GUID> {
     let start = Instant::now();
     loop {
         if let Some((vm, _)) = running(&dir) {
-            return Ok(vm);
+            return Ok((vm, true));
         }
         let ended = holder.try_wait()?.is_some();
         if ended || start.elapsed() > Duration::from_secs(60) {
@@ -173,14 +172,32 @@ fn wait(most: Duration, done: impl Fn() -> bool) -> bool {
     true
 }
 
+/// Asks the VM to run a command, and once more if it was just ending: it says when it takes one.
+fn start(request: serde_json::Value) -> Result<TcpStream> {
+    let dir = dir()?;
+    let mut again = false;
+    loop {
+        let (vm, ours) = ensure()?;
+        let taken = connect(&vm, request.clone()).and_then(|mut conn| {
+            if ours {
+                read_frame(&mut conn)?; // an older version's VM doesn't say it
+            }
+            Ok(conn)
+        });
+        if taken.is_err() && !again && wait(Duration::from_secs(20), || !held(&dir)) {
+            again = true;
+            continue;
+        }
+        return taken.context("connect to the Linux VM");
+    }
+}
+
 /// Runs the Linux forge in the VM with these arguments; its exit code.
-pub fn run(args: Vec<String>) -> Result<i32> {
-    let vm = ensure()?;
-    let cwd = env::current_dir().ok().and_then(|d| d.to_str().map(engine::linux_path)).filter(|d| d.starts_with('/')).unwrap_or("/".into());
-    let vars: Vec<_> = ["TERM", "FORGE_REMOTE_TOKEN"].iter().filter_map(|k| Some((k, env::var(k).ok()?))).collect();
+pub fn run(args: Vec<String>, cwd: String, vars: Vec<(&str, String)>) -> Result<i32> {
+    let command = args.first().cloned().unwrap_or_default();
     let console = Console::new();
     let size = console.as_ref().map(|_| Console::size());
-    let conn = connect(&vm, serde_json::json!({ "do": "run", "args": args, "cwd": cwd, "env": vars, "tty": size })).context("connect to the Linux VM")?;
+    let conn = start(serde_json::json!({ "do": "run", "args": args, "cwd": cwd, "env": vars, "tty": size }))?;
 
     static CONN: OnceLock<Mutex<TcpStream>> = OnceLock::new();
     let _ = CONN.set(Mutex::new(conn.try_clone()?));
@@ -228,6 +245,29 @@ pub fn run(args: Vec<String>) -> Result<i32> {
         });
     }
 
+    // The holder finds out that a port is taken; who started the container must know. `run` is only told of new ones.
+    let dir = dir()?;
+    let told = Arc::new(Mutex::new(if command == "run" { taken_ports(&dir) } else { vec![] }));
+    let tell = move || {
+        let mut told = told.lock().unwrap();
+        for t in taken_ports(&dir) {
+            if !told.contains(&t) {
+                eprint!("forge: {t}{}", if tty { "\r\n" } else { "\n" });
+                told.push(t);
+            }
+        }
+    };
+    let tells = matches!(&*command, "run" | "up" | "dev" | "ps");
+    if tells {
+        let tell = tell.clone();
+        thread::spawn(move || {
+            loop {
+                tell();
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
+
     // Not std's: in a console those refuse what isn't UTF-8.
     let std_file = |h| ManuallyDrop::new(unsafe { File::from_raw_handle(GetStdHandle(h)) });
     let (mut out, mut err) = (std_file(STD_OUTPUT_HANDLE), std_file(STD_ERROR_HANDLE));
@@ -237,7 +277,15 @@ pub fn run(args: Vec<String>) -> Result<i32> {
         match kind {
             1 => out.write_all(&data)?,
             2 => err.write_all(&data)?,
-            3 => return Ok(i32::from_le_bytes(data.try_into().ok().context("odd exit code")?)),
+            3 => {
+                if command == "up" {
+                    thread::sleep(Duration::from_millis(600)); // the VM looks at its ports four times a second
+                }
+                if tells {
+                    tell();
+                }
+                return Ok(i32::from_le_bytes(data.try_into().ok().context("odd exit code")?));
+            }
             _ => {}
         }
     }
@@ -309,6 +357,7 @@ fn hold_vm() -> Result<()> {
     if !wait(Duration::from_secs(5), || running.try_lock().is_ok()) {
         bail!("the VM already runs");
     }
+    let _ = fs::remove_file(dir.join("ports"));
     fs::write(dir.join("kernel"), KERNEL)?;
     fs::write(dir.join("initrd"), INITRD)?;
     let pipe = format!(r"\\.\pipe\forge-vm-{}", std::process::id());
@@ -369,8 +418,9 @@ fn hold_vm() -> Result<()> {
             println!("no {letter}: in the VM ({status})");
         }
     }
+    let folder = dir.clone();
     thread::spawn(move || {
-        if let Err(e) = forward_ports(id) {
+        if let Err(e) = forward_ports(id, &folder) {
             println!("ports: {e}");
         }
     });
@@ -382,39 +432,42 @@ fn hold_vm() -> Result<()> {
     Ok(())
 }
 
-/// Makes the ports that listen in the VM reachable on this PC's localhost, as WSL does.
-fn forward_ports(vm: GUID) -> io::Result<()> {
-    let mut open: HashMap<u16, Arc<AtomicBool>> = HashMap::new();
-    for line in BufReader::new(connect(&vm, serde_json::json!({ "do": "ports" }))?).lines() {
-        let ports: Vec<u16> = serde_json::from_str(&line?)?;
-        open.retain(|port, stop| {
-            let keep = ports.contains(port);
-            if !keep {
-                stop.store(true, SeqCst);
-                for ip in ["127.0.0.1", "::1"] {
-                    let _ = TcpStream::connect((ip, *port)); // wakes its accept
-                }
-            }
-            keep
-        });
-        for port in ports {
-            if open.contains_key(&port) {
-                continue;
-            }
+/// Makes the ports that listen in the VM reachable on this PC's localhost, as WSL does. Those that this PC has no room
+/// for are in the file `ports`, for the commands to tell.
+fn forward_ports(vm: GUID, dir: &std::path::Path) -> io::Result<()> {
+    let lines = BufReader::new(connect(&vm, serde_json::json!({ "do": "ports" }))?).lines();
+    let (tx, changes) = mpsc::channel();
+    thread::spawn(move || lines.for_each(|line| drop(tx.send(line.and_then(|l| Ok(serde_json::from_str::<Vec<u16>>(&l)?))))));
+    let (mut open, mut wanted, mut told) = (ports::Open::<Arc<AtomicBool>>::new(), vec![], Vec::<String>::new());
+    loop {
+        match changes.recv_timeout(Duration::from_secs(2)) {
+            Ok(ports) => wanted = ports?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {} // a taken port may be free now
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        let close = |port, ip: &str, stop: Arc<AtomicBool>| {
+            stop.store(true, SeqCst);
+            let _ = TcpStream::connect((ip, port)); // wakes its accept
+        };
+        let taken = ports::sync(&mut open, &wanted, close, |port, ip| {
+            let listener = TcpListener::bind((ip, port))?;
             let stop = Arc::new(AtomicBool::new(false));
-            for ip in ["127.0.0.1", "::1"] {
-                match TcpListener::bind((ip, port)) {
-                    Ok(l) => {
-                        let stop = stop.clone();
-                        thread::spawn(move || forward(l, port, vm, &stop));
-                    }
-                    Err(e) => println!("port {port} on {ip}: {e}"),
-                }
-            }
-            open.insert(port, stop);
+            let stopped = stop.clone();
+            thread::spawn(move || forward(listener, port, vm, &stopped));
+            Ok(stop)
+        });
+        if taken != told {
+            taken.iter().filter(|t| !told.contains(t)).for_each(|t| println!("{t}"));
+            fs::write(dir.join("ports.new"), taken.join("\n"))?; // readers must see all of it
+            fs::rename(dir.join("ports.new"), dir.join("ports"))?;
+            told = taken;
         }
     }
-    Ok(())
+}
+
+/// The lines about ports that this PC has no room for.
+fn taken_ports(dir: &std::path::Path) -> Vec<String> {
+    fs::read_to_string(dir.join("ports")).unwrap_or_default().lines().map(Into::into).collect()
 }
 
 fn forward(listener: TcpListener, port: u16, vm: GUID, stop: &AtomicBool) {
@@ -439,24 +492,59 @@ pub fn allowed() -> bool {
     hcs::allowed()
 }
 
+/// The file that says that `set_up` made the user a Hyper-V administrator.
+fn added() -> Result<PathBuf> {
+    Ok(dir()?.join("added-to-hyper-v-administrators"))
+}
+
+/// Who made the user a Hyper-V administrator: `forge`, or `unknown` as versions before didn't write it down.
+pub fn added_by() -> Option<&'static str> {
+    if added().is_ok_and(|f| f.exists()) { Some("forge") } else { hcs::member(hcs::ADMINISTRATORS).then_some("unknown") }
+}
+
 /// Lets this user run the VM, once, as administrator: turns on Virtual Machine Platform and adds the user to
 /// Hyper-V Administrators, which Windows sees after the next sign-in.
 pub fn set_up() -> Result<()> {
     let script = format!(
         "$ErrorActionPreference='Stop'; \
          Enable-WindowsOptionalFeature -Online -NoRestart -FeatureName VirtualMachinePlatform | Out-Null; \
-         try {{ Add-LocalGroupMember -SID S-1-5-32-578 -Member '{0}' }} catch [Microsoft.PowerShell.Commands.MemberExistsException] {{ }}",
+         try {{ Add-LocalGroupMember -SID {} -Member '{}' }} catch [Microsoft.PowerShell.Commands.MemberExistsException] {{ exit 3 }}",
+        hcs::ADMINISTRATORS,
         hcs::user()?
     );
-    // PowerShell's own encoding: UTF-16 in base64.
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let outer = format!("try {{ $p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -EncodedCommand {}' -ErrorAction Stop }} catch {{ exit 2 }}; exit $p.ExitCode", base64(&bytes));
-    let status = Command::new("powershell").args(["-NoProfile", "-Command", &outer]).creation_flags(CREATE_NO_WINDOW).status()?;
-    match status.code() {
-        Some(0) => Ok(()),
+    match as_administrator(&script)? {
+        Some(0) => Ok(fs::write(added()?, "")?),
+        Some(3) => Ok(()), // not our doing
         Some(2) => bail!("Windows was not changed: setting up the VM needs an administrator's yes"),
         _ => bail!("Windows could not turn on Virtual Machine Platform or add you to Hyper-V Administrators"),
     }
+}
+
+/// Takes the user out of Hyper-V Administrators, from the next sign-in on. Virtual Machine Platform stays, as WSL
+/// needs it, and so do the VM's files.
+pub fn undo_set_up() -> Result<()> {
+    let script = format!(
+        "$ErrorActionPreference='Stop'; \
+         try {{ Remove-LocalGroupMember -SID {} -Member '{}' }} catch [Microsoft.PowerShell.Commands.MemberNotFoundException] {{ }}",
+        hcs::ADMINISTRATORS,
+        hcs::user()?
+    );
+    match as_administrator(&script)? {
+        Some(0) => {
+            let _ = fs::remove_file(added()?); // it isn't there if an older version added the user
+            Ok(())
+        }
+        Some(2) => bail!("Windows was not changed: this needs an administrator's yes"),
+        _ => bail!("Windows could not take you out of Hyper-V Administrators"),
+    }
+}
+
+/// Runs a PowerShell script after Windows asked for an administrator; its exit code, 2 if the answer was no.
+fn as_administrator(script: &str) -> Result<Option<i32>> {
+    // PowerShell's own encoding: UTF-16 in base64.
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let outer = format!("try {{ $p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -EncodedCommand {}' -ErrorAction Stop }} catch {{ exit 2 }}; exit $p.ExitCode", base64(&bytes));
+    Ok(Command::new("powershell").args(["-NoProfile", "-Command", &outer]).creation_flags(CREATE_NO_WINDOW).status()?.code())
 }
 
 fn base64(data: &[u8]) -> String {

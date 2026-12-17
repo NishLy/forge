@@ -132,7 +132,7 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
   them. See [examples/cluster](examples/cluster).
 - **Kubelet:** `forge cri` serves the Kubernetes CRI. Build with `--features cri`.
 - **Windows:** `forge.exe` is the command and the desktop app in one file. It runs Linux images and projects in
-  a small VM of its own or in WSL 2, and Windows programs from a folder in an AppContainer. See
+  WSL 2, or in a small VM of its own if you choose that, and Windows programs from a folder in an AppContainer. See
   [how, and what doesn't work yet](docs/ui.md#windows).
 
 ## Limits

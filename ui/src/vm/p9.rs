@@ -8,11 +8,14 @@ use std::{
     fs::{self, File, FileTimes, Metadata},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, ErrorKind, Read, Write},
-    os::windows::{ffi::OsStrExt, fs::{FileExt, FileTypeExt}},
+    os::windows::{ffi::OsStrExt, fs::{FileExt, FileTypeExt}, io::{AsRawHandle, FromRawHandle}},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows_sys::Win32::{
+    Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
+    Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, ReOpenFile},
+};
 
 const MAX_MESSAGE: u32 = 256 * 1024;
 const NOT_PERMITTED: i32 = 1;
@@ -175,6 +178,22 @@ impl Server {
         self.fid(id)?.file.as_ref().ok_or(BAD_FID)
     }
 
+    /// Changes the file that `id` has open, which its path may no longer name; else the one at its path.
+    fn change(&self, id: u32, f: impl Fn(&File) -> io::Result<()>) -> Result<(), i32> {
+        let Some(file) = &self.fid(id)?.file else {
+            return File::options().write(true).open(self.path(id)?).and_then(|file| f(&file)).map_err(errno);
+        };
+        match f(file) {
+            // It is open for reading only.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                let h = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) };
+                if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { f(&unsafe { File::from_raw_handle(h) }) }
+            }
+            done => done,
+        }
+        .map_err(errno)
+    }
+
     fn qid_of(&self, path: &Path) -> Result<[u8; 13], i32> {
         Ok(qid(path, &Stat::new(path).map_err(errno)?))
     }
@@ -253,8 +272,13 @@ impl Server {
             }
             // getattr
             24 => {
-                let path = self.path(m.u32()?)?;
-                let stat = Stat::new(&path).map_err(errno)?;
+                let id = m.u32()?;
+                let path = self.path(id)?;
+                let stat = match &self.fid(id)?.file {
+                    Some(f) => f.metadata().map(|meta| Stat { meta, link: None }),
+                    None => Stat::new(&path),
+                }
+                .map_err(errno)?;
                 let meta = &stat.meta;
                 out.extend(0x7ffu64.to_le_bytes()); // everything up to the sizes and times
                 out.extend(qid(&path, &stat));
@@ -283,11 +307,10 @@ impl Server {
                 };
                 let accessed = time(valid & 0x10 != 0, valid & 0x80 != 0)?;
                 let modified = time(valid & 0x20 != 0, valid & 0x100 != 0)?;
-                let path = self.path(id)?;
                 if valid & 8 != 0 {
-                    File::options().write(true).open(&path).and_then(|f| f.set_len(size)).map_err(errno)?;
+                    self.change(id, |f| f.set_len(size))?;
                 }
-                if accessed.or(modified).is_some() && path.is_file() {
+                if accessed.or(modified).is_some() && (self.fid(id)?.file.is_some() || self.path(id)?.is_file()) {
                     let mut times = FileTimes::new();
                     if let Some(t) = accessed {
                         times = times.set_accessed(t);
@@ -295,7 +318,7 @@ impl Server {
                     if let Some(t) = modified {
                         times = times.set_modified(t);
                     }
-                    File::options().write(true).open(&path).and_then(|f| f.set_times(times)).map_err(errno)?;
+                    self.change(id, |f| f.set_times(times))?;
                 }
             }
             // readdir
@@ -444,6 +467,36 @@ fn open(flags: u32) -> fs::OpenOptions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_open_file_stays_the_same_when_another_takes_its_name() {
+        let dir = std::env::temp_dir().join(format!("forge-open-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut s = super::Server { root: dir.clone(), fids: Default::default(), max: super::MAX_MESSAGE };
+        let mut ask = |kind: u8, parts: &[&[u8]]| s.answer(kind, &mut super::In(&parts.concat())).unwrap();
+        let n = |n: u32| n.to_le_bytes();
+        // setattr's fields: which to set, mode and owners, size, times.
+        let set = |valid: u32, size: u64| [&valid.to_le_bytes()[..], &[0; 12], &size.to_le_bytes(), &[0; 32]].concat();
+        ask(104, &[&n(0)]);
+        for (fid, flags) in [(1, 0u32), (2, 2)] {
+            std::fs::write(dir.join("a"), "old one").unwrap();
+            std::fs::write(dir.join("b"), "new").unwrap();
+            ask(110, &[&n(0), &n(fid), &1u16.to_le_bytes(), &1u16.to_le_bytes(), b"a"]);
+            ask(12, &[&n(fid), &n(flags)]);
+            std::fs::rename(dir.join("a"), dir.join("gone")).unwrap();
+            std::fs::rename(dir.join("b"), dir.join("a")).unwrap();
+            let size = |stat: Vec<u8>| u64::from_le_bytes(stat[49..57].try_into().unwrap());
+            assert_eq!(size(ask(24, &[&n(fid), &[0; 8]])), 7);
+            ask(26, &[&n(fid), &set(8, 3)]);
+            ask(26, &[&n(fid), &set(0x10 | 0x80 | 0x20 | 0x100, 0)]);
+            assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"new");
+            assert!(dir.join("a").metadata().unwrap().modified().unwrap() > std::time::UNIX_EPOCH);
+            assert_eq!(std::fs::read(dir.join("gone")).unwrap(), b"old");
+            assert_eq!(size(ask(24, &[&n(fid), &[0; 8]])), 3);
+            assert_eq!(dir.join("gone").metadata().unwrap().modified().unwrap(), std::time::UNIX_EPOCH);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn links_keep_their_target() {
         let dir = std::env::temp_dir().join(format!("forge-link-{}", std::process::id()));
