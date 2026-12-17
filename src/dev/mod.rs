@@ -196,7 +196,7 @@ impl<'a> Dev<'a> {
     fn start(&mut self, name: &'a str) -> Result<()> {
         let svc = &self.cfg.services[name];
         let i = self.order.iter().position(|n| *n == name).unwrap_or(0);
-        let mut cmd = Command::new(std::env::current_exe()?);
+        let mut cmd = Command::new(crate::exe());
         cmd.current_dir(&self.base).args(["run", "--name", name]).args(self.net.args(self.addr(name)?));
         for p in &svc.ports {
             cmd.args(["-p", p]);
@@ -242,7 +242,7 @@ impl<'a> Dev<'a> {
             self.alive(name, deadline)?;
         }
         if let Some(h) = &svc.health {
-            let exe = std::env::current_exe()?;
+            let exe = crate::exe();
             for _ in 0..h.retries.max(1) {
                 let ok = Command::new(&exe).args(["exec", name, "--"]).args(&h.cmd).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
                 if ok.success() {
@@ -299,7 +299,7 @@ impl<'a> Dev<'a> {
             // A SIGKILLed `forge run` can't remove its overlay; its files belong to subuids, hence `unshare`.
             let scratch = crate::image::data_dir().join("containers").join(format!("{name}-{pid}"));
             if scratch.exists() {
-                let _ = Command::new(std::env::current_exe().unwrap_or_default()).arg("unshare").arg("--").arg("rm").arg("-rf").arg(&scratch).status();
+                let _ = Command::new(crate::exe()).arg("unshare").arg("--").arg("rm").arg("-rf").arg(&scratch).status();
             }
         }
         let _ = std::fs::remove_file(exec::pidfile(name));

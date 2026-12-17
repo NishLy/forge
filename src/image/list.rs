@@ -68,7 +68,7 @@ pub fn remove_tree(path: &Path) -> Result<()> {
 }
 
 pub fn remove_trees(paths: &[PathBuf]) -> Result<()> {
-    let ok = std::process::Command::new(std::env::current_exe()?).args(["unshare", "--", "rm", "-rf", "--"]).args(paths).status()?.success();
+    let ok = std::process::Command::new(crate::exe()).args(["unshare", "--", "rm", "-rf", "--"]).args(paths).status()?.success();
     if !ok {
         bail!("could not delete {}", paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     }

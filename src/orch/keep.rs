@@ -44,7 +44,7 @@ pub fn keep(file: &Path) -> Result<()> {
         ours.set_read_timeout(Some(Duration::from_millis(200)))?;
         let pass: Vec<RawFd> = kept.values().map(|f| f.as_raw_fd()).chain([theirs.as_raw_fd()]).collect();
         let names = kept.iter().map(|(n, f)| format!(" {n}={}", f.as_raw_fd())).collect::<String>();
-        let mut cmd = Command::new(std::env::current_exe()?);
+        let mut cmd = Command::new(crate::exe());
         cmd.arg("up").arg("--file").arg(&file).env(ENV, format!("{}{names}", theirs.as_raw_fd()));
         unsafe {
             cmd.pre_exec(move || {

@@ -3,6 +3,14 @@ use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+/// std's panic when the output is closed or its disk is full, which must not end a project. These replace them in every module below.
+macro_rules! println {
+    ($($t:tt)*) => { $crate::say(std::io::stdout().lock(), 1, format_args!($($t)*)) };
+}
+macro_rules! eprintln {
+    ($($t:tt)*) => { $crate::say(std::io::stderr().lock(), 2, format_args!($($t)*)) };
+}
+
 #[cfg(target_os = "linux")]
 mod fwd;
 #[cfg(target_os = "linux")]
@@ -129,6 +137,9 @@ enum Cmd {
     /// One Dockerfile step, read from stdin (internal, for `build`).
     #[command(hide = true)]
     BuildStep,
+    /// Build a services file's `build` dir; print what `forge run` takes, then a digest (internal, for `up`).
+    #[command(hide = true)]
+    BuildService { dir: PathBuf },
     /// The build cache: serve a shared one, or delete this machine's.
     Cache {
         #[command(subcommand)]
@@ -448,6 +459,35 @@ fn env_arg(e: String) -> Result<Option<String>> {
     Ok(Some(format!("{e}={v}")))
 }
 
+/// This program, to start more of it. If an upgrade has replaced its file, still the version that runs: its processes
+/// and what they keep in the state file then fit together until the project is next started.
+#[cfg(target_os = "linux")]
+fn exe() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let file = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    let me = Path::new("/proc/self/exe");
+    // By its own path when that still leads here, so that its processes are called `forge` in `ps`.
+    std::env::current_exe().ok().filter(|p| file(p) == file(me)).unwrap_or_else(|| me.into())
+}
+
+/// Set by commands that go on whether or not anyone reads what they print. What others print to stdout is their result.
+static GOES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Print a line to `to`, which is file descriptor `fd`.
+fn say(mut to: impl std::io::Write, fd: i32, line: std::fmt::Arguments) {
+    let Err(e) = to.write_fmt(format_args!("{line}\n")) else { return };
+    if fd == 1 && !GOES_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        panic!("failed printing to stdout: {e}");
+    }
+    #[cfg(target_os = "linux")]
+    if e.kind() == std::io::ErrorKind::BrokenPipe
+        && let Ok(null) = std::fs::File::options().write(true).open("/dev/null")
+    {
+        // As if detached: a command that inherits a closed pipe, such as a build step, would die of its first line.
+        unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), fd) };
+    }
+}
+
 /// What a live `forge run` process was started with: its image (or rootfs dir) and `-v` arguments.
 #[cfg(target_os = "linux")]
 fn run_args(pid: u32) -> Option<(String, Vec<String>)> {
@@ -473,7 +513,10 @@ pub fn needs_linux() -> bool {
 
 /// The whole command line program. A library so that the Windows desktop app can contain it.
 pub fn main() -> Result<()> {
-    let (name, volumes, publish, env, cap_add, pids, net, target, cmd) = match Cli::parse().cmd {
+    let cmd = Cli::parse().cmd;
+    let goes_on = matches!(cmd, Cmd::Up { .. } | Cmd::Dev { .. } | Cmd::Agent { .. } | Cmd::Cluster { cmd: ClusterCmd::Up(_) } | Cmd::BuildService { .. });
+    GOES_ON.store(goes_on, std::sync::atomic::Ordering::Relaxed);
+    let (name, volumes, publish, env, cap_add, pids, net, target, cmd) = match cmd {
         Cmd::Run { name, volumes, publish, env, cap_add, pids, net, ip, target, cmd } => (name, volumes, publish, env, cap_add, pids, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
         Cmd::Up { file, detach, keep } => {
@@ -579,6 +622,16 @@ pub fn main() -> Result<()> {
         Cmd::Build { dir, jobs, remote_cache, remote_exec, tag, target, no_cache, build_args } => {
             return build::run(&dir, jobs, remote_cache, remote_exec, build::DockerArgs { tag, target, no_cache, args: build_args });
         }
+        #[cfg(target_os = "linux")]
+        Cmd::BuildService { dir } => {
+            // What the build prints goes to stderr: stdout has the result.
+            let mut out = std::fs::File::from(std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned()?);
+            nix::errno::Errno::result(unsafe { libc::dup2(2, 1) })?;
+            let (target, digest) = build::service(&dir)?;
+            return Ok(std::io::Write::write_all(&mut out, format!("{target}\n{digest}\n").as_bytes())?);
+        }
+        #[cfg(not(target_os = "linux"))]
+        Cmd::BuildService { .. } => bail!("build-service is Linux only"),
         Cmd::BuildStep => {
             #[cfg(target_os = "linux")]
             return build::step::main();

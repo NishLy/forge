@@ -366,7 +366,7 @@ pub fn down(file: &Path, volumes: bool) -> Result<()> {
         };
         if !told && start.elapsed() > Duration::from_secs(2) {
             let pid = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
-            eprintln!("forge: waiting for the controller of project {project}{pid}: it stops once the build or pull it is doing ends");
+            eprintln!("forge: waiting for the controller of project {project}{pid}");
             told = true;
         }
         std::thread::sleep(Duration::from_millis(50));

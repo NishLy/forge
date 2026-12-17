@@ -29,7 +29,7 @@ pub fn spawn_up(file: &Path) -> Result<(Child, PathBuf)> {
     fs::create_dir_all(log.parent().unwrap())?;
     // Append: if this project is already up, its log stays and `up` adds why it refused.
     let out = fs::OpenOptions::new().create(true).append(true).open(&log)?;
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = Command::new(crate::exe());
     cmd.args(["up", "--keep", "--file"]).arg(file).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
     // Its own session: neither a Ctrl-C meant for the caller nor the terminal's closing (SIGHUP) reaches it.
     unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }) };

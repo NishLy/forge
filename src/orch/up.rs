@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -58,6 +59,9 @@ pub(super) struct Spec {
     pub(super) target: String,
     /// Build digest for `build` services: a new build changes the spec, which rolls it out.
     pub(super) build: Option<String>,
+    /// Digest of an image's config, which lists its layers: what a tag names may change, as with `forge pull`.
+    #[serde(default)]
+    pub(super) image: Option<String>,
     pub(super) cmd: Vec<String>,
     pub(super) env: Vec<String>,
     /// `-v` arguments, named volumes already resolved to their host directory.
@@ -151,7 +155,12 @@ enum Event {
     Probe(u64, bool),
     /// A stop signal arrived; `STOP` says so, this only wakes the loop.
     Stop,
+    /// The file that `load` read, and what each service runs, built or pulled.
+    Loaded(Result<(Config, Built)>),
 }
+
+/// By service: what `forge run` takes, the build's digest and the image's.
+type Built = BTreeMap<String, (String, Option<String>, Option<String>)>;
 
 /// How to wait for a replica: those of an earlier controller aren't our children.
 enum Proc {
@@ -165,7 +174,6 @@ struct Ctl {
     file: PathBuf,
     dir: PathBuf,
     project: String,
-    exe: PathBuf,
     mtime: Option<SystemTime>,
     order: Vec<String>,
     svcs: BTreeMap<String, Svc>,
@@ -189,6 +197,8 @@ struct Ctl {
     /// Network rules per service; applied live, so changing them doesn't restart replicas.
     policies: BTreeMap<String, Policy>,
     tx: Sender<Event>,
+    /// A `load` is under way.
+    loading: bool,
 }
 
 pub fn up(file: &Path) -> Result<()> {
@@ -230,7 +240,6 @@ pub fn up(file: &Path) -> Result<()> {
         file: std::path::absolute(file)?,
         dir,
         project: project.clone(),
-        exe: std::env::current_exe()?,
         mtime: None,
         order: vec![],
         svcs: BTreeMap::new(),
@@ -251,9 +260,23 @@ pub fn up(file: &Path) -> Result<()> {
         kept,
         policies: BTreeMap::new(),
         tx,
+        loading: false,
     };
     c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
+    // The healthy replicas of a controller that died take connections while the services load, which may build.
+    for r in old.iter().flat_map(|st| &st.replicas).filter(|r| r.health == "healthy" && alive(r.pid, &r.name)) {
+        let Some(own) = &r.own else { continue };
+        for ((addr, _), port) in own.spec.ports.iter().zip(&own.ports) {
+            c.publish(*addr).with_context(|| format!("publish {addr}"))?.lock().unwrap().push(SocketAddr::from(([127, 0, 0, 1], *port)));
+        }
+    }
     c.load()?;
+    let (cfg, built) = loop {
+        if let Ok(Event::Loaded(r)) = rx.recv() {
+            break r?;
+        }
+    };
+    c.loaded(cfg, built)?;
     match old {
         Some(st) => c.adopt(st),
         None => println!("forge: project {} up; Ctrl-C (or `forge down`) stops it", c.project),
@@ -312,6 +335,8 @@ impl Ctl {
         }
         for r in st.replicas {
             let (Some(own), Ok(hash)) = (r.own, u64::from_str_radix(&r.spec, 16)) else { continue };
+            // Started by a version that recorded no image digest, it runs the file's spec if nothing else differs.
+            let hash = self.svcs.get(&r.service).filter(|s| own.spec.image.is_none() && same_but_image(&s.spec, &own.spec)).map_or(hash, |s| s.hash);
             self.net.restore(own.addr, r.pid, own.resolved);
             let now = Instant::now();
             let log = replica_log(&self.project, &r.name);
@@ -412,8 +437,17 @@ impl Ctl {
         self.cpu = (now, usec);
     }
 
+    /// Read the file and build or pull its services, which may take long, beside the loop: `Event::Loaded` brings the result.
     fn load(&mut self) -> Result<()> {
         let cfg = Config::load(&self.file)?;
+        let (dir, tx) = (self.dir.clone(), self.tx.clone());
+        self.loading = true;
+        thread::spawn(move || drop(tx.send(Event::Loaded(prepare(&dir, &cfg).map(|built| (cfg, built))))));
+        Ok(())
+    }
+
+    fn loaded(&mut self, cfg: Config, mut built: Built) -> Result<()> {
+        self.loading = false;
         let order: Vec<String> = cfg.start_order()?.into_iter().map(String::from).collect();
         let now = Instant::now();
         let mut svcs = BTreeMap::new();
@@ -421,23 +455,9 @@ impl Ctl {
             if STOP.load(Ordering::Relaxed) {
                 bail!("stopped");
             }
-            let spec = self.spec(name, s)?;
-            if !self.dir.join(&spec.target).is_dir() {
-                // shortcut: pulls block the loop (and fork from a multithreaded process; only this thread prints), pre-pull with `forge pull` for big images.
-                crate::image::get(&spec.target, false).with_context(|| format!("service {name}"))?;
-            }
+            let spec = self.spec(name, s, built.remove(name).context("not loaded")?)?;
             for (addr, _) in &spec.ports {
-                if !self.proxies.contains_key(addr) {
-                    // shortcut: a listener stays bound until `up` exits even if its port leaves the file; rebind on reload if that matters.
-                    let l = match self.kept.get(&addr.to_string()) {
-                        Some(l) => l.into(),
-                        None => TcpListener::bind(addr).with_context(|| format!("service {name}: publish {addr}"))?,
-                    };
-                    self.kept.send(&addr.to_string(), Some(&l));
-                    let b = Backends::default();
-                    self.proxies.insert(*addr, b.clone());
-                    thread::spawn(move || proxy(l, b, crate::fwd::balance));
-                }
+                self.publish(*addr).with_context(|| format!("service {name}: publish {addr}"))?;
             }
             let runs = Runs::new(&self.dir, &spec.target, &spec.cmd, spec.env.clone()).with_context(|| format!("service {name}"))?;
             runs.check(&self.dir, &s.volumes).with_context(|| format!("service {name}"))?;
@@ -483,20 +503,30 @@ impl Ctl {
         Ok(())
     }
 
-    fn spec(&self, name: &str, s: &Service) -> Result<Spec> {
-        // shortcut: `build` services are rebuilt only at start and when forge.toml changes, not on source edits; that's `forge dev`'s job.
-        let (target, build) = match (&s.image, &s.build) {
-            (Some(img), _) => (img.clone(), None),
-            (None, Some(dir)) => {
-                let (target, digest) = crate::build::service(&self.dir.join(dir)).with_context(|| format!("build {name}"))?;
-                (target, Some(digest))
-            }
-            (None, None) => unreachable!("Config::parse requires image or build"),
+    /// The load balancer's list for a published address, which it listens on from now on.
+    fn publish(&mut self, addr: SocketAddr) -> Result<Backends> {
+        if let Some(b) = self.proxies.get(&addr) {
+            return Ok(b.clone());
+        }
+        // shortcut: a listener stays bound until `up` exits even if its port leaves the file; rebind on reload if that matters.
+        let l = match self.kept.get(&addr.to_string()) {
+            Some(l) => l.into(),
+            None => TcpListener::bind(addr)?,
         };
+        self.kept.send(&addr.to_string(), Some(&l));
+        let b = Backends::default();
+        self.proxies.insert(addr, b.clone());
+        let to = b.clone();
+        thread::spawn(move || proxy(l, to, crate::fwd::balance));
+        Ok(b)
+    }
+
+    fn spec(&self, name: &str, s: &Service, (target, build, image): (String, Option<String>, Option<String>)) -> Result<Spec> {
         let volumes = s.volumes.iter().map(|v| volume_arg(&self.project, v)).collect::<Result<Vec<_>>>()?;
         Ok(Spec {
             target,
             build,
+            image,
             cmd: s.cmd.clone(),
             env: s.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             volumes,
@@ -509,13 +539,13 @@ impl Ctl {
 
     fn reload_if_changed(&mut self) {
         let m = fs::metadata(&self.file).and_then(|m| m.modified()).ok();
-        if m == self.mtime {
+        // A change during a load is loaded after it.
+        if m == self.mtime || self.loading {
             return;
         }
         self.mtime = m;
-        match self.load() {
-            Ok(()) => println!("forge: reloaded {}", self.file.display()),
-            Err(e) => eprintln!("forge: {e:#}; keeping the previous config"),
+        if let Err(e) = self.load() {
+            eprintln!("forge: {e:#}; keeping the previous config");
         }
     }
 
@@ -541,6 +571,14 @@ impl Ctl {
                 }
             }
             Event::Stop => {}
+            Event::Loaded(_) if STOP.load(Ordering::Relaxed) => {}
+            Event::Loaded(r) => match r.and_then(|(cfg, built)| self.loaded(cfg, built)) {
+                Ok(()) => println!("forge: reloaded {}", self.file.display()),
+                Err(e) => {
+                    self.loading = false;
+                    eprintln!("forge: {e:#}; keeping the previous config");
+                }
+            },
             Event::Probe(id, ok) => {
                 let Some(r) = self.replicas.iter_mut().find(|r| r.id == id) else { return };
                 r.probing = false;
@@ -672,7 +710,7 @@ impl Ctl {
         self.next_addr = n + 1;
         let addr = net_addr(n + 2)?;
         let cgroup = cgroup(self.cgroup.as_ref(), &mut self.cg_warned, format!("forge-{}-{name}", self.project), &spec);
-        let mut cmd = run_command(&self.exe, &spec, &name, self.net.args(addr), ([127, 0, 0, 1].into(), &ports), cgroup.as_deref())?;
+        let mut cmd = run_command(&crate::exe(), &spec, &name, self.net.args(addr), ([127, 0, 0, 1].into(), &ports), cgroup.as_deref())?;
         cmd.current_dir(&self.dir);
         // Off a terminal each replica logs to its own file, which we copy to our output. The file, unlike a
         // pipe, keeps the replica running if we die.
@@ -806,6 +844,71 @@ impl Ctl {
             let _ = fs::remove_dir(cg);
         }
     }
+}
+
+/// Does `old` differ from `new` in nothing but the image digest?
+fn same_but_image(new: &Spec, old: &Spec) -> bool {
+    serde_json::to_value(Spec { image: old.image.clone(), ..new.clone() }).ok() == serde_json::to_value(old).ok()
+}
+
+/// Build or pull what each service runs, each in a process of its own: they fork, which a process with threads may
+/// do only to exec, and a stop signal can end them.
+fn prepare(dir: &Path, cfg: &Config) -> Result<Built> {
+    let mut built = Built::new();
+    for (name, s) in &cfg.services {
+        // shortcut: `build` services are rebuilt only at start and when forge.toml changes, not on source edits; that's `forge dev`'s job.
+        let (target, build) = match (&s.image, &s.build) {
+            (Some(img), _) => (img.clone(), None),
+            (None, Some(d)) => {
+                let out = forge(Command::new(crate::exe()).arg("build-service").arg(dir.join(d))).with_context(|| format!("build {name}"))?;
+                let (target, digest) = out.trim_end().split_once('\n').with_context(|| format!("build {name}: no image"))?;
+                (target.to_string(), Some(digest.to_string()))
+            }
+            (None, None) => unreachable!("Config::parse requires image or build"),
+        };
+        let config = crate::image::dir(&target).join("config.json");
+        if !dir.join(&target).is_dir() && !config.exists() {
+            forge(Command::new(crate::exe()).args(["pull", &target])).with_context(|| format!("service {name}"))?;
+        }
+        let image = if s.image.is_some() && !dir.join(&target).is_dir() {
+            let c = fs::read(&config).with_context(|| format!("service {name}: read {}", config.display()))?;
+            Some(Sha256::digest(c).iter().map(|b| format!("{b:02x}")).collect())
+        } else {
+            None
+        };
+        built.insert(name.clone(), (target, build, image));
+    }
+    Ok(built)
+}
+
+/// Run a forge command until it ends or a stop signal arrives; what it printed to stdout.
+fn forge(cmd: &mut Command) -> Result<String> {
+    // Its own group, so that a stop ends its children too.
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).process_group(0);
+    // shortcut: a SIGKILLed controller leaves it running only if it dies between our fork and this; it then ends by itself.
+    unsafe { cmd.pre_exec(|| nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).map_err(io::Error::from)) };
+    let mut child = cmd.spawn()?;
+    let mut out = child.stdout.take().context("no stdout")?;
+    let read = thread::spawn(move || {
+        let mut s = String::new();
+        out.read_to_string(&mut s).map(|_| s)
+    });
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if STOP.load(Ordering::Relaxed) {
+            let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL); // not yet waited for, so still its group
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    if STOP.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
+    if !status.success() {
+        bail!("forge {} failed ({status})", cmd.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
+    }
+    Ok(read.join().map_err(|_| anyhow::anyhow!("read panicked"))??)
 }
 
 /// The state holds the services' environment, which may have passwords.
@@ -944,16 +1047,16 @@ pub(super) fn proxy(listener: TcpListener, backends: Backends, run: fn(Vec<(TcpL
 mod tests {
     use super::*;
 
-    /// A new forge must not replace the replicas of a service that didn't change.
+    /// A new forge must not replace the replicas of a service that didn't change. (`image` does change it; `adopt` handles that.)
     #[test]
     fn new_keys_change_no_hash() {
-        let spec = Spec { target: "x".into(), build: None, cmd: vec![], env: vec![], volumes: vec![], ports: vec![], cpu_quota: None, memory_mb: Some(1), more: More::default() };
+        let spec = Spec { target: "x".into(), build: None, image: None, cmd: vec![], env: vec![], volumes: vec![], ports: vec![], cpu_quota: None, memory_mb: Some(1), more: More::default() };
         let hash = |v: &dyn Fn(&mut DefaultHasher)| {
             let mut h = DefaultHasher::new();
             v(&mut h);
             h.finish()
         };
-        let old = hash(&|h| (&spec.target, &spec.build, &spec.cmd, &spec.env, &spec.volumes, &spec.ports, &spec.cpu_quota, &spec.memory_mb).hash(h));
+        let old = hash(&|h| (&spec.target, &spec.build, &spec.image, &spec.cmd, &spec.env, &spec.volumes, &spec.ports, &spec.cpu_quota, &spec.memory_mb).hash(h));
         assert_eq!(hash(&|h| spec.hash(h)), old);
         let more = Spec { more: More { cap_add: vec!["NET_ADMIN".into()], pids: None }, ..spec.clone() };
         assert_ne!(hash(&|h| more.hash(h)), old);
@@ -965,7 +1068,7 @@ mod tests {
     fn replicas_get_a_process_limit() {
         let dir = std::env::temp_dir().join(format!("forge-cg-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let mut spec = Spec { target: "x".into(), build: None, cmd: vec![], env: vec![], volumes: vec![], ports: vec![], cpu_quota: None, memory_mb: None, more: More::default() };
+        let mut spec = Spec { target: "x".into(), build: None, image: None, cmd: vec![], env: vec![], volumes: vec![], ports: vec![], cpu_quota: None, memory_mb: None, more: More::default() };
         let parent = Some((dir.clone(), "cpu memory pids".into()));
         let max = |spec: &Spec, name: &str| fs::read_to_string(cgroup(parent.as_ref(), &mut HashSet::new(), name.into(), spec).unwrap().join("pids.max")).unwrap();
         let default = max(&spec, "a");
@@ -973,5 +1076,13 @@ mod tests {
         let set = max(&spec, "b");
         let _ = fs::remove_dir_all(&dir);
         assert_eq!((default.as_str(), set.as_str()), ("4096", "10"));
+    }
+
+    #[test]
+    fn adopts_replicas_from_before_image_digests() {
+        let old: Spec = serde_json::from_str(r#"{"target":"alpine","build":null,"cmd":["sleep"],"env":[],"volumes":[],"ports":[],"cpu_quota":null,"memory_mb":null}"#).unwrap();
+        let new = Spec { image: Some("ab".into()), ..old.clone() };
+        assert!(same_but_image(&new, &old));
+        assert!(!same_but_image(&Spec { cmd: vec![], ..new }, &old));
     }
 }

@@ -176,6 +176,71 @@ check "... and stays when the file goes back to it" [ "$before" = "$(roll_pids)"
 roll '"sleep", "9999"'
 check "another version in the file rolls out" until_ 40 run_two "sleep 9999"
 
+"$FORGE" down > /dev/null
+
+pid_of() { "$FORGE" ps | awk -v r="$1" '$3 == r { print $4 }'; }
+replaces() { local p; p=$(pid_of roll-1); [ -n "$p" ] && kill -9 "$p" && until_ 20 eval '[ -n "$(pid_of roll-1)" ] && [ "$(pid_of roll-1)" != '"$p"' ] && run_two "sleep 9999"'; }
+
+# An upgrade replaces the program's file while the project runs.
+cp "$(command -v "$FORGE")" forge; ./forge up -d > /dev/null
+check "a project to upgrade under" until_ 20 run_two "sleep 9999"
+printf '#!/bin/sh\nexit 9\n' > new; chmod +x new; mv new forge
+check "a replica starts after the program was replaced" replaces
+sleep 1; c=$(field controller); kill -9 "$c"
+check "... and a controller" until_ 20 new_controller "$c"
+check "... that starts replicas" replaces
+"$FORGE" down > /dev/null
+
+# Nobody reads what `up` prints, or the disk that takes it is full.
+"$FORGE" up 2>&1 | head -1 > /dev/null &
+check "up goes on when its output is closed" eval 'until_ 20 run_two "sleep 9999" && replaces'
+"$FORGE" down > /dev/null
+"$FORGE" up > /dev/full 2>&1 &
+check "... or can't be written" eval 'until_ 20 run_two "sleep 9999" && replaces'
+"$FORGE" down > /dev/null
+
+# A new controller builds a service while another one's port, set up first, has a replica that serves.
+served="$work/${work##*.}-served"; mkdir -p "$served/img"; cd "$served"
+state=$(dirname "$state")/$(basename "$served")
+printf 'FROM alpine\nRUN true\n' > img/Dockerfile
+printf '[services.api]\nimage = "nginx:alpine"\nports = ["127.0.0.1:18300:80"]\n\n[services.worker]\nbuild = "img"\ncmd = ["sleep", "infinity"]\n' > forge.toml
+"$FORGE" up -d > /dev/null
+check "a project that builds" until_ 60 curl -fs -o /dev/null -m 3 "$URL"
+printf 'FROM alpine\nRUN sleep 8 && echo %s\n' "$served" > img/Dockerfile
+sleep 1.5; c=$(field controller); kill -9 "$c"
+sleep 1.5
+check "its port serves while a new controller builds" bash -c "for i in 1 2 3 4 5; do curl -fs -o /dev/null -m 3 '$URL' || exit; sleep 0.5; done"
+check "... which it then runs" until_ 30 eval '"$FORGE" logs | grep -q "new controller"'
+
+# A reload that builds holds up nothing else.
+worker() { local p; for p in $("$FORGE" ps | awk '$1 == "worker" && / healthy/ { print $4 }'); do tr '\0' ' ' < /proc/$p/cmdline; echo; done | grep -c -- "-- sleep $1"; }
+printf 'FROM alpine\nRUN sleep 15 && echo %s-2\n' "$served" > img/Dockerfile
+sed -i 's/"infinity"/"9999"/' forge.toml
+sleep 2; p=$(pid_of api-1); kill -9 "$p"
+check "a replica that dies during a build is replaced" until_ 8 eval '[ -n "$(pid_of api-1)" ] && [ "$(pid_of api-1)" != '"$p"' ]'
+sed -i 's/"9999"/"9998"/' forge.toml
+check "an edit during the build is loaded after it" until_ 60 eval '[ "$(worker 9998)" = 1 ]'
+printf 'FROM alpine\nRUN sleep 60 && echo %s-3\n' "$served" > img/Dockerfile
+touch forge.toml; sleep 2; start=$SECONDS
+"$FORGE" down > /dev/null
+check "down during a build is quick ($((SECONDS - start)) s)" [ $((SECONDS - start)) -le 15 ]
+check "... and ends the build" eval '! pgrep -f "build-service $served" > /dev/null'
+
+# An image that changes under its name rolls out when the file is next read, and only then.
+pinned="$work/${work##*.}-pinned"; mkdir -p "$pinned/img"; cd "$pinned"
+state=$(dirname "$state")/$(basename "$pinned"); tag=forge-crash-pinned-$$; images=${state%/orch/*}/images
+image() { printf 'FROM alpine\nRUN echo %s > /v\n' "$1" > img/Dockerfile; "$FORGE" build -t "$tag-$1" img > /dev/null 2>&1; }
+image 1; image 2; mv "$images/$tag-1" "$images/$tag"
+printf '[services.pin]\nimage = "%s"\ncmd = ["sleep", "infinity"]\n' "$tag" > forge.toml
+"$FORGE" up -d > /dev/null
+check "a service of a local image" until_ 20 eval '[ -n "$(pid_of pin-1)" ]'
+before=$(pid_of pin-1); sleep 1; touch forge.toml; sleep 3
+check "... that the same image keeps" [ "$(pid_of pin-1)" = "$before" ]
+# As a pull does, another image takes its name.
+mv "$images/$tag" "$images/$tag-1"; mv "$images/$tag-2" "$images/$tag"; touch forge.toml
+check "... and a new one under its name replaces" until_ 30 eval '[ -z "$(pid_of pin-1)" ] && [ "$("$FORGE" exec -f forge.toml pin-2 -- cat /v 2>/dev/null)" = 2 ]'
+"$FORGE" down > /dev/null; "$FORGE" rmi "$tag" > /dev/null 2>&1; "$FORGE" rmi "$tag-1" > /dev/null 2>&1
+
 echo
 [ "$fails" = 0 ] && echo "ALL PASSED" || echo "$fails FAILED"
 exit "$fails"

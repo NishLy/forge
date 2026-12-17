@@ -6,7 +6,7 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `image` | string | — | An OCI image reference, or a local rootfs directory. Set exactly one of `image` and `build`. |
+| `image` | string | — | An OCI image reference, or a local rootfs directory. Set exactly one of `image` and `build`. If the image changes under its name, as with `forge pull`, `up` rolls it out the next time it reads the file. |
 | `build` | string | — | A directory built with `forge build`. A `Dockerfile` there gives the image to run; its `CMD`, `ENV`, `USER` etc. apply, with `cmd` and `env` here on top. Steps must produce `DIR/rootfs`; each container gets a copy of it as its root, so writes are gone when it ends (keep data in a volume). |
 | `cmd` | [string] | image CMD | Replaces the image's CMD. The ENTRYPOINT is kept. |
 | `ports` | [string] | [] | `[IP:]HOST_PORT:CONTAINER_PORT` (TCP). A bare host port listens on all interfaces. In `up`, the controller owns the host port and balances it over the healthy replicas. |
@@ -146,7 +146,8 @@ machine. Windows has no equivalent.
 `forge up -d` is a small keeper process and the controller. The keeper holds the published ports and the project
 network's sockets. If the controller dies, the keeper starts another at once, then after 1s, 2s, 4s … up to 30s if that keeps happening.
 The new controller reads `state.json` and takes over the replicas, `forge scale` counts and DNS answers included. Connections
-through a published port or the egress relay that were open are cut; new ones wait until the new controller is up. It
+through a published port or the egress relay that were open are cut; new ones wait for the new controller, which serves
+them with the healthy replicas it takes over before it builds or pulls anything. It
 also reads the services file: if that no longer loads, the replicas run on, but their ports answer again only once
 the file is fixed.
 
@@ -216,7 +217,7 @@ Either add a rule, or check that the container resolved the name itself: a rule 
 does not cover an IP the app got some other way.
 
 **Stale state.** `project X is already up` means a controller is running: see `forge ps`, and use
-`forge down -f FILE` to stop it. While the controller still pulls or builds, `down` waits for that to end.
+`forge down -f FILE` to stop it, which also ends a pull or build the controller is doing.
 
 **`project X belongs to DIR`.** A project is named after its directory, so only one directory of a name can have a
 project or volumes. Rename one of them, or, if you moved it, run the command in the error.
