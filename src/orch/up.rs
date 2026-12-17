@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -58,6 +59,9 @@ pub(super) struct Spec {
     pub(super) target: String,
     /// Build digest for `build` services: a new build changes the spec, which rolls it out.
     pub(super) build: Option<String>,
+    /// Digest of an image's config, which lists its layers: what a tag names may change, as with `forge pull`.
+    #[serde(default)]
+    pub(super) image: Option<String>,
     pub(super) cmd: Vec<String>,
     pub(super) env: Vec<String>,
     /// `-v` arguments, named volumes already resolved to their host directory.
@@ -138,8 +142,8 @@ enum Event {
     Loaded(Result<(Config, Built)>),
 }
 
-/// By service: what `forge run` takes, and the build's digest.
-type Built = BTreeMap<String, (String, Option<String>)>;
+/// By service: what `forge run` takes, the build's digest and the image's.
+type Built = BTreeMap<String, (String, Option<String>, Option<String>)>;
 
 /// How to wait for a replica: those of an earlier controller aren't our children.
 enum Proc {
@@ -314,6 +318,8 @@ impl Ctl {
         }
         for r in st.replicas {
             let (Some(own), Ok(hash)) = (r.own, u64::from_str_radix(&r.spec, 16)) else { continue };
+            // Started by a version that recorded no image digest, it runs the file's spec if nothing else differs.
+            let hash = self.svcs.get(&r.service).filter(|s| own.spec.image.is_none() && same_but_image(&s.spec, &own.spec)).map_or(hash, |s| s.hash);
             self.net.restore(own.addr, r.pid, own.resolved);
             let now = Instant::now();
             let log = replica_log(&self.project, &r.name);
@@ -498,11 +504,12 @@ impl Ctl {
         Ok(b)
     }
 
-    fn spec(&self, name: &str, s: &Service, (target, build): (String, Option<String>)) -> Result<Spec> {
+    fn spec(&self, name: &str, s: &Service, (target, build, image): (String, Option<String>, Option<String>)) -> Result<Spec> {
         let volumes = s.volumes.iter().map(|v| volume_arg(&self.project, v)).collect::<Result<Vec<_>>>()?;
         Ok(Spec {
             target,
             build,
+            image,
             cmd: s.cmd.clone(),
             env: s.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             volumes,
@@ -821,6 +828,10 @@ impl Ctl {
     }
 }
 
+fn same_but_image(new: &Spec, old: &Spec) -> bool {
+    serde_json::to_value(Spec { image: old.image.clone(), ..new.clone() }).ok() == serde_json::to_value(old).ok()
+}
+
 /// Build or pull what each service runs, each in a process of its own: they fork, which a process with threads may
 /// do only to exec, and a stop signal can end them.
 fn prepare(dir: &Path, cfg: &Config) -> Result<Built> {
@@ -836,10 +847,17 @@ fn prepare(dir: &Path, cfg: &Config) -> Result<Built> {
             }
             (None, None) => unreachable!("Config::parse requires image or build"),
         };
-        if !dir.join(&target).is_dir() && !crate::image::dir(&target).join("config.json").exists() {
+        let config = crate::image::dir(&target).join("config.json");
+        if !dir.join(&target).is_dir() && !config.exists() {
             forge(Command::new(crate::exe()).args(["pull", &target])).with_context(|| format!("service {name}"))?;
         }
-        built.insert(name.clone(), (target, build));
+        let image = if s.image.is_some() && !dir.join(&target).is_dir() {
+            let c = fs::read(&config).with_context(|| format!("service {name}: read {}", config.display()))?;
+            Some(Sha256::digest(c).iter().map(|b| format!("{b:02x}")).collect())
+        } else {
+            None
+        };
+        built.insert(name.clone(), (target, build, image));
     }
     Ok(built)
 }
@@ -999,5 +1017,18 @@ pub(super) fn proxy(listener: TcpListener, backends: Backends) {
     });
     if let Err(e) = crate::fwd::forward(vec![(listener, dial)]) {
         eprintln!("forge: load balancer {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adopts_replicas_from_before_image_digests() {
+        let old: Spec = serde_json::from_str(r#"{"target":"alpine","build":null,"cmd":["sleep"],"env":[],"volumes":[],"ports":[],"cpu_quota":null,"memory_mb":null}"#).unwrap();
+        let new = Spec { image: Some("ab".into()), ..old.clone() };
+        assert!(same_but_image(&new, &old));
+        assert!(!same_but_image(&Spec { cmd: vec![], ..new }, &old));
     }
 }

@@ -323,6 +323,7 @@ impl Agent {
         let spec = Spec {
             target: r.image.clone(),
             build: None,
+            image: None,
             cmd: r.cmd.clone(),
             env: r.env.clone(),
             volumes,
