@@ -210,7 +210,21 @@ printf 'FROM alpine\nRUN sleep 8 && echo %s\n' "$served" > img/Dockerfile
 sleep 1.5; c=$(field controller); kill -9 "$c"
 sleep 1.5
 check "its port serves while a new controller builds" bash -c "for i in 1 2 3 4 5; do curl -fs -o /dev/null -m 3 '$URL' || exit; sleep 0.5; done"
+check "... which it then runs" until_ 30 eval '"$FORGE" logs | grep -q "new controller"'
+
+# A reload that builds holds up nothing else.
+worker() { local p; for p in $("$FORGE" ps | awk '$1 == "worker" && / healthy/ { print $4 }'); do tr '\0' ' ' < /proc/$p/cmdline; echo; done | grep -c -- "-- sleep $1"; }
+printf 'FROM alpine\nRUN sleep 15 && echo %s-2\n' "$served" > img/Dockerfile
+sed -i 's/"infinity"/"9999"/' forge.toml
+sleep 2; p=$(pid_of api-1); kill -9 "$p"
+check "a replica that dies during a build is replaced" until_ 8 eval '[ -n "$(pid_of api-1)" ] && [ "$(pid_of api-1)" != '"$p"' ]'
+sed -i 's/"9999"/"9998"/' forge.toml
+check "an edit during the build is loaded after it" until_ 60 eval '[ "$(worker 9998)" = 1 ]'
+printf 'FROM alpine\nRUN sleep 60 && echo %s-3\n' "$served" > img/Dockerfile
+touch forge.toml; sleep 2; start=$SECONDS
 "$FORGE" down > /dev/null
+check "down during a build is quick ($((SECONDS - start)) s)" [ $((SECONDS - start)) -le 15 ]
+check "... and ends the build" eval '! pgrep -f "build-service $served" > /dev/null'
 
 echo
 [ "$fails" = 0 ] && echo "ALL PASSED" || echo "$fails FAILED"

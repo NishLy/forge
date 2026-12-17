@@ -130,6 +130,9 @@ enum Cmd {
     /// One Dockerfile step, read from stdin (internal, for `build`).
     #[command(hide = true)]
     BuildStep,
+    /// Build a services file's `build` dir; print what `forge run` takes, then a digest (internal, for `up`).
+    #[command(hide = true)]
+    BuildService { dir: PathBuf },
     /// The build cache: serve a shared one, or delete this machine's.
     Cache {
         #[command(subcommand)]
@@ -491,7 +494,7 @@ pub fn needs_linux() -> bool {
 /// The whole command line program. A library so that the Windows desktop app can contain it.
 pub fn main() -> Result<()> {
     let cmd = Cli::parse().cmd;
-    let goes_on = matches!(cmd, Cmd::Up { .. } | Cmd::Dev { .. } | Cmd::Agent { .. } | Cmd::Cluster { cmd: ClusterCmd::Up(_) });
+    let goes_on = matches!(cmd, Cmd::Up { .. } | Cmd::Dev { .. } | Cmd::Agent { .. } | Cmd::Cluster { cmd: ClusterCmd::Up(_) } | Cmd::BuildService { .. });
     GOES_ON.store(goes_on, std::sync::atomic::Ordering::Relaxed);
     let (name, volumes, publish, env, net, target, cmd) = match cmd {
         Cmd::Run { name, volumes, publish, env, net, ip, target, cmd } => (name, volumes, publish, env, net.map(|n| (n, ip)), target, cmd),
@@ -599,6 +602,16 @@ pub fn main() -> Result<()> {
         Cmd::Build { dir, jobs, remote_cache, remote_exec, tag, target, no_cache, build_args } => {
             return build::run(&dir, jobs, remote_cache, remote_exec, build::DockerArgs { tag, target, no_cache, args: build_args });
         }
+        #[cfg(target_os = "linux")]
+        Cmd::BuildService { dir } => {
+            // What the build prints goes to stderr: stdout has the result.
+            let mut out = std::fs::File::from(std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned()?);
+            nix::errno::Errno::result(unsafe { libc::dup2(2, 1) })?;
+            let (target, digest) = build::service(&dir)?;
+            return Ok(std::io::Write::write_all(&mut out, format!("{target}\n{digest}\n").as_bytes())?);
+        }
+        #[cfg(not(target_os = "linux"))]
+        Cmd::BuildService { .. } => bail!("build-service is Linux only"),
         Cmd::BuildStep => {
             #[cfg(target_os = "linux")]
             return build::step::main();

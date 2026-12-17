@@ -134,7 +134,12 @@ enum Event {
     Probe(u64, bool),
     /// A stop signal arrived; `STOP` says so, this only wakes the loop.
     Stop,
+    /// The file that `load` read, and what each service runs, built or pulled.
+    Loaded(Result<(Config, Built)>),
 }
+
+/// By service: what `forge run` takes, and the build's digest.
+type Built = BTreeMap<String, (String, Option<String>)>;
 
 /// How to wait for a replica: those of an earlier controller aren't our children.
 enum Proc {
@@ -171,6 +176,8 @@ struct Ctl {
     /// Network rules per service; applied live, so changing them doesn't restart replicas.
     policies: BTreeMap<String, Policy>,
     tx: Sender<Event>,
+    /// A `load` is under way.
+    loading: bool,
 }
 
 pub fn up(file: &Path) -> Result<()> {
@@ -232,6 +239,7 @@ pub fn up(file: &Path) -> Result<()> {
         kept,
         policies: BTreeMap::new(),
         tx,
+        loading: false,
     };
     c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
     // The healthy replicas of a controller that died take connections while the services load, which may build.
@@ -242,6 +250,12 @@ pub fn up(file: &Path) -> Result<()> {
         }
     }
     c.load()?;
+    let (cfg, built) = loop {
+        if let Ok(Event::Loaded(r)) = rx.recv() {
+            break r?;
+        }
+    };
+    c.loaded(cfg, built)?;
     match old {
         Some(st) => c.adopt(st),
         None => println!("forge: project {} up; Ctrl-C (or `forge down`) stops it", c.project),
@@ -400,8 +414,17 @@ impl Ctl {
         self.cpu = (now, usec);
     }
 
+    /// Read the file and build or pull its services, which may take long, beside the loop: `Event::Loaded` brings the result.
     fn load(&mut self) -> Result<()> {
         let cfg = Config::load(&self.file)?;
+        let (dir, tx) = (self.dir.clone(), self.tx.clone());
+        self.loading = true;
+        thread::spawn(move || drop(tx.send(Event::Loaded(prepare(&dir, &cfg).map(|built| (cfg, built))))));
+        Ok(())
+    }
+
+    fn loaded(&mut self, cfg: Config, mut built: Built) -> Result<()> {
+        self.loading = false;
         let order: Vec<String> = cfg.start_order()?.into_iter().map(String::from).collect();
         let now = Instant::now();
         let mut svcs = BTreeMap::new();
@@ -409,11 +432,7 @@ impl Ctl {
             if STOP.load(Ordering::Relaxed) {
                 bail!("stopped");
             }
-            let spec = self.spec(name, s)?;
-            if !self.dir.join(&spec.target).is_dir() {
-                // shortcut: pulls block the loop (and fork from a multithreaded process; only this thread prints), pre-pull with `forge pull` for big images.
-                crate::image::get(&spec.target, false).with_context(|| format!("service {name}"))?;
-            }
+            let spec = self.spec(name, s, built.remove(name).context("not loaded")?)?;
             for (addr, _) in &spec.ports {
                 self.publish(*addr).with_context(|| format!("service {name}: publish {addr}"))?;
             }
@@ -479,16 +498,7 @@ impl Ctl {
         Ok(b)
     }
 
-    fn spec(&self, name: &str, s: &Service) -> Result<Spec> {
-        // shortcut: `build` services are rebuilt only at start and when forge.toml changes, not on source edits; that's `forge dev`'s job.
-        let (target, build) = match (&s.image, &s.build) {
-            (Some(img), _) => (img.clone(), None),
-            (None, Some(dir)) => {
-                let (target, digest) = crate::build::service(&self.dir.join(dir)).with_context(|| format!("build {name}"))?;
-                (target, Some(digest))
-            }
-            (None, None) => unreachable!("Config::parse requires image or build"),
-        };
+    fn spec(&self, name: &str, s: &Service, (target, build): (String, Option<String>)) -> Result<Spec> {
         let volumes = s.volumes.iter().map(|v| volume_arg(&self.project, v)).collect::<Result<Vec<_>>>()?;
         Ok(Spec {
             target,
@@ -504,13 +514,13 @@ impl Ctl {
 
     fn reload_if_changed(&mut self) {
         let m = fs::metadata(&self.file).and_then(|m| m.modified()).ok();
-        if m == self.mtime {
+        // A change during a load is loaded after it.
+        if m == self.mtime || self.loading {
             return;
         }
         self.mtime = m;
-        match self.load() {
-            Ok(()) => println!("forge: reloaded {}", self.file.display()),
-            Err(e) => eprintln!("forge: {e:#}; keeping the previous config"),
+        if let Err(e) = self.load() {
+            eprintln!("forge: {e:#}; keeping the previous config");
         }
     }
 
@@ -536,6 +546,14 @@ impl Ctl {
                 }
             }
             Event::Stop => {}
+            Event::Loaded(_) if STOP.load(Ordering::Relaxed) => {}
+            Event::Loaded(r) => match r.and_then(|(cfg, built)| self.loaded(cfg, built)) {
+                Ok(()) => println!("forge: reloaded {}", self.file.display()),
+                Err(e) => {
+                    self.loading = false;
+                    eprintln!("forge: {e:#}; keeping the previous config");
+                }
+            },
             Event::Probe(id, ok) => {
                 let Some(r) = self.replicas.iter_mut().find(|r| r.id == id) else { return };
                 r.probing = false;
@@ -801,6 +819,59 @@ impl Ctl {
             let _ = fs::remove_dir(cg);
         }
     }
+}
+
+/// Build or pull what each service runs, each in a process of its own: they fork, which a process with threads may
+/// do only to exec, and a stop signal can end them.
+fn prepare(dir: &Path, cfg: &Config) -> Result<Built> {
+    let mut built = Built::new();
+    for (name, s) in &cfg.services {
+        // shortcut: `build` services are rebuilt only at start and when forge.toml changes, not on source edits; that's `forge dev`'s job.
+        let (target, build) = match (&s.image, &s.build) {
+            (Some(img), _) => (img.clone(), None),
+            (None, Some(d)) => {
+                let out = forge(Command::new(crate::exe()).arg("build-service").arg(dir.join(d))).with_context(|| format!("build {name}"))?;
+                let (target, digest) = out.trim_end().split_once('\n').with_context(|| format!("build {name}: no image"))?;
+                (target.to_string(), Some(digest.to_string()))
+            }
+            (None, None) => unreachable!("Config::parse requires image or build"),
+        };
+        if !dir.join(&target).is_dir() && !crate::image::dir(&target).join("config.json").exists() {
+            forge(Command::new(crate::exe()).args(["pull", &target])).with_context(|| format!("service {name}"))?;
+        }
+        built.insert(name.clone(), (target, build));
+    }
+    Ok(built)
+}
+
+/// Run a forge command until it ends or a stop signal arrives; what it printed to stdout.
+fn forge(cmd: &mut Command) -> Result<String> {
+    // Its own group, so that a stop ends its children too.
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).process_group(0);
+    // shortcut: a SIGKILLed controller leaves it running only if it dies between our fork and this; it then ends by itself.
+    unsafe { cmd.pre_exec(|| nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).map_err(io::Error::from)) };
+    let mut child = cmd.spawn()?;
+    let mut out = child.stdout.take().context("no stdout")?;
+    let read = thread::spawn(move || {
+        let mut s = String::new();
+        out.read_to_string(&mut s).map(|_| s)
+    });
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if STOP.load(Ordering::Relaxed) {
+            let _ = kill(Pid::from_raw(-(child.id() as i32)), Signal::SIGKILL); // not yet waited for, so still its group
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    if STOP.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
+    if !status.success() {
+        bail!("forge {} failed ({status})", cmd.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
+    }
+    Ok(read.join().map_err(|_| anyhow::anyhow!("read panicked"))??)
 }
 
 /// The state holds the services' environment, which may have passwords.
