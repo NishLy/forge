@@ -163,6 +163,10 @@ changes the container's network settings fails with "Operation not permitted" wi
 With SYS_PTRACE, or with every capability, container root can reach forge's own process, and through it change the
 mode of the forge binary on the host if the user owns that. Add those only for code you trust.
 
+Where the kernel has Landlock (Linux 5.13+, enabled by most distributions), container commands can run only files
+inside the container, so not forge itself through `/proc/self/exe`. Commands from `forge exec` and health checks
+and the container's own processes can't inspect each other: `strace -p` and `/proc/PID/environ` fail between them.
+
 ## Troubleshooting
 
 **AppArmor blocks user namespaces** (Ubuntu 23.10+, `kernel.apparmor_restrict_unprivileged_userns=1`).

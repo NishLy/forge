@@ -13,7 +13,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -334,6 +334,7 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
     loopback_up();
     crate::seccomp::install()?; // before the command exists: it could take over this process
     crate::caps::bound(spec.caps).context("limit capabilities")?;
+    exec_only_inside()?;
 
     // Single-threaded child: safe to replace the environment wholesale before exec.
     wipe_env();
@@ -529,6 +530,30 @@ pub fn close_inherited() -> Result<()> {
     nix::errno::Errno::result(r).map(drop).context("close inherited files (needs Linux 5.9+)")
 }
 
+/// Let this process and all it starts execute only files under its root. Otherwise /proc/self/exe starts the host's
+/// forge in the container, whose root could then change the mode of that file through /proc/PID/exe. With Landlock,
+/// which also keeps the container's processes out of those that `exec` and health checks start. Only makes system calls.
+pub fn exec_only_inside() -> Result<()> {
+    #[repr(C, packed)]
+    struct Beneath {
+        allowed: u64,
+        parent: libc::c_int,
+    }
+    const EXECUTE: u64 = 1;
+    let ruleset = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &EXECUTE, 8usize, 0) };
+    if ruleset < 0 {
+        // shortcut: without Landlock (Linux < 5.13, not enabled, or filtered) forge can start itself in the container; refuse to run then if that matters.
+        return Ok(());
+    }
+    let ruleset = unsafe { std::os::fd::OwnedFd::from_raw_fd(ruleset as i32) };
+    let root = nix::fcntl::open("/", nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC, nix::sys::stat::Mode::empty()).context("open /")?;
+    let rule = Beneath { allowed: EXECUTE, parent: root.as_raw_fd() };
+    let r = unsafe { libc::syscall(libc::SYS_landlock_add_rule, ruleset.as_raw_fd(), 1, &rule, 0) };
+    nix::errno::Errno::result(r).context("landlock_add_rule")?;
+    let r = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0) };
+    nix::errno::Errno::result(r).map(drop).context("landlock_restrict_self")
+}
+
 /// In a user namespace a bind remount must keep the flags the kernel locked on the source mount.
 fn remount_ro(target: &Path) -> Result<()> {
     let have = statvfs(target)?.flags();
@@ -604,6 +629,26 @@ fn userns_hint() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// /bin/false, opened before the chroot, stands for the host's forge behind /proc/self/exe.
+    #[test]
+    fn executes_only_files_under_its_root() {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1) } < 1 {
+            return eprintln!("no Landlock, skipping");
+        }
+        let outside = std::fs::File::open("/bin/false").unwrap();
+        let dir = std::env::temp_dir();
+        let argv = [c"false".as_ptr(), std::ptr::null()];
+        match unsafe { super::fork() }.unwrap() {
+            super::ForkResult::Child => unsafe {
+                let ok = super::unshare(super::CloneFlags::CLONE_NEWUSER).is_ok() && nix::unistd::chroot(&dir).is_ok() && super::exec_only_inside().is_ok();
+                libc::fexecve(outside.as_raw_fd(), argv.as_ptr(), argv[1..].as_ptr());
+                libc::_exit(if ok && *libc::__errno_location() == libc::EACCES { 0 } else { 2 })
+            },
+            super::ForkResult::Parent { child } => assert_eq!(super::waitpid(child, None).unwrap(), super::WaitStatus::Exited(child, 0)),
+        }
+    }
+
     /// Replicas share a rootfs dir, so several runs create the same mount points at once.
     #[test]
     fn concurrent_runs_create_the_same_paths() {

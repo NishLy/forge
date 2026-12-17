@@ -129,8 +129,33 @@ fn capabilities_of_services_exec_and_health_checks() {
     }
     let exec = |replica: &str| forge(&["exec", "-f", "forge.toml", replica, "--", "ip", "link", "set", "lo", "mtu", "1300"]).status.success();
     let seen = (read("plain"), read("admin"), exec("plain-1"), exec("admin-1"));
+    let itself = forge(&["exec", "-f", "forge.toml", "plain-1", "--", "/proc/self/exe", "--version"]);
     forge(&["down"]);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(seen, ("may not\n".into(), "may\n".into(), false, true), "{up:?}");
+    assert!(!itself.status.success() && itself.stdout.is_empty(), "forge ran in the container: {itself:?}");
 }
 
+
+#[test]
+fn the_hosts_forge_is_out_of_reach() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    // A copy of its own: the mode of the real one is at stake.
+    let dir = std::env::temp_dir().join(format!("forge-exe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let forge = dir.join("forge");
+    std::fs::copy(env!("CARGO_BIN_EXE_forge"), &forge).unwrap();
+    let mode = || std::fs::metadata(&forge).unwrap().permissions().mode() & 0o7777;
+    let before = mode();
+    let run = |cmd: &[&str]| Command::new(&forge).args(["run", "-p", "127.0.0.1:0:80", "-v", &format!("{}:/mnt", dir.display()), &root, "--"]).args(cmd).output().unwrap();
+    let out = run(&["sh", "-c", "sleep 0.2; [ -d /proc/2 ] && ! chmod 4777 /proc/1/exe && ! chmod 4777 /proc/2/exe"]);
+    std::fs::write(dir.join("script"), "#! /proc/self/exe --version\n").unwrap();
+    std::fs::set_permissions(dir.join("script"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("/proc/self/exe", dir.join("link")).unwrap();
+    let itself = [&["/proc/self/exe", "--version"][..], &["/mnt/link", "--version"], &["/mnt/script"]].map(run);
+    let after = mode();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success() && after == before, "{before:o} -> {after:o}, {out:?}");
+    assert!(itself.iter().all(|o| o.status.code() == Some(127) && o.stdout.is_empty()), "forge ran in the container: {itself:?}");
+}

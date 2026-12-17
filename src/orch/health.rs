@@ -50,7 +50,7 @@ pub fn probe(run_pid: u32, p: &Probe, timeout: Duration) -> bool {
             }
             crate::seccomp::prepare();
             in_container(init, timeout, || {
-                if crate::seccomp::install().is_err() || crate::caps::bound(caps).is_err() {
+                if crate::seccomp::install().is_err() || crate::caps::bound(caps).is_err() || crate::linux::exec_only_inside().is_err() {
                     return 126;
                 }
                 unsafe { (libc::dup2(null.as_raw_fd(), 1), libc::dup2(null.as_raw_fd(), 2)) };
