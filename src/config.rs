@@ -136,11 +136,19 @@ impl Egress {
                     let mask = u32::MAX.checked_shl(32 - u32::from(*len)).unwrap_or(0);
                     u32::from(ip) & mask == u32::from(*net) & mask
                 }
-                Dest::Name(pat) => names.iter().any(|n| match pat.strip_prefix("*.") {
-                    Some(domain) => n.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.') && sub.len() > 1),
-                    None => n.eq_ignore_ascii_case(pat),
-                }),
+                Dest::Name(_) => names.iter().any(|n| self.names(n)),
             }
+    }
+
+    /// May DNS be asked for `name` because of this rule? Also for any name if it allows every address: nothing is kept in then.
+    pub fn names(&self, name: &str) -> bool {
+        match &self.dest {
+            Dest::Net(_, len) => *len == 0,
+            Dest::Name(pat) => match pat.strip_prefix("*.") {
+                Some(domain) => name.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.') && sub.len() > 1),
+                None => name.eq_ignore_ascii_case(pat),
+            },
+        }
     }
 }
 

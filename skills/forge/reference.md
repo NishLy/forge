@@ -47,6 +47,12 @@ Leaving the port out allows every port. Name rules match the addresses that DNS 
 container for that name, so the container has to resolve the name through the project's DNS first. A
 hard-coded IP never matches a name rule.
 
+DNS for a service with `egress` answers only for names that a rule allows, and the project's own; other names,
+reverse lookups included, are refused. A service with only IP rules can therefore not look up outside names,
+unless a rule allows every address (`0.0.0.0/0`). This doesn't make a leak impossible: the labels under an allowed
+wildcard domain can carry data to whoever runs that domain, an allowed server can pass data on, and so can another
+service of the project without `egress`.
+
 ## forge.build.toml
 
 Steps are detected from Cargo.toml, package.json, pyproject.toml/requirements.txt and go.mod. A step
@@ -204,7 +210,8 @@ only)`. With pasta, services without `egress` rules get full IP access. Services
 always go through the relay, which checks each connection. Without pasta, everything goes through the
 relay: TCP and DNS only, so no UDP (other than DNS) and no ICMP/ping.
 
-**Egress denials.** Each blocked connection is logged as `forge: egress denied: SVC -> IP:PORT`.
+**Egress denials.** Each blocked connection is logged as `forge: egress denied: SVC -> IP:PORT`, and each refused
+name once as `forge: egress denied: SVC -> DNS for NAME` (at most 50 per container).
 Either add a rule, or check that the container resolved the name itself: a rule for `example.com`
 does not cover an IP the app got some other way.
 

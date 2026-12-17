@@ -436,7 +436,7 @@ impl Ctl {
                     self.kept.send(&addr.to_string(), Some(&l));
                     let b = Backends::default();
                     self.proxies.insert(*addr, b.clone());
-                    thread::spawn(move || proxy(l, b));
+                    thread::spawn(move || proxy(l, b, crate::fwd::balance));
                 }
             }
             let runs = Runs::new(&self.dir, &spec.target, &spec.cmd, spec.env.clone()).with_context(|| format!("service {name}"))?;
@@ -927,14 +927,15 @@ pub(super) fn cgroup_parent() -> Option<(PathBuf, String)> {
 }
 
 /// Round-robin each connection to a healthy replica, skipping any that refuse (one that just died).
-pub(super) fn proxy(listener: TcpListener, backends: Backends) {
+/// `run` is `fwd::forward`, or `balance` for replicas on this machine.
+pub(super) fn proxy(listener: TcpListener, backends: Backends, run: fn(Vec<(TcpListener, crate::fwd::Dial)>) -> io::Result<()>) {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let dial = Arc::new(move || {
         let list = backends.lock().unwrap();
         let n = next.fetch_add(1, Ordering::Relaxed);
         (0..list.len()).map(|i| list[(n + i) % list.len()]).collect()
     });
-    if let Err(e) = crate::fwd::forward(vec![(listener, dial)]) {
+    if let Err(e) = run(vec![(listener, dial)]) {
         eprintln!("forge: load balancer {e}");
     }
 }

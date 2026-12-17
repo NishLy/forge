@@ -27,7 +27,15 @@ yes_ "locked reaches example.com:80" in_ locked wget -q -T 5 -O /dev/null http:/
 no_ "locked can't use port 443" in_ locked wget -q -T 5 -O /dev/null https://example.com
 no_ "locked can't reach another site" in_ locked wget -q -T 5 -O /dev/null http://neverssl.com
 no_ "locked can't use a raw IP" in_ locked wget -q -T 5 -O /dev/null http://1.1.1.1
-yes_ "denials are logged" grep -q "egress denied: locked" "$log"
+yes_ "denials are logged" grep -q "egress denied: locked -> 1.1.1.1:80" "$log"
+# A DNS query can carry data in the name.
+no_ "locked can't look up another name" in_ locked nslookup -type=a data.example.org
+no_ "... nor ask another DNS server" in_ locked nslookup -type=a example.com 1.1.1.1
+in_ locked nc -w 3 1.1.1.1 53 </dev/null >/dev/null 2>&1 # exits 0 when reset
+yes_ "... nor over TCP" grep -q "egress denied: locked -> 1.1.1.1:53" "$log"
+in_ locked nslookup -type=a data.example.org >/dev/null 2>&1
+check_once() { [ "$(grep -c "egress denied: locked -> DNS for data.example.org" "$log")" = 1 ]; }
+yes_ "a refused name is logged, once" check_once
 no_ "offline can't resolve outside names" in_ offline nslookup example.com
 no_ "offline can't reach an IP" in_ offline wget -q -T 5 -O /dev/null http://1.1.1.1
 

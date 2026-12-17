@@ -310,7 +310,7 @@ impl Ctl {
                     let l = TcpListener::bind(addr).with_context(|| format!("service {name}: publish {addr}"))?;
                     let b = Backends::default();
                     self.proxies.insert(*addr, b.clone());
-                    thread::spawn(move || proxy(l, b));
+                    thread::spawn(move || proxy(l, b, crate::fwd::forward));
                 }
             }
             let old = self.svcs.get(name);
