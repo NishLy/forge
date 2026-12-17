@@ -199,6 +199,19 @@ check "up goes on when its output is closed" eval 'until_ 20 run_two "sleep 9999
 check "... or can't be written" eval 'until_ 20 run_two "sleep 9999" && replaces'
 "$FORGE" down > /dev/null
 
+# A new controller builds a service while another one's port, set up first, has a replica that serves.
+served="$work/${work##*.}-served"; mkdir -p "$served/img"; cd "$served"
+state=$(dirname "$state")/$(basename "$served")
+printf 'FROM alpine\nRUN true\n' > img/Dockerfile
+printf '[services.api]\nimage = "nginx:alpine"\nports = ["127.0.0.1:18300:80"]\n\n[services.worker]\nbuild = "img"\ncmd = ["sleep", "infinity"]\n' > forge.toml
+"$FORGE" up -d > /dev/null
+check "a project that builds" until_ 60 curl -fs -o /dev/null -m 3 "$URL"
+printf 'FROM alpine\nRUN sleep 8 && echo %s\n' "$served" > img/Dockerfile
+sleep 1.5; c=$(field controller); kill -9 "$c"
+sleep 1.5
+check "its port serves while a new controller builds" bash -c "for i in 1 2 3 4 5; do curl -fs -o /dev/null -m 3 '$URL' || exit; sleep 0.5; done"
+"$FORGE" down > /dev/null
+
 echo
 [ "$fails" = 0 ] && echo "ALL PASSED" || echo "$fails FAILED"
 exit "$fails"

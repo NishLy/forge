@@ -234,6 +234,13 @@ pub fn up(file: &Path) -> Result<()> {
         tx,
     };
     c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
+    // The healthy replicas of a controller that died take connections while the services load, which may build.
+    for r in old.iter().flat_map(|st| &st.replicas).filter(|r| r.health == "healthy" && alive(r.pid, &r.name)) {
+        let Some(own) = &r.own else { continue };
+        for ((addr, _), port) in own.spec.ports.iter().zip(&own.ports) {
+            c.publish(*addr).with_context(|| format!("publish {addr}"))?.lock().unwrap().push(SocketAddr::from(([127, 0, 0, 1], *port)));
+        }
+    }
     c.load()?;
     match old {
         Some(st) => c.adopt(st),
@@ -408,17 +415,7 @@ impl Ctl {
                 crate::image::get(&spec.target, false).with_context(|| format!("service {name}"))?;
             }
             for (addr, _) in &spec.ports {
-                if !self.proxies.contains_key(addr) {
-                    // shortcut: a listener stays bound until `up` exits even if its port leaves the file; rebind on reload if that matters.
-                    let l = match self.kept.get(&addr.to_string()) {
-                        Some(l) => l.into(),
-                        None => TcpListener::bind(addr).with_context(|| format!("service {name}: publish {addr}"))?,
-                    };
-                    self.kept.send(&addr.to_string(), Some(&l));
-                    let b = Backends::default();
-                    self.proxies.insert(*addr, b.clone());
-                    thread::spawn(move || proxy(l, b));
-                }
+                self.publish(*addr).with_context(|| format!("service {name}: publish {addr}"))?;
             }
             let runs = Runs::new(&self.dir, &spec.target, &spec.cmd, spec.env.clone()).with_context(|| format!("service {name}"))?;
             runs.check(&self.dir, &s.volumes).with_context(|| format!("service {name}"))?;
@@ -462,6 +459,24 @@ impl Ctl {
         self.svcs = svcs;
         self.order = order;
         Ok(())
+    }
+
+    /// The load balancer's list for a published address, which it listens on from now on.
+    fn publish(&mut self, addr: SocketAddr) -> Result<Backends> {
+        if let Some(b) = self.proxies.get(&addr) {
+            return Ok(b.clone());
+        }
+        // shortcut: a listener stays bound until `up` exits even if its port leaves the file; rebind on reload if that matters.
+        let l = match self.kept.get(&addr.to_string()) {
+            Some(l) => l.into(),
+            None => TcpListener::bind(addr)?,
+        };
+        self.kept.send(&addr.to_string(), Some(&l));
+        let b = Backends::default();
+        self.proxies.insert(addr, b.clone());
+        let to = b.clone();
+        thread::spawn(move || proxy(l, to));
+        Ok(b)
     }
 
     fn spec(&self, name: &str, s: &Service) -> Result<Spec> {
