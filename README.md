@@ -128,8 +128,8 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 
 - **Several machines:** `forge agent` runs on each node and `forge cluster up` spreads the services over them,
   over TLS. Each agent prints its line for the nodes file, with the key that the controller knows it by.
-  Every replica's port is open on its node's address. A service with named volumes stays on the node that has
-  them. See [examples/cluster](examples/cluster).
+  Replicas' ports are open on their node's loopback only: the controller reaches them through the agents.
+  A service with named volumes stays on the node that has them. See [examples/cluster](examples/cluster).
 - **Kubelet:** `forge cri` serves the Kubernetes CRI. Build with `--features cri`.
 - **Windows:** `forge.exe` is the command and the desktop app in one file. It runs Linux images and projects in
   a small VM of its own or in WSL 2, and Windows programs from a folder in an AppContainer. See

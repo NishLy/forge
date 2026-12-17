@@ -268,7 +268,7 @@ enum Cmd {
     },
     /// Experimental: run a node agent for `forge cluster`: a JSON API over TLS that runs replicas on this machine. It prints the line that names it in the nodes file. Linux only.
     Agent {
-        /// Address to serve on, e.g. 10.0.0.5:7700; published replica ports bind to its IP.
+        /// Address to serve on, e.g. 10.0.0.5:7700. Replicas publish their ports on the node's loopback only.
         #[arg(long)]
         listen: SocketAddr,
         /// File holding the bearer token every request must carry.

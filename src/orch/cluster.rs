@@ -1,6 +1,7 @@
 //! `forge cluster up|ps|down`: `forge up` across node agents (agent.rs). The same reconcile
 //! loop and planner (plan.rs); replicas are placed by [`schedule`] and started over HTTP in TLS (link.rs), and
-//! published ports are load-balanced by this controller to each replica's `agent-host:port`.
+//! published ports are load-balanced by this controller to the replicas, through their agents: a replica's
+//! port is open on its node's loopback only.
 //!
 //! Recovery:
 //! - Each pass polls every agent's `/node` and `/replicas`: that is the heartbeat. A node that
@@ -25,8 +26,8 @@
 
 use super::agent::{HealthReq, NodeInfo, Rep as AgentRep, StartReq, volumes};
 use super::plan::{self, Action, Health, Seen, Want};
-use super::link::{API, Client, Node as NodeAddr, valid_key};
-use super::up::{Backends, DRAIN, GRACE, STOP, on_stop, proxy};
+use super::link::{self, API, Client, Node as NodeAddr, valid_key};
+use super::up::{DRAIN, GRACE, STOP, on_stop};
 use super::{State, alive, named_volume, project, wait_gone};
 use crate::config::{Config, Service};
 use crate::image::data_dir;
@@ -39,6 +40,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, thread};
 
@@ -195,7 +197,7 @@ struct Replica {
 struct Ctl {
     file: PathBuf,
     project: String,
-    client: Client,
+    client: Arc<Client>,
     nodes: Vec<Node>,
     last_poll: Instant,
     /// Most nodes are silent.
@@ -210,14 +212,34 @@ struct Ctl {
     proxies: HashMap<SocketAddr, Backends>,
 }
 
-/// What a service asks to keep closed, or to reach, that a cluster doesn't give it.
-fn exposed(name: &str, s: &Service, publish: &[(SocketAddr, u16)]) -> Vec<String> {
-    let mut out = vec![];
-    for (addr, ctr) in publish.iter().filter(|(a, _)| a.ip().is_loopback()) {
-        out.push(format!("warning: service {name}: {addr} is only where this machine listens; port {ctr} of each replica is also open, without a password, to whoever reaches its node's address"));
+/// Where a published port's connections go: a replica's port on its node, reached through its agent.
+type Backends = Arc<Mutex<Vec<(NodeAddr, u16)>>>;
+
+/// Round-robin each connection to a healthy replica, skipping any that refuse (one that just died).
+fn proxy(listener: TcpListener, backends: Backends, client: Arc<Client>) {
+    for (next, s) in listener.incoming().enumerate() {
+        let Ok(s) = s else {
+            thread::sleep(Duration::from_millis(100)); // as with no file descriptor left
+            continue;
+        };
+        let (list, client) = (backends.lock().unwrap().clone(), client.clone());
+        link::spawn(move || {
+            for i in 0..list.len() {
+                let (node, port) = &list[(next + i) % list.len()];
+                if let Ok(l) = client.tunnel(node, *port) {
+                    let _ = link::pump(l, s);
+                    return;
+                }
+            }
+        });
     }
+}
+
+/// What a service asks to keep closed, or to reach, that a cluster doesn't give it.
+fn exposed(name: &str, s: &Service) -> Vec<String> {
+    let mut out = vec![];
     if !s.ingress.is_empty() {
-        out.push(format!("warning: service {name}: `ingress` does nothing in a cluster; whoever reaches a node's address can connect"));
+        out.push(format!("warning: service {name}: `ingress` does nothing in a cluster, where services reach each other only through published ports"));
     }
     if !s.egress.is_empty() {
         out.push(format!("warning: service {name}: `egress` is ignored: replicas in a cluster reach no outside address at all"));
@@ -265,7 +287,7 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
     let mut c = Ctl {
         file: std::path::absolute(file)?,
         project,
-        client,
+        client: Arc::new(client),
         nodes: addrs.into_iter().map(|to| Node { addr: to.addr, to, state: NodeState::New, silent: Duration::ZERO, info: None, trouble: String::new(), names: vec![] }).collect(),
         last_poll: now,
         cut_off: false,
@@ -308,7 +330,7 @@ impl Ctl {
                 }
             }
             let publish: Vec<(SocketAddr, u16)> = s.ports.iter().map(|p| crate::parse_port(p)).collect::<Result<_>>().with_context(|| format!("service {name}"))?;
-            for w in exposed(name, s, &publish) {
+            for w in exposed(name, s) {
                 eprintln!("forge: {w}");
             }
             let hc = s.health.as_ref();
@@ -335,7 +357,8 @@ impl Ctl {
                     let l = TcpListener::bind(addr).with_context(|| format!("service {name}: publish {addr}"))?;
                     let b = Backends::default();
                     self.proxies.insert(*addr, b.clone());
-                    thread::spawn(move || proxy(l, b));
+                    let c = self.client.clone();
+                    thread::spawn(move || proxy(l, b, c));
                 }
             }
             let old = self.svcs.get(name);
@@ -518,7 +541,7 @@ impl Ctl {
             for r in self.replicas.iter().filter(|r| r.health == Health::Healthy && r.stopping.is_none()) {
                 let Some(s) = self.svcs.get(&r.service) else { continue };
                 for (_, ctr) in s.publish.iter().filter(|(a, _)| a == addr) {
-                    list.extend(r.published.iter().filter(|(c, _)| c == ctr).map(|(_, host)| SocketAddr::new(self.nodes[r.node].addr.ip(), *host)));
+                    list.extend(r.published.iter().filter(|(c, _)| c == ctr).map(|(_, host)| (self.nodes[r.node].to.clone(), *host)));
                 }
             }
             *b.lock().unwrap() = list;
@@ -651,7 +674,7 @@ pub fn ps(file: &Path, nodes_file: &Path) -> Result<()> {
         for r in list {
             let (want, spec) = st.as_ref().and_then(|s| s.desired.get(&r.req.service).cloned()).unwrap_or((0, String::new()));
             let old = if spec == r.req.spec { "" } else { " (old)" };
-            let ports: Vec<String> = r.published.iter().map(|(c, h)| format!("{}:{h}->{c}", addr.ip())).collect();
+            let ports: Vec<String> = r.published.iter().map(|(c, h)| format!("127.0.0.1:{h}->{c}")).collect();
             println!("{addr:<22} {:<12} {want:>4} {:<14} {:>8} {:<10} {:<18} {}", r.req.service, r.req.name, r.pid, r.health, format!("{}{old}", r.req.spec), ports.join(","));
         }
     }
@@ -717,11 +740,10 @@ mod tests {
     #[test]
     fn says_what_a_cluster_leaves_open() {
         let cfg = Config::parse("[services.a]\nimage='x'\ninternet=false\ningress=['b']\n[services.b]\nimage='x'\negress=['a.com']\n[services.c]\nimage='x'\ninternet=false").unwrap();
-        let said = |n: &str, at: &str| exposed(n, &cfg.services[n], &[(at.parse().unwrap(), 6379)]).join("\n");
-        let a = said("a", "127.0.0.1:1");
-        assert!(a.contains("port 6379 of each replica is also open") && a.contains("`ingress` does nothing"), "{a}");
-        assert!(said("b", "10.0.0.1:1").contains("`egress` is ignored"));
-        assert_eq!(said("c", "10.0.0.1:1"), "");
+        let said = |n: &str| exposed(n, &cfg.services[n]).join("\n");
+        assert!(said("a").contains("`ingress` does nothing"));
+        assert!(said("b").contains("`egress` is ignored"));
+        assert_eq!(said("c"), "");
     }
 
     #[test]
@@ -751,7 +773,7 @@ mod tests {
         Ctl {
             file: PathBuf::new(),
             project: "p".into(),
-            client: Client::new(String::new()),
+            client: Arc::new(Client::new(String::new())),
             nodes: nodes.iter().map(node).collect(),
             last_poll: now,
             cut_off: false,

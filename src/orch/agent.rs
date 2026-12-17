@@ -4,6 +4,7 @@
 //! - `GET /replicas`: every replica with pid, health and published host ports ([`Rep`]).
 //! - `POST /replicas`: start one ([`StartReq`]); the agent picks the host ports.
 //! - `DELETE /replicas/<project>/<name>`: SIGTERM, then SIGKILL after a grace period.
+//! - `CONNECT /port/<port>`: after `200`, the link carries a connection to that published port of a replica.
 //!
 //! Every request needs `Authorization: Bearer <token>` and the caller's `Forge-Cluster` version. Replicas are `forge run` children, probed
 //! and cgroup-limited the way `forge up` does it, and listed in `$XDG_DATA_HOME/forge/agent/state.json`.
@@ -26,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -56,7 +58,7 @@ pub struct StartReq {
     pub env: Vec<String>,
     /// Named volumes only, `name:/path[:ro]`; each lives on this node, under the agent's data dir.
     pub volumes: Vec<String>,
-    /// Container ports to publish on the agent's listen address.
+    /// Container ports to publish on the node's loopback; the controller reaches them through the agent.
     pub ports: Vec<u16>,
     /// Requests, checked against the node's capacity; 0 = none (and no cgroup limit).
     pub cpus: f64,
@@ -158,7 +160,7 @@ pub fn agent(listen: SocketAddr, token_file: &Path, insecure_http: bool, name: O
         cpus: cpus.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()) as f64),
         memory_mb: memory_mb.unwrap_or_else(mem_total_mb),
         token,
-        ip: listen.ip(),
+        ip: Ipv4Addr::LOCALHOST.into(),
         exe: std::env::current_exe()?,
         dir,
         cgroup: cgroup_parent(),
@@ -269,14 +271,22 @@ fn validate(r: &StartReq) -> std::result::Result<(), String> {
 
 impl Agent {
     fn handle(self: &Arc<Self>, head: Head, mut link: Link) {
-        let (code, body) = match self.route(&head, &mut link) {
+        let mut up = None;
+        let (code, body) = match self.route(&head, &mut link, &mut up) {
             Ok(v) => (200, v),
             Err((code, e)) => (code, json!({ "error": e })),
         };
+        if let Some(up) = up {
+            if link.write_all(b"HTTP/1.1 200 \r\n\r\n").and_then(|()| link.flush()).is_ok() {
+                let _ = link::pump(link, up);
+            }
+            return;
+        }
         let _ = link::reply(&mut link, code, &body.to_string());
     }
 
-    fn route(self: &Arc<Self>, head: &Head, link: &mut Link) -> Reply {
+    /// `up`: the connection to hand the link to, after a CONNECT.
+    fn route(self: &Arc<Self>, head: &Head, link: &mut Link, up: &mut Option<TcpStream>) -> Reply {
         if !authorized(head.get("Authorization"), &self.token) {
             return Err((401, "missing or wrong bearer token".into()));
         }
@@ -296,6 +306,10 @@ impl Agent {
                 ser(serde_json::to_value(rep))
             }
             ("DELETE", ["replicas", project, name]) => self.stop(project, name),
+            ("CONNECT", ["port", port]) => {
+                *up = Some(self.dial(port)?);
+                Ok(Value::Null)
+            }
             _ => Err((404, format!("no route {method} {url}"))),
         }
     }
@@ -434,6 +448,15 @@ impl Agent {
     }
 
     /// Write then rename, so a restarted agent never reads half a file.
+    /// A connection to a port that one of the replicas publishes, and to no other.
+    fn dial(&self, port: &str) -> std::result::Result<TcpStream, (u16, String)> {
+        let port: u16 = port.parse().map_err(|_| (400, format!("bad port {port:?}")))?;
+        if !self.reps.lock().unwrap().iter().any(|r| r.published.iter().any(|(_, h)| *h == port)) {
+            return Err((404, format!("no replica publishes port {port}")));
+        }
+        TcpStream::connect_timeout(&(self.ip, port).into(), Duration::from_secs(2)).map_err(|e| (502, e.to_string()))
+    }
+
     fn save(&self, reps: &[Rep]) {
         let st = AgentState { pid: std::process::id(), replicas: reps.to_vec(), volumes: self.used.lock().unwrap().clone() };
         let tmp = self.dir.join("state.json.tmp");

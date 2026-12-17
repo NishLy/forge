@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use nix::sys::socket::{setsockopt, sockopt};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -207,6 +209,16 @@ impl Client {
         }
         Ok(serde_json::from_slice(&text)?)
     }
+
+    /// A connection to `port` of one of the agent's replicas, through the agent.
+    pub fn tunnel(&self, node: &Node, port: u16) -> Result<Link> {
+        let (head, mut link) = self.send(node, "CONNECT", &format!("/port/{port}"), &[], Duration::from_secs(5))?;
+        if head.word(1) != "200" {
+            let text = head.body(&mut link, MAX_REPLY)?;
+            bail!("{}: HTTP {}: {}", node.addr, head.word(1), String::from_utf8_lossy(&text));
+        }
+        Ok(link)
+    }
 }
 
 /// Does it answer a request without a token in clear?
@@ -345,6 +357,109 @@ fn client_config(key: &str) -> ClientConfig {
     config.dangerous().with_custom_certificate_verifier(Arc::new(Pinned(key.into(), p))).with_no_client_auth()
 }
 
+/// Move bytes both ways between `link` and `plain` until both directions have ended, passing each half-close on.
+/// No time limit: a connection may stay quiet for long.
+pub fn pump(link: Link, plain: TcpStream) -> io::Result<()> {
+    let (mut tls, sock): (Option<rustls::Connection>, TcpStream) = match link {
+        Link::Plain(t) => (None, t.sock),
+        Link::Client(s) => (Some(s.conn.into()), s.sock.sock),
+        Link::Server(s) => (Some(s.conn.into()), s.sock.sock),
+    };
+    for s in [&sock, &plain] {
+        s.set_nonblocking(true)?;
+        let _ = (setsockopt(s, sockopt::KeepAlive, &true), setsockopt(s, sockopt::TcpKeepIdle, &60));
+    }
+    let block = |r: io::Result<usize>| match r {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        r => r.map(Some),
+    };
+    let mut buf = vec![0u8; 16 << 10];
+    // Bytes on their way to `plain`, and (without TLS) to `sock`.
+    let (mut to_plain, mut to_sock) = (vec![], vec![]);
+    // Nothing more comes from `sock` / from `plain`; the write side of `plain` / of `sock` is shut.
+    let (mut sock_eof, mut plain_eof, mut plain_shut, mut sock_shut) = (false, false, false, false);
+    loop {
+        let mut moved = false;
+        let before = (to_plain.len(), to_sock.len(), sock_eof, plain_eof);
+        if to_plain.is_empty() && !sock_eof {
+            match &mut tls {
+                Some(c) => match block(c.reader().read(&mut buf))? {
+                    Some(0) => sock_eof = true,
+                    Some(n) => to_plain.extend_from_slice(&buf[..n]),
+                    None => match block(c.read_tls(&mut &sock))? {
+                        Some(0) => sock_eof = true,
+                        Some(_) => moved = c.process_new_packets().map_err(io::Error::other).map(|_| true)?,
+                        None => {}
+                    },
+                },
+                None => match block((&sock).read(&mut buf))? {
+                    Some(0) => sock_eof = true,
+                    Some(n) => to_plain.extend_from_slice(&buf[..n]),
+                    None => {}
+                },
+            }
+        }
+        // Not with nothing to write: even that fails once the write side is shut.
+        if !to_plain.is_empty()
+            && let Some(n) = block((&plain).write(&to_plain))?
+        {
+            to_plain.drain(..n);
+        }
+        if sock_eof && to_plain.is_empty() && !plain_shut {
+            plain_shut = true;
+            let _ = plain.shutdown(std::net::Shutdown::Write);
+        }
+        let sock_busy = tls.as_ref().map_or(!to_sock.is_empty(), |c| c.wants_write());
+        if !sock_busy && !plain_eof {
+            match block((&plain).read(&mut buf))? {
+                Some(0) => {
+                    plain_eof = true;
+                    if let Some(c) = &mut tls {
+                        c.send_close_notify();
+                    }
+                }
+                Some(n) => match &mut tls {
+                    Some(c) => c.writer().write_all(&buf[..n])?,
+                    None => to_sock.extend_from_slice(&buf[..n]),
+                },
+                None => {}
+            }
+        }
+        match &mut tls {
+            Some(c) => {
+                while c.wants_write() && block(c.write_tls(&mut &sock))?.is_some() {}
+            }
+            None => {
+                if !to_sock.is_empty()
+                    && let Some(n) = block((&sock).write(&to_sock))?
+                {
+                    to_sock.drain(..n);
+                }
+            }
+        }
+        let sock_busy = tls.as_ref().map_or(!to_sock.is_empty(), |c| c.wants_write());
+        if plain_eof && !sock_busy && !sock_shut {
+            sock_shut = true;
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+        }
+        if plain_shut && sock_shut {
+            return Ok(());
+        }
+        if moved || (to_plain.len(), to_sock.len(), sock_eof, plain_eof) != before {
+            continue;
+        }
+        // Nothing moved: wait for one side. A socket that waits on nothing is left out, or a hang-up would wake us again and again.
+        let want = |fd: &TcpStream, read: bool, write: bool| {
+            let events = if read { libc::POLLIN } else { 0 } | if write { libc::POLLOUT } else { 0 };
+            libc::pollfd { fd: if events == 0 { -1 } else { fd.as_raw_fd() }, events, revents: 0 }
+        };
+        let mut fds = [want(&sock, !sock_eof && to_plain.is_empty(), sock_busy), want(&plain, !plain_eof && !sock_busy, !to_plain.is_empty())];
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(io::Error::last_os_error());
+        }
+    }
+}
+
 /// A thread per connection: they mostly wait, and need little stack. Drops `f`, and with it the connection, when there is no room for one.
 pub fn spawn(f: impl FnOnce() + Send + 'static) {
     if let Err(e) = thread::Builder::new().stack_size(512 << 10).spawn(f) {
@@ -416,5 +531,62 @@ mod tests {
         assert!(e.contains("speaks TLS only"), "{e}");
         assert!(t.join().unwrap().is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A backend that reads to EOF, then sends it all back and closes.
+    fn echo() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                thread::spawn(move || {
+                    let mut v = vec![];
+                    s.read_to_end(&mut v).unwrap();
+                    s.write_all(&v).unwrap();
+                });
+            }
+        });
+        a
+    }
+
+    #[test]
+    fn tunnels_both_ways_with_half_close() {
+        let dir = std::env::temp_dir().join(format!("forge-tunnel-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (key, name) = identity(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let backend = echo();
+        for tls in [true, false] {
+            // The agent's side: one CONNECT, then the link goes to the backend.
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let node = Node { addr: l.local_addr().unwrap(), key: tls.then(|| name.clone()), insecure_http: !tls };
+            let server = Server::new(tls.then(|| key.clone())).unwrap();
+            thread::spawn(move || {
+                let (head, mut link) = server.accept(l.accept().unwrap().0, Duration::from_secs(5)).unwrap();
+                assert_eq!((head.word(0), head.word(1)), ("CONNECT", "/port/1"));
+                link.write_all(b"HTTP/1.1 200 \r\n\r\n").unwrap();
+                pump(link, TcpStream::connect(backend).unwrap()).unwrap();
+            });
+            // The controller's side: a user's connection into the tunnel.
+            let link = Client::new(TOKEN.into()).tunnel(&node, 1).unwrap();
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut user = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let theirs = l.accept().unwrap().0;
+            let t = thread::spawn(move || pump(link, theirs).unwrap());
+            // Far more than the buffers hold, so both directions wait on each other.
+            let data: Vec<u8> = (0..4 << 20).map(|i: u32| (i * 7 % 251) as u8).collect();
+            let writer = {
+                let (mut s, data) = (user.try_clone().unwrap(), data.clone());
+                thread::spawn(move || {
+                    s.write_all(&data).unwrap();
+                    s.shutdown(std::net::Shutdown::Write).unwrap(); // the half-close must reach the backend
+                })
+            };
+            let mut back = vec![];
+            user.read_to_end(&mut back).unwrap();
+            writer.join().unwrap();
+            assert!(back == data, "tls {tls}: {} of {} bytes", back.len(), data.len());
+            t.join().unwrap();
+        }
     }
 }
