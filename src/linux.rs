@@ -45,7 +45,13 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
             join_net(holder, addr)?;
             unshare(rest).context("unshare")?;
         }
-        None => drop(enter_userns(rest | CloneFlags::CLONE_NEWNET)?),
+        None => {
+            enter_userns(rest | CloneFlags::CLONE_NEWNET)?;
+            // The kernel counts each user's processes per user namespace, so this one counts the container's alone.
+            // shortcut: a container that joins a project network shares the holder's user namespace, so only a cgroup limits it.
+            let limit = libc::rlimit { rlim_cur: spec.pids, rlim_max: spec.pids };
+            nix::errno::Errno::result(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) }).context("limit processes")?;
+        }
     }
 
     // The first child of a process that unshared CLONE_NEWPID becomes PID 1 of the new namespace.

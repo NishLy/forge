@@ -138,6 +138,15 @@ fn capabilities_of_services_exec_and_health_checks() {
 
 
 #[test]
+fn processes_are_limited() {
+    let Some((ok, out)) = sh(&[], "[ $(ulimit -u) = 4096 ]") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };
+    assert!(ok, "{out}");
+    // Far below the user's own process count: the container's processes alone count.
+    let (ok, out) = sh(&["--pids", "30"], "for i in $(seq 10); do sleep 1 & done; wait; ! (for i in $(seq 40); do sleep 1 & done; wait) 2>/dev/null").unwrap();
+    assert!(ok, "{out}");
+}
+
+#[test]
 fn the_hosts_forge_is_out_of_reach() {
     use std::os::unix::fs::PermissionsExt;
     let Ok(root) = std::env::var("FORGE_TEST_ROOTFS") else { return eprintln!("FORGE_TEST_ROOTFS unset, skipping") };

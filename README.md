@@ -143,6 +143,8 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 - **32-bit programs** don't run in containers: the seccomp filter refuses their system calls.
 - **CPU and memory limits** apply in `forge up` only and need cgroup v2 delegation. Without it, forge warns and
   runs without limits. To get it: `systemd-run --user --scope -p Delegate=yes forge up`.
+- **Process limits**: 4096 per container by default (`--pids`, `pids`). `forge run` sets it without `--net`, `forge up`
+  with cgroup v2 delegation of `pids`. Containers of `forge dev`, and of `up` without delegation, have none.
 - **Published ports** are TCP only.
 
 Images, volumes and caches live in `~/.local/share/forge`, or `$XDG_DATA_HOME/forge` if that is set. Some

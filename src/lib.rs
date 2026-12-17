@@ -54,6 +54,9 @@ enum Cmd {
         /// Give the container's root a capability that it doesn't have by default, e.g. NET_ADMIN. Repeatable. Linux only.
         #[arg(long, value_name = "NAME")]
         cap_add: Vec<String>,
+        /// Most processes and threads the container may have. Linux only, and not with --net.
+        #[arg(long, default_value_t = PIDS, value_parser = clap::value_parser!(u64).range(1..))]
+        pids: u64,
         /// Join the project network held by this `forge net` pid (used by `dev`/`up`). Linux only.
         /// Without --ip, share the holder's network namespace itself (like a CRI pod's containers).
         #[arg(long)]
@@ -361,6 +364,9 @@ pub struct Volume {
     pub ro: bool,
 }
 
+/// Default most processes per container.
+pub const PIDS: u64 = 4096;
+
 pub struct RunSpec {
     pub name: String,
     pub root: PathBuf,
@@ -371,6 +377,8 @@ pub struct RunSpec {
     pub user: String,
     /// The capabilities that the command can have, as bits.
     pub caps: u64,
+    /// Most processes of each user in the container; applies only to a container with a user namespace of its own (`net` None).
+    pub pids: u64,
     pub volumes: Vec<Volume>,
     pub ports: Vec<(SocketAddr, u16)>,
     /// Project network to join: the holder's pid and our address on it (None: share the holder's netns).
@@ -459,8 +467,8 @@ pub fn needs_linux() -> bool {
 
 /// The whole command line program. A library so that the Windows desktop app can contain it.
 pub fn main() -> Result<()> {
-    let (name, volumes, publish, env, cap_add, net, target, cmd) = match Cli::parse().cmd {
-        Cmd::Run { name, volumes, publish, env, cap_add, net, ip, target, cmd } => (name, volumes, publish, env, cap_add, net.map(|n| (n, ip)), target, cmd),
+    let (name, volumes, publish, env, cap_add, pids, net, target, cmd) = match Cli::parse().cmd {
+        Cmd::Run { name, volumes, publish, env, cap_add, pids, net, ip, target, cmd } => (name, volumes, publish, env, cap_add, pids, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
         Cmd::Up { file, detach, keep } => {
             return match (detach, keep) {
@@ -644,6 +652,7 @@ pub fn main() -> Result<()> {
         workdir: "/".into(),
         user: String::new(),
         caps: caps::with(&cap_add)?,
+        pids,
         volumes,
         ports,
         net,

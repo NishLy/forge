@@ -136,6 +136,7 @@ fn launch(json: &str) -> Result<i32> {
         workdir: if c.working_dir.is_empty() { img.workdir } else { c.working_dir },
         user: uid.unwrap_or(img.user),
         caps,
+        pids: crate::PIDS,
         volumes,
         ports: vec![],
         net: Some((l.holder, None)),

@@ -63,6 +63,8 @@ pub struct StartReq {
     pub memory_mb: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] // so that an upgrade changes no hash
     pub cap_add: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids: Option<u64>,
     pub check: HealthReq,
 }
 
@@ -247,6 +249,9 @@ fn validate(r: &StartReq) -> std::result::Result<(), String> {
         }
     }
     crate::caps::with(&r.cap_add).map_err(|e| e.to_string())?;
+    if r.pids == Some(0) {
+        return Err("pids must be > 0".into());
+    }
     if !r.cpus.is_finite() || r.cpus < 0.0 || r.ports.contains(&0) {
         return Err("bad cpus or port".into());
     }
@@ -334,7 +339,7 @@ impl Agent {
             ports: r.ports.iter().map(|p| ((self.ip, 0).into(), *p)).collect(),
             cpu_quota: (r.cpus > 0.0).then_some((r.cpus * 100_000.0) as u64),
             memory_mb: (r.memory_mb > 0).then_some(r.memory_mb),
-            more: More { cap_add: r.cap_add.clone() },
+            more: More { cap_add: r.cap_add.clone(), pids: r.pids },
         };
         let cg = cgroup(self.cgroup.as_ref(), &mut self.cg_warned.lock().unwrap(), format!("forge-agent-{}-{}", r.project, r.name), &spec);
         let log = fs::File::create(self.dir.join("logs").join(format!("{}-{}.log", r.project, r.name))).map_err(|e| fail(e.into()))?;
@@ -498,6 +503,7 @@ mod tests {
             cpus: 0.5,
             memory_mb: 64,
             cap_add: vec![],
+            pids: None,
             check: HealthReq { cmd: None, interval_secs: 5, retries: 3 },
         };
         assert_eq!(validate(&ok), Ok(()));
@@ -505,7 +511,7 @@ mod tests {
         let rep = Rep { req: ok.clone(), pid: 7, published: vec![(80, 4000)], health: "healthy".into(), started: 1, cgroup: None };
         let back: Rep = serde_json::from_str(&serde_json::to_string(&rep).unwrap()).unwrap();
         assert_eq!((back.req, back.health), (ok.clone(), rep.health));
-        assert!(!serde_json::to_string(&ok).unwrap().contains("cap_add"), "a new key changes no hash");
+        assert!(!serde_json::to_string(&ok).unwrap().contains("cap_add") && !serde_json::to_string(&ok).unwrap().contains("pids"), "a new key changes no hash");
         let bad = |f: fn(&mut StartReq)| {
             let mut r = ok.clone();
             f(&mut r);
@@ -522,6 +528,7 @@ mod tests {
         assert!(bad(|r| r.volumes = vec!["..:/x".into()]));
         assert!(bad(|r| r.spec = "zz".into()));
         assert!(bad(|r| r.cap_add = vec!["x".into()]));
+        assert!(bad(|r| r.pids = Some(0)));
         assert!(bad(|r| r.cpus = f64::NAN));
     }
 }
