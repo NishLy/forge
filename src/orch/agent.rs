@@ -108,7 +108,6 @@ struct Agent {
     memory_mb: u64,
     token: String,
     ip: IpAddr,
-    exe: PathBuf,
     dir: PathBuf,
     cgroup: Option<(PathBuf, String)>,
     cg_warned: Mutex<HashSet<&'static str>>,
@@ -151,7 +150,6 @@ pub fn agent(listen: SocketAddr, token_file: &Path, insecure_http: bool, name: O
         memory_mb: memory_mb.unwrap_or_else(mem_total_mb),
         token,
         ip: listen.ip(),
-        exe: std::env::current_exe()?,
         dir,
         cgroup: cgroup_parent(),
         cg_warned: Mutex::default(),
@@ -334,7 +332,7 @@ impl Agent {
         };
         let cg = cgroup(self.cgroup.as_ref(), &mut self.cg_warned.lock().unwrap(), format!("forge-agent-{}-{}", r.project, r.name), &spec);
         let log = fs::File::create(self.dir.join("logs").join(format!("{}-{}.log", r.project, r.name))).map_err(|e| fail(e.into()))?;
-        let mut cmd = run_command(&self.exe, &spec, &r.name, vec![], (self.ip, &host_ports), cg.as_deref()).map_err(fail)?;
+        let mut cmd = run_command(&crate::exe(), &spec, &r.name, vec![], (self.ip, &host_ports), cg.as_deref()).map_err(fail)?;
         cmd.current_dir(&self.dir).stdout(log.try_clone().map_err(|e| fail(e.into()))?).stderr(log);
         let mut child = cmd.spawn().map_err(|e| fail(e.into()))?;
         let pid = child.id();

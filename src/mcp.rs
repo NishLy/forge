@@ -362,7 +362,7 @@ fn run(argv: &[String], timeout: Duration) -> Result<Reply> {
 /// This binary with `argv`, stdout and stderr interleaved; exit code (128+signal if killed), None on timeout.
 fn forge(argv: &[String], timeout: Duration) -> Result<(Option<i32>, String)> {
     let (mut r, w) = std::io::pipe()?;
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut child = Command::new(crate::exe())
         .args(argv)
         .stdin(Stdio::null()) // our stdin is the protocol stream
         .stdout(w.try_clone()?)

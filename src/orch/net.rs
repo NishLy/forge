@@ -102,7 +102,7 @@ impl Net {
         let dir = state_dir(project);
         fs::create_dir_all(&dir)?;
         let (ours, theirs) = UnixStream::pair()?;
-        let holder = Command::new(std::env::current_exe()?)
+        let holder = Command::new(crate::exe())
             .arg("net")
             .args(kept.on().then_some("--keep"))
             .stdin(Stdio::null())

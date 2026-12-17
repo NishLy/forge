@@ -178,9 +178,20 @@ check "another version in the file rolls out" until_ 40 run_two "sleep 9999"
 
 "$FORGE" down > /dev/null
 
-# Nobody reads what `up` prints, or the disk that takes it is full.
 pid_of() { "$FORGE" ps | awk -v r="$1" '$3 == r { print $4 }'; }
 replaces() { local p; p=$(pid_of roll-1); [ -n "$p" ] && kill -9 "$p" && until_ 20 eval '[ -n "$(pid_of roll-1)" ] && [ "$(pid_of roll-1)" != '"$p"' ] && run_two "sleep 9999"'; }
+
+# An upgrade replaces the program's file while the project runs.
+cp "$(command -v "$FORGE")" forge; ./forge up -d > /dev/null
+check "a project to upgrade under" until_ 20 run_two "sleep 9999"
+printf '#!/bin/sh\nexit 9\n' > new; chmod +x new; mv new forge
+check "a replica starts after the program was replaced" replaces
+sleep 1; c=$(field controller); kill -9 "$c"
+check "... and a controller" until_ 20 new_controller "$c"
+check "... that starts replicas" replaces
+"$FORGE" down > /dev/null
+
+# Nobody reads what `up` prints, or the disk that takes it is full.
 "$FORGE" up 2>&1 | head -1 > /dev/null &
 check "up goes on when its output is closed" eval 'until_ 20 run_two "sleep 9999" && replaces'
 "$FORGE" down > /dev/null

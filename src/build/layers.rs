@@ -189,7 +189,7 @@ pub fn from_rootfs(root: &Path) -> Result<String> {
         fs::create_dir_all(&files)?;
         let filled = (|| {
             // As the container's root, who may read all of it.
-            let copied = Command::new(std::env::current_exe()?).args(["unshare", "--", "cp", "-a", "--"]).args([&root.join("rootfs/."), &files]).status()?;
+            let copied = Command::new(crate::exe()).args(["unshare", "--", "cp", "-a", "--"]).args([&root.join("rootfs/."), &files]).status()?;
             if !copied.success() {
                 bail!("could not copy {}", root.join("rootfs").display());
             }
@@ -421,7 +421,7 @@ impl Builder<'_> {
     }
 
     fn run_step(&mut self, work: &Work) -> Result<()> {
-        let mut child = Command::new(std::env::current_exe()?).arg("build-step").current_dir(&self.dir).stdin(Stdio::piped()).spawn().context("start build step")?;
+        let mut child = Command::new(crate::exe()).arg("build-step").current_dir(&self.dir).stdin(Stdio::piped()).spawn().context("start build step")?;
         let sent = (|| {
             if let (Op::Run { net: Some((_, addr)), .. }, Some(net)) = (&work.op, &mut self.net) {
                 // The step waits for its work, so the firewall knows it before it joins the network.

@@ -148,7 +148,6 @@ struct Ctl {
     file: PathBuf,
     dir: PathBuf,
     project: String,
-    exe: PathBuf,
     mtime: Option<SystemTime>,
     order: Vec<String>,
     svcs: BTreeMap<String, Svc>,
@@ -213,7 +212,6 @@ pub fn up(file: &Path) -> Result<()> {
         file: std::path::absolute(file)?,
         dir,
         project: project.clone(),
-        exe: std::env::current_exe()?,
         mtime: None,
         order: vec![],
         svcs: BTreeMap::new(),
@@ -654,7 +652,7 @@ impl Ctl {
         self.next_addr = n + 1;
         let addr = net_addr(n + 2)?;
         let cgroup = cgroup(self.cgroup.as_ref(), &mut self.cg_warned, format!("forge-{}-{name}", self.project), &spec);
-        let mut cmd = run_command(&self.exe, &spec, &name, self.net.args(addr), ([127, 0, 0, 1].into(), &ports), cgroup.as_deref())?;
+        let mut cmd = run_command(&crate::exe(), &spec, &name, self.net.args(addr), ([127, 0, 0, 1].into(), &ports), cgroup.as_deref())?;
         cmd.current_dir(&self.dir);
         // Off a terminal each replica logs to its own file, which we copy to our output. The file, unlike a
         // pipe, keeps the replica running if we die.

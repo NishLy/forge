@@ -374,7 +374,7 @@ impl RuntimeService for Cri {
     async fn run_pod_sandbox(&self, req: Request<RunPodSandboxRequest>) -> Rpc<RunPodSandboxResponse> {
         let config = req.into_inner().config.ok_or_else(|| Status::invalid_argument("no config"))?;
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(internal)?;
-        let mut holder = tokio::process::Command::new(std::env::current_exe().map_err(internal)?)
+        let mut holder = tokio::process::Command::new(crate::exe())
             .arg("net")
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(theirs)))
@@ -497,7 +497,7 @@ impl RuntimeService for Cri {
             Some(Arc::new(fs::OpenOptions::new().create(true).append(true).open(p).map_err(internal)?))
         };
         let json = serde_json::to_string(&launch).map_err(internal)?;
-        let mut child = tokio::process::Command::new(std::env::current_exe().map_err(internal)?)
+        let mut child = tokio::process::Command::new(crate::exe())
             .args(["cri", "--launch"])
             .env(LAUNCH, json)
             .stdin(Stdio::null())
@@ -611,7 +611,7 @@ impl ImageService for Cri {
         let r = req.into_inner().image.unwrap_or_default().image;
         let Some(r) = find_image(&self.lock(), &r) else { return Ok(Response::new(RemoveImageResponse {})) };
         // Its files belong to subordinate uids: delete as root of our user namespace.
-        let st = tokio::process::Command::new(std::env::current_exe().map_err(internal)?)
+        let st = tokio::process::Command::new(crate::exe())
             .args(["unshare", "--", "rm", "-rf"])
             .arg(image::dir(&r))
             .status()

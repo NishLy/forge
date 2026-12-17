@@ -436,6 +436,17 @@ fn env_arg(e: String) -> Result<Option<String>> {
     Ok(Some(format!("{e}={v}")))
 }
 
+/// This program, to start more of it. If an upgrade has replaced its file, still the version that runs: its processes
+/// and what they keep in the state file then fit together until the project is next started.
+#[cfg(target_os = "linux")]
+fn exe() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let file = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    let me = Path::new("/proc/self/exe");
+    // By its own path when that still leads here, so that its processes are called `forge` in `ps`.
+    std::env::current_exe().ok().filter(|p| file(p) == file(me)).unwrap_or_else(|| me.into())
+}
+
 /// Set by commands that go on whether or not anyone reads what they print. What others print to stdout is their result.
 static GOES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
