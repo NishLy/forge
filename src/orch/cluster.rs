@@ -1,5 +1,5 @@
 //! `forge cluster up|ps|down`: `forge up` across node agents (agent.rs). The same reconcile
-//! loop and planner (plan.rs); replicas are placed by [`schedule`] and started over HTTP, and
+//! loop and planner (plan.rs); replicas are placed by [`schedule`] and started over HTTP in TLS (link.rs), and
 //! published ports are load-balanced by this controller to each replica's `agent-host:port`.
 //!
 //! Recovery:
@@ -25,6 +25,7 @@
 
 use super::agent::{HealthReq, NodeInfo, Rep as AgentRep, StartReq, volumes};
 use super::plan::{self, Action, Health, Seen, Want};
+use super::link::{API, Client, Node as NodeAddr, valid_key};
 use super::up::{Backends, DRAIN, GRACE, STOP, on_stop, proxy};
 use super::{State, alive, named_volume, project, wait_gone};
 use crate::config::{Config, Service};
@@ -33,7 +34,6 @@ use anyhow::{Context, Result, bail};
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 use nix::unistd::Pid;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, TcpListener};
@@ -53,9 +53,9 @@ const MISSED: Duration = Duration::from_secs(3);
 struct NodesFile {
     /// Relative to nodes.toml; the same token for every agent.
     token_file: PathBuf,
-    /// Agent addresses, `ip:port`.
+    /// `{ addr = "ip:port", key = "sha256:..." }` each ([`NodeAddr`]).
     // shortcut: IPs only, no DNS names; resolve once at load if nodes get names.
-    nodes: Vec<SocketAddr>,
+    nodes: Vec<toml::Value>,
 }
 
 /// A node's room for one more replica, as the scheduler sees it.
@@ -86,48 +86,59 @@ fn home(held: &[Option<Option<u64>>], busy: &[bool]) -> std::result::Result<Opti
     }
 }
 
-/// HTTP+JSON client for the agents.
-struct Client {
-    token: String,
-    fast: ureq::Agent,
-    /// Starts can pull an image first.
-    slow: ureq::Agent,
+/// How to reach the agents, and who they are.
+fn connect(nodes_file: &Path) -> Result<(Client, Vec<NodeAddr>)> {
+    let text = fs::read_to_string(nodes_file).with_context(|| format!("read {}", nodes_file.display()))?;
+    let (token_file, nodes) = parse_nodes(&text).with_context(|| format!("in {}", nodes_file.display()))?;
+    let tf = std::path::absolute(nodes_file)?.parent().unwrap().join(&token_file);
+    let token = fs::read_to_string(&tf).with_context(|| format!("token file {}", tf.display()))?.trim().to_string();
+    Ok((Client::new(token), nodes))
 }
 
-impl Client {
-    fn new(nodes_file: &Path) -> Result<(Client, Vec<SocketAddr>)> {
-        let text = fs::read_to_string(nodes_file).with_context(|| format!("read {}", nodes_file.display()))?;
-        let nf: NodesFile = toml::from_str(&text).with_context(|| format!("in {}", nodes_file.display()))?;
-        let tf = std::path::absolute(nodes_file)?.parent().unwrap().join(&nf.token_file);
-        let token = fs::read_to_string(&tf).with_context(|| format!("token file {}", tf.display()))?.trim().to_string();
-        let agent = |secs| ureq::Agent::config_builder().proxy(None).http_status_as_error(false).timeout_global(Some(Duration::from_secs(secs))).build().into();
-        Ok((Client { token, fast: agent(2), slow: agent(600) }, nf.nodes))
-    }
-
-    fn call<T: DeserializeOwned>(&self, method: &str, node: SocketAddr, path: &str, body: Option<&StartReq>) -> Result<T> {
-        let url = format!("http://{node}{path}");
-        let auth = format!("Bearer {}", self.token);
-        let mut resp = match (method, body) {
-            ("GET", _) => self.fast.get(&url).header("Authorization", &auth).call(),
-            ("DELETE", _) => self.fast.delete(&url).header("Authorization", &auth).call(),
-            (_, b) => self.slow.post(&url).header("Authorization", &auth).header("Content-Type", "application/json").send(serde_json::to_vec(&b)?),
+fn parse_nodes(text: &str) -> Result<(PathBuf, Vec<NodeAddr>)> {
+    let nf: NodesFile = toml::from_str(text)?;
+    let node = |v: toml::Value| -> Result<NodeAddr> {
+        let n: NodeAddr = match v {
+            toml::Value::String(addr) => NodeAddr { addr: addr.parse().with_context(|| format!("node {addr:?}"))?, key: None, insecure_http: false },
+            v => v.clone().try_into().with_context(|| format!("node {v}"))?,
+        };
+        let addr = n.addr;
+        match (&n.key, n.insecure_http) {
+            (Some(k), false) if valid_key(k) => Ok(n),
+            (None, true) => Ok(n),
+            (Some(k), false) => bail!("node {addr}: key {k:?} is not `sha256:` and 64 hex digits, as `forge agent` prints it"),
+            (Some(_), true) => bail!("node {addr}: a `key` is for TLS and `insecure_http` is without; leave one out"),
+            (None, false) => bail!(
+                "node {addr} has no key, so nothing shows that the token would go to the right agent. Upgrade forge there and restart its agent: \
+                 it prints the line to put here, {{ addr = \"{addr}\", key = \"sha256:...\" }}. Its replicas go on meanwhile. \
+                 (Without TLS: start it with --insecure-http and write {{ addr = \"{addr}\", insecure_http = true }}.)"
+            ),
         }
-        .with_context(|| format!("{method} {url}"))?;
-        let text = resp.body_mut().read_to_string()?;
-        if !resp.status().is_success() {
-            bail!("{method} {url}: HTTP {}: {text}", resp.status().as_u16());
-        }
-        Ok(serde_json::from_str(&text)?)
-    }
+    };
+    Ok((nf.token_file, nf.nodes.into_iter().map(node).collect::<Result<_>>()?))
+}
 
-    /// This project's replicas on a node.
-    fn list(&self, node: SocketAddr, project: &str) -> Result<Vec<AgentRep>> {
-        Ok(self.call::<Vec<AgentRep>>("GET", node, "/replicas", None)?.into_iter().filter(|r| r.req.project == project).collect())
-    }
+const FAST: Duration = Duration::from_secs(2);
+/// A start can pull an image first.
+const SLOW: Duration = Duration::from_secs(600);
+const NOTHING: Option<&()> = None;
 
-    fn stop(&self, node: SocketAddr, project: &str, name: &str) -> Result<()> {
-        self.call::<serde_json::Value>("DELETE", node, &format!("/replicas/{project}/{name}"), None).map(drop)
+/// A node's answer to the heartbeat; an agent of another version is no use.
+fn info(client: &Client, node: &NodeAddr) -> Result<NodeInfo> {
+    let i: NodeInfo = client.call(node, "GET", "/node", NOTHING, FAST)?;
+    if i.api != API {
+        bail!("the agent at {} runs {} forge than this one; use the same version on every machine (its replicas go on while you replace it)", node.addr, if i.api < API { "an older" } else { "a newer" });
     }
+    Ok(i)
+}
+
+/// This project's replicas on a node.
+fn list(client: &Client, node: &NodeAddr, project: &str) -> Result<Vec<AgentRep>> {
+    Ok(client.call::<Vec<AgentRep>>(node, "GET", "/replicas", NOTHING, FAST)?.into_iter().filter(|r| r.req.project == project).collect())
+}
+
+fn stop(client: &Client, node: &NodeAddr, project: &str, name: &str) -> Result<()> {
+    client.call::<serde_json::Value>(node, "DELETE", &format!("/replicas/{project}/{name}"), NOTHING, FAST).map(drop)
 }
 
 #[derive(PartialEq)]
@@ -141,10 +152,13 @@ enum NodeState {
 
 struct Node {
     addr: SocketAddr,
+    to: NodeAddr,
     state: NodeState,
     /// How long it hasn't answered.
     silent: Duration,
     info: Option<NodeInfo>,
+    /// Why it doesn't answer, as last printed.
+    trouble: String,
     /// This project's replica names on the agent at the last poll, strays included.
     names: Vec<String>,
 }
@@ -213,6 +227,11 @@ fn exposed(name: &str, s: &Service, publish: &[(SocketAddr, u16)]) -> Vec<String
     out
 }
 
+/// Something answers at the node's address, though not as it should. Else it is down or out of reach.
+fn answers(e: &anyhow::Error) -> bool {
+    e.chain().all(|c| c.downcast_ref::<std::io::Error>().is_none())
+}
+
 fn state_dir(project: &str) -> PathBuf {
     data_dir().join("cluster").join(project)
 }
@@ -228,7 +247,15 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
     {
         bail!("project {project} is already up (controller pid {})", st.controller);
     }
-    let (client, addrs) = Client::new(nodes_file)?;
+    let (client, addrs) = connect(nodes_file)?;
+    // Now, and not as a node that is down: then its replicas would be started elsewhere.
+    for node in &addrs {
+        if let Err(e) = info(&client, node)
+            && answers(&e)
+        {
+            return Err(e.context(format!("node {}; nothing was changed", node.addr)));
+        }
+    }
     crate::fwd::raise_nofile();
     fs::create_dir_all(state_dir(&project))?;
     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
@@ -239,7 +266,7 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
         file: std::path::absolute(file)?,
         project,
         client,
-        nodes: addrs.into_iter().map(|addr| Node { addr, state: NodeState::New, silent: Duration::ZERO, info: None, names: vec![] }).collect(),
+        nodes: addrs.into_iter().map(|to| Node { addr: to.addr, to, state: NodeState::New, silent: Duration::ZERO, info: None, trouble: String::new(), names: vec![] }).collect(),
         last_poll: now,
         cut_off: false,
         mtime: None,
@@ -351,15 +378,23 @@ impl Ctl {
         self.last_poll = now;
         for i in 0..self.nodes.len() {
             let addr = self.nodes[i].addr;
-            let got = self.client.call::<NodeInfo>("GET", addr, "/node", None).and_then(|info| Ok((info, self.client.list(addr, &self.project)?)));
+            let to = &self.nodes[i].to;
+            let got = info(&self.client, to).and_then(|info| Ok((info, list(&self.client, to, &self.project)?)));
             let (info, list) = match got {
                 Ok(v) => v,
-                Err(_) => {
-                    self.nodes[i].silent += missed;
+                Err(e) => {
+                    let n = &mut self.nodes[i];
+                    n.silent += missed;
+                    let e = format!("{e:#}");
+                    if n.trouble != e {
+                        println!("forge: node {addr}: {e}");
+                        n.trouble = e;
+                    }
                     continue;
                 }
             };
             let n = &mut self.nodes[i];
+            n.trouble.clear();
             if n.state != NodeState::Up {
                 println!("forge: node {} ({addr}) {}", info.name, if n.state == NodeState::Lost { "is back" } else { "up" });
             }
@@ -473,7 +508,7 @@ impl Ctl {
         }
         // Out of the load balancer first; the agent gets the stop once in-flight requests are done.
         for r in self.replicas.iter_mut().filter(|r| !r.deleted && r.stopping.is_some_and(|s| now - s >= DRAIN)) {
-            match self.client.stop(self.nodes[r.node].addr, &self.project, &r.name) {
+            match stop(&self.client, &self.nodes[r.node].to, &self.project, &r.name) {
                 Ok(()) => r.deleted = true,
                 Err(e) => eprintln!("forge: stop {}: {e:#}", r.name),
             }
@@ -500,10 +535,10 @@ impl Ctl {
     fn stop_first(&mut self, service: &str, hash: u64) -> Result<()> {
         let mine = || self.replicas.iter().filter(|r| r.service == service);
         let Some(old) = mine().filter(|r| r.hash != hash).min_by_key(|r| r.id).filter(|_| mine().all(|r| r.stopping.is_none())) else { return Ok(()) };
-        let (id, node) = (old.id, self.nodes[old.node].addr);
+        let (id, node) = (old.id, &self.nodes[old.node].to);
         // Its successor's image first, or a wrong name would leave the service down: asked to start a name that is taken, the agent pulls and then answers 409.
         let req = StartReq { name: old.name.clone(), ..self.specs.get(&hash).context("old spec gone")?.clone() };
-        if let Err(e) = self.client.call::<AgentRep>("POST", node, "/replicas", Some(&req))
+        if let Err(e) = self.client.call::<AgentRep>(node, "POST", "/replicas", Some(&req), SLOW)
             && !e.to_string().contains("HTTP 409")
         {
             return Err(e);
@@ -564,7 +599,7 @@ impl Ctl {
             format!("{who} for {} cpus, {} MiB", req.cpus, req.memory_mb)
         })?;
         // shortcut: blocks the loop (heartbeats too) while the agent pulls a new image; pre-pull with `forge pull` on each node for big images.
-        let a: AgentRep = self.client.call("POST", self.nodes[i].addr, "/replicas", Some(&req))?;
+        let a: AgentRep = self.client.call(&self.nodes[i].to, "POST", "/replicas", Some(&req), SLOW)?;
         println!("forge: {} starting on {} (pid {})", a.req.name, self.nodes[i].addr, a.pid);
         // Count it now: the next start in this pass must see it.
         let info = self.nodes[i].info.as_mut().unwrap();
@@ -597,15 +632,16 @@ impl Ctl {
 
 pub fn ps(file: &Path, nodes_file: &Path) -> Result<()> {
     let (_, project) = project(file)?;
-    let (client, addrs) = Client::new(nodes_file)?;
+    let (client, addrs) = connect(nodes_file)?;
     let st = read_state(&project);
     match &st {
         Some(st) => println!("project {project}: controller pid {} {}", st.controller, if alive(st.controller, "cluster") { "running" } else { "gone" }),
         None => println!("project {project}: no controller"),
     }
     println!("{:<22} {:<12} {:>4} {:<14} {:>8} {:<10} {:<18} PORTS", "NODE", "SERVICE", "WANT", "REPLICA", "PID", "STATE", "SPEC");
-    for addr in addrs {
-        let list = match client.list(addr, &project) {
+    for node in addrs {
+        let addr = node.addr;
+        let list = match list(&client, &node, &project) {
             Ok(l) => l,
             Err(e) => {
                 println!("{addr:<22} unreachable: {e:#}");
@@ -626,7 +662,7 @@ pub fn ps(file: &Path, nodes_file: &Path) -> Result<()> {
 /// each service fully before the next (all at once if the file doesn't say).
 pub fn down(file: &Path, nodes_file: &Path) -> Result<()> {
     let (_, project) = project(file)?;
-    let (client, addrs) = Client::new(nodes_file)?;
+    let (client, addrs) = connect(nodes_file)?;
     if let Some(st) = read_state(&project)
         && alive(st.controller, "cluster")
     {
@@ -642,13 +678,13 @@ pub fn down(file: &Path, nodes_file: &Path) -> Result<()> {
     let mut unreachable = BTreeMap::new();
     loop {
         let mut left = vec![];
-        for addr in &addrs {
-            if unreachable.contains_key(addr) {
+        for node in &addrs {
+            if unreachable.contains_key(&node.addr) {
                 continue;
             }
-            match client.list(*addr, &project) {
-                Ok(l) => left.extend(l.into_iter().map(|r| (*addr, r))),
-                Err(e) => drop(unreachable.insert(*addr, format!("{addr} ({e:#})"))),
+            match list(&client, node, &project) {
+                Ok(l) => left.extend(l.into_iter().map(|r| (node, r))),
+                Err(e) => drop(unreachable.insert(node.addr, format!("{} ({e:#})", node.addr))),
             }
         }
         let Some(next) = left.iter().map(|(_, r)| turn(r)).min() else { break };
@@ -658,8 +694,8 @@ pub fn down(file: &Path, nodes_file: &Path) -> Result<()> {
         if start.elapsed() > GRACE + Duration::from_secs(10) {
             bail!("{} replicas of {project} did not stop", left.len());
         }
-        for (addr, r) in left.iter().filter(|(_, r)| turn(r) == now && r.health != "stopping") {
-            let _ = client.stop(*addr, &project, &r.req.name);
+        for (node, r) in left.iter().filter(|(_, r)| turn(r) == now && r.health != "stopping") {
+            let _ = stop(&client, node, &project, &r.req.name);
         }
         thread::sleep(Duration::from_millis(300));
     }
@@ -688,6 +724,20 @@ mod tests {
         assert_eq!(said("c", "10.0.0.1:1"), "");
     }
 
+    #[test]
+    fn a_node_needs_a_key() {
+        let parse = |nodes: &str| parse_nodes(&format!("token_file = 't'\nnodes = [{nodes}]")).map(|n| n.1).map_err(|e| format!("{e:#}"));
+        let e = parse("'10.0.0.5:7700'").unwrap_err();
+        assert!(e.contains("restart its agent") && e.contains(r#"{ addr = "10.0.0.5:7700", key = "sha256:...""#), "{e}");
+        assert!(parse("{ addr = '10.0.0.5:7700' }").unwrap_err().contains("has no key"));
+        assert!(parse("{ addr = '10.0.0.5:7700', key = 'sha256:12' }").unwrap_err().contains("64 hex digits"));
+        let key = format!("sha256:{}", "ab".repeat(32));
+        assert!(parse(&format!("{{ addr = '10.0.0.5:7700', key = '{key}', insecure_http = true }}")).is_err());
+        assert!(parse("{ addr = '10.0.0.5:7700', kee = 'x' }").is_err());
+        let ok = parse(&format!("{{ addr = '10.0.0.5:7700', key = '{key}' }}, {{ addr = '10.0.0.6:1', insecure_http = true }}")).unwrap();
+        assert_eq!((ok[0].key.as_ref(), ok[1].insecure_http), (Some(&key), true));
+    }
+
     fn load(free_cpus: f64, same_service: usize, replicas: usize) -> Option<Load> {
         Some(Load { free_cpus, free_memory_mb: 1024, same_service, replicas })
     }
@@ -695,13 +745,13 @@ mod tests {
     /// A controller of service `db` (2 replicas of spec 7), with a node per address.
     fn ctl(nodes: &[&str]) -> Ctl {
         let now = Instant::now();
-        let agent = || ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(1))).build().into();
-        let node = |a: &&str| Node { addr: a.parse().unwrap(), state: NodeState::Up, silent: Duration::ZERO, info: None, names: vec![] };
+        let at = |a: &&str| NodeAddr { addr: a.parse().unwrap(), key: None, insecure_http: true };
+        let node = |a: &&str| Node { addr: at(a).addr, to: at(a), state: NodeState::Up, silent: Duration::ZERO, info: None, trouble: String::new(), names: vec![] };
         let db = Svc { hash: 7, replicas: 1, depends_on: vec![], publish: vec![], fails: 6, next_start: now + Duration::from_secs(30), aborted: None, waiting: String::new() };
         Ctl {
             file: PathBuf::new(),
             project: "p".into(),
-            client: Client { token: String::new(), fast: agent(), slow: agent() },
+            client: Client::new(String::new()),
             nodes: nodes.iter().map(node).collect(),
             last_poll: now,
             cut_off: false,

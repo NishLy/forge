@@ -68,8 +68,21 @@ for img in redis:alpine python:3-alpine; do
   [ -e "$images/forge/images/${img//[:\/]/_}/config.json" ] || XDG_DATA_HOME=$images "$FORGE" pull "$img" >/dev/null 2>&1
 done
 for i in 1 2 3; do start_agent $i; done
-check "agent rejects a wrong token" bash -c "sleep 1; [ \$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer nope' http://127.0.0.1:17801/node) = 401 ]"
+key() { sed -n 's/.*key = "\(sha256:[0-9a-f]*\)".*/\1/p' "agent$1.log" | head -1; }
+for i in 1 2 3; do
+  wait_until 10 grep -q "for the nodes file" "agent$i.log"
+  sed -i "s/sha256:key-of-agent-$i/$(key $i)/" nodes.toml
+done
+sed 's/"token"/"wrong-token"/' nodes.toml > wrong-token.toml
+echo "not-the-token-of-these-agents" > wrong-token
+check "agent rejects a wrong token" bash -c "cl ps --nodes wrong-token.toml | grep -q '17801 .*HTTP 401'"
 check "other users can't read its state and logs" [ "$(stat -c %a node1/forge/agent node1/forge/agent/state.json | tr '\n' ' ')" = "700 600 " ]
+check "its key is private" [ "$(stat -c %a node1/forge/agent/key.der)" = 600 ]
+sed "s/$(key 1)/$(key 2)/" nodes.toml > wrong-key.toml
+check "an agent with another key is refused" bash -c "cl ps --nodes wrong-key.toml | grep -q '17801 .*wrong key.*nothing was sent'"
+check "and the controller doesn't start with it" bash -c "! timeout 20 env XDG_DATA_HOME=$work/ctl $FORGE cluster up --nodes wrong-key.toml 2> refused.log && grep -q 'wrong key' refused.log"
+sed '/{ addr/s/{ addr = \(.*\), key.*/\1,/' nodes.toml > old.toml
+check "a nodes file without keys says what to do" bash -c "! cl ps --nodes old.toml 2> old.log && grep -q 'has no key.*restart its agent' old.log"
 start_ctl
 check "3 greet replicas healthy" wait_until 120 healthy greet 3
 check "store healthy (redis health check)" wait_until 30 healthy store 1

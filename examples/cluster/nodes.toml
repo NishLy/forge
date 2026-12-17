@@ -2,4 +2,11 @@
 #   forge agent --listen ADDR --token-file token
 # The token file is read relative to this file; test.sh writes a fresh one.
 token_file = "token"
-nodes = ["127.0.0.1:17801", "127.0.0.1:17802", "127.0.0.1:17803"]
+
+# `key` is how the controller knows the agent before it sends the token. Each agent makes one on its first start and
+# prints its line for this file; it stays the same as long as the agent's data is kept. test.sh puts in the real ones.
+nodes = [
+  { addr = "127.0.0.1:17801", key = "sha256:key-of-agent-1" },
+  { addr = "127.0.0.1:17802", key = "sha256:key-of-agent-2" },
+  { addr = "127.0.0.1:17803", key = "sha256:key-of-agent-3" },
+]

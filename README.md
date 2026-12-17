@@ -127,7 +127,7 @@ project it finds. Unchanged steps come from the cache. Only a Dockerfile gives a
 These work in their own tests but get less attention than `run`, `build`, `dev` and `up`, and may change or go.
 
 - **Several machines:** `forge agent` runs on each node and `forge cluster up` spreads the services over them,
-  over plain HTTP, so use a private network or a VPN: an agent refuses other addresses without `--insecure-http`.
+  over TLS. Each agent prints its line for the nodes file, with the key that the controller knows it by.
   Every replica's port is open on its node's address. A service with named volumes stays on the node that has
   them. See [examples/cluster](examples/cluster).
 - **Kubelet:** `forge cri` serves the Kubernetes CRI. Build with `--features cri`.

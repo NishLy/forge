@@ -10,6 +10,7 @@ mod detach;
 mod health;
 mod keep;
 pub mod inspect;
+mod link;
 pub mod manage;
 mod net;
 mod plan;
