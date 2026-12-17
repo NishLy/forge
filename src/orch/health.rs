@@ -50,6 +50,7 @@ pub fn probe(run_pid: u32, p: &Probe, timeout: Duration) -> bool {
             }
             crate::seccomp::prepare();
             in_container(init, timeout, || {
+                let env = crate::dev::app_env(app); // before Landlock, which keeps us from reading the app's /proc/PID/environ
                 if crate::seccomp::install().is_err() || crate::caps::bound(caps).is_err() || crate::linux::exec_only_inside().is_err() {
                     return 126;
                 }
@@ -58,7 +59,6 @@ pub fn probe(run_pid: u32, p: &Probe, timeout: Duration) -> bool {
                     return 126;
                 }
                 crate::fwd::restore_nofile();
-                let env = crate::dev::app_env(app);
                 // execvpe looks in our PATH, not in `env`'s.
                 if let Some(path) = env.iter().find(|v| v.to_bytes().starts_with(b"PATH=")) {
                     unsafe { libc::putenv(path.as_ptr().cast_mut()) };
