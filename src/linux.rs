@@ -545,15 +545,18 @@ pub fn exec_only_inside() -> Result<()> {
         allowed: u64,
         parent: libc::c_int,
     }
-    const EXECUTE: u64 = 1;
-    let ruleset = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &EXECUTE, 8usize, 0) };
+    // A ruleset that doesn't handle REFER refuses every rename or link into another directory, with EXDEV: allow it
+    // everywhere. Landlock's first version (Linux < 5.19) can't, so it would break apps such as Redis: go without.
+    const EXECUTE_REFER: u64 = 1 | 1 << 13;
+    let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u64>(), 0usize, 1) };
+    let ruleset = if abi >= 2 { unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &EXECUTE_REFER, 8usize, 0) } } else { -1 };
     if ruleset < 0 {
-        // shortcut: without Landlock (Linux < 5.13, not enabled, or filtered) forge can start itself in the container; refuse to run then if that matters.
+        // shortcut: without Landlock 2 (Linux < 5.19, not enabled, or filtered) forge can start itself in the container; refuse to run then if that matters.
         return Ok(());
     }
     let ruleset = unsafe { std::os::fd::OwnedFd::from_raw_fd(ruleset as i32) };
     let root = nix::fcntl::open("/", nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC, nix::sys::stat::Mode::empty()).context("open /")?;
-    let rule = Beneath { allowed: EXECUTE, parent: root.as_raw_fd() };
+    let rule = Beneath { allowed: EXECUTE_REFER, parent: root.as_raw_fd() };
     let r = unsafe { libc::syscall(libc::SYS_landlock_add_rule, ruleset.as_raw_fd(), 1, &rule, 0) };
     nix::errno::Errno::result(r).context("landlock_add_rule")?;
     let r = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0) };
@@ -639,7 +642,7 @@ mod tests {
     #[test]
     fn executes_only_files_under_its_root() {
         use std::os::fd::AsRawFd;
-        if unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1) } < 1 {
+        if unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1) } < 2 {
             return eprintln!("no Landlock, skipping");
         }
         let outside = std::fs::File::open("/bin/false").unwrap();
@@ -652,6 +655,25 @@ mod tests {
                 libc::_exit(if ok && *libc::__errno_location() == libc::EACCES { 0 } else { 2 })
             },
             super::ForkResult::Parent { child } => assert_eq!(super::waitpid(child, None).unwrap(), super::WaitStatus::Exited(child, 0)),
+        }
+    }
+
+    /// Redis moves its new append-only file into a subdirectory; Landlock refuses that unless it allows REFER.
+    #[test]
+    fn files_still_move_between_directories() {
+        let dir = std::env::temp_dir().join(format!("forge-refer-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("f"), "x").unwrap();
+        match unsafe { super::fork() }.unwrap() {
+            super::ForkResult::Child => unsafe {
+                let ok = super::unshare(super::CloneFlags::CLONE_NEWUSER).is_ok() && super::exec_only_inside().is_ok() && std::fs::rename(dir.join("f"), dir.join("sub/f")).is_ok();
+                libc::_exit(if ok { 0 } else { 2 })
+            },
+            super::ForkResult::Parent { child } => {
+                let status = super::waitpid(child, None).unwrap();
+                std::fs::remove_dir_all(&dir).unwrap();
+                assert_eq!(status, super::WaitStatus::Exited(child, 0));
+            }
         }
     }
 
