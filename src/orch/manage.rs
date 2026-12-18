@@ -78,12 +78,38 @@ pub struct App {
     pub cmd: Vec<String>,
 }
 
-/// Write a services file that runs one image, so it can be started, stopped and inspected like any project.
-pub fn create(name: &str, app: &App) -> Result<PathBuf> {
-    // The name becomes a directory, a project, a service and a hostname.
+/// The name becomes a directory, a project, a service and a hostname.
+pub fn check_name(name: &str) -> Result<()> {
     if name.is_empty() || name.starts_with('-') || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         bail!("name {name:?}: use letters, digits and -");
     }
+    Ok(())
+}
+
+/// `forge run -d`: `forge create` and `forge up -d` in one.
+pub fn run_detached(name: &str, mut app: App) -> Result<()> {
+    // The services file lies elsewhere, so paths relative to here must become absolute.
+    if Path::new(&app.image).is_dir() {
+        app.image = fs::canonicalize(&app.image)?.display().to_string();
+    }
+    for v in &mut app.volumes {
+        if named_volume(v)?.is_none() {
+            let p = crate::parse_volume(v)?;
+            *v = format!("{}:{}{}", p.host.display(), p.ctr, if p.ro { ":ro" } else { "" });
+        }
+    }
+    let file = create(name, &app)?;
+    if let Err(e) = super::up_detached(&file) {
+        let _ = remove(name); // so the same command can be tried again
+        return Err(e);
+    }
+    println!("forge: its log: forge logs -f '{}'; stop and delete it: forge rm {name}", file.display());
+    Ok(())
+}
+
+/// Write a services file that runs one image, so it can be started, stopped and inspected like any project.
+pub fn create(name: &str, app: &App) -> Result<PathBuf> {
+    check_name(name)?;
     let file = app_file(name);
     if file.exists() || read_state(name).is_some() {
         bail!("a project named {name} already exists");

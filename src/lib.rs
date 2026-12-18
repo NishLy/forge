@@ -47,10 +47,15 @@ struct Cli {
 enum Cmd {
     /// Run a command in a container. On Windows, experimental.
     Run {
+        /// Run in the background, as a project named NAME: it restarts after a crash and can reach the internet.
+        /// `forge rm NAME` stops and deletes it, but keeps its named volumes. Linux only.
+        #[arg(short, long, conflicts_with_all = ["net", "cap_add", "pids"])]
+        detach: bool,
         /// Container hostname (Linux) / AppContainer profile name (Windows).
         #[arg(long, default_value = "forge")]
         name: String,
         /// Mount a host path: HOST:CONTAINER[:ro] on Linux, HOST[:ro] on Windows (grants access to that folder).
+        /// On Linux, a HOST without a `/` is a named volume: created on first use, and kept for the next run with the same --name.
         #[arg(short, long = "volume")]
         volumes: Vec<String>,
         /// Forward a host TCP port into the container: [IP:]HOST_PORT:CONTAINER_PORT. Linux only.
@@ -426,6 +431,17 @@ fn parse_volume(s: &str) -> Result<Volume> {
     Ok(Volume { host, ctr, ro })
 }
 
+/// A `forge run -v` argument: a volume named without a `/` belongs to the project `name`, as in a services file.
+fn run_volume(name: &str, v: &str) -> Result<Volume> {
+    #[cfg(target_os = "linux")]
+    if orch::named_volume(v)?.is_some_and(|(_, ctr)| ctr.starts_with('/')) {
+        orch::manage::check_name(name)?; // it becomes a directory
+        return parse_volume(&orch::volume_arg(name, v)?);
+    }
+    let _ = name;
+    parse_volume(v)
+}
+
 fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
     let bad = || format!("port {s:?}: want [IP:]HOST_PORT:CONTAINER_PORT");
     let (host, ctr) = s.rsplit_once(':').with_context(bad)?;
@@ -488,13 +504,15 @@ fn say(mut to: impl std::io::Write, fd: i32, line: std::fmt::Arguments) {
     }
 }
 
-/// What a live `forge run` process was started with: its image (or rootfs dir) and `-v` arguments.
+/// What a live `forge run` process was started with: its image (or rootfs dir) and `-v` arguments, named volumes as their host directory.
 #[cfg(target_os = "linux")]
 fn run_args(pid: u32) -> Option<(String, Vec<String>)> {
     let argv = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let argv = argv.strip_suffix(b"\0")?.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned());
     match Cli::try_parse_from(argv).ok()?.cmd {
-        Cmd::Run { target, volumes, .. } => Some((target, volumes)),
+        Cmd::Run { name, target, volumes, .. } => {
+            Some((target, volumes.into_iter().map(|v| orch::resolve_volume(&name, &v).ok().flatten().map_or(v, |(_, arg)| arg)).collect()))
+        }
         _ => None,
     }
 }
@@ -517,7 +535,13 @@ pub fn main() -> Result<()> {
     let goes_on = matches!(cmd, Cmd::Up { .. } | Cmd::Dev { .. } | Cmd::Agent { .. } | Cmd::Cluster { cmd: ClusterCmd::Up(_) } | Cmd::BuildService { .. });
     GOES_ON.store(goes_on, std::sync::atomic::Ordering::Relaxed);
     let (name, volumes, publish, env, cap_add, pids, net, target, cmd) = match cmd {
-        Cmd::Run { name, volumes, publish, env, cap_add, pids, net, ip, target, cmd } => (name, volumes, publish, env, cap_add, pids, net.map(|n| (n, ip)), target, cmd),
+        #[cfg(target_os = "linux")]
+        Cmd::Run { detach: true, name, volumes, publish, env, target, cmd, .. } => {
+            return orch::manage::run_detached(&name, orch::manage::App { image: target, ports: publish, volumes, env, cmd });
+        }
+        #[cfg(not(target_os = "linux"))]
+        Cmd::Run { detach: true, .. } => bail!("run -d is Linux only"),
+        Cmd::Run { detach: false, name, volumes, publish, env, cap_add, pids, net, ip, target, cmd } => (name, volumes, publish, env, cap_add, pids, net.map(|n| (n, ip)), target, cmd),
         #[cfg(target_os = "linux")]
         Cmd::Up { file, detach, keep } => {
             return match (detach, keep) {
@@ -699,7 +723,7 @@ pub fn main() -> Result<()> {
             bail!("exec is Linux only ({file:?} {service} {cmd:?})");
         }
     };
-    let volumes = volumes.iter().map(|v| parse_volume(v)).collect::<Result<Vec<_>>>()?;
+    let volumes = volumes.iter().map(|v| run_volume(&name, v)).collect::<Result<Vec<_>>>()?;
     let ports = publish.iter().map(|p| parse_port(p)).collect::<Result<Vec<_>>>()?;
 
     let mut spec = RunSpec {
