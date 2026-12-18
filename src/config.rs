@@ -13,7 +13,7 @@
 //! env = { DB = "127.0.0.1:6379" }
 //! depends_on = ["db"]
 //! replicas = 2
-//! autoscale = { max = 6, cpu = 70 }  # up to 6 when the replicas use over 70% of their CPU
+//! autoscale = { max = 6, cpu = 70, memory = 80 }  # up to 6 while the replicas use over 70% of their CPU or 80% of memory_mb
 //! watch = ["web/src"]
 //! internet = true              # default; false = project network only
 //! egress = ["api.github.com:443", "10.0.0.0/8"]  # if set, the only internet destinations allowed
@@ -89,6 +89,11 @@ pub struct Autoscale {
     /// The average CPU use to aim for, in percent of `cpus`, or of one core without it.
     #[serde(default = "seventy")]
     pub cpu: u32,
+    /// If set, also the average memory use to aim for, in percent of `memory_mb`.
+    pub memory: Option<u32>,
+    /// If set, also the most time, in percent, that a replica's tasks may wait for CPU, memory or I/O (the
+    /// kernel's pressure stall figure, `some avg10`). Needs cgroups; without them it reads as no pressure.
+    pub pressure: Option<u32>,
 }
 
 /// One `egress` entry.
@@ -206,9 +211,12 @@ impl Config {
                 bail!("service {name}: pids must be > 0");
             }
             if let Some(a) = &s.autoscale
-                && (s.replicas == 0 || a.max < s.replicas || !(1..=100).contains(&a.cpu))
+                && (s.replicas == 0 || a.max < s.replicas || [Some(a.cpu), a.memory, a.pressure].into_iter().flatten().any(|p| !(1..=100).contains(&p)))
             {
-                bail!("service {name}: autoscale needs replicas (the least that run) of 1 or more, a max that isn't below it, and a cpu of 1 to 100");
+                bail!("service {name}: autoscale needs replicas (the least that run) of 1 or more, a max that isn't below it, and a cpu, memory and pressure of 1 to 100");
+            }
+            if s.autoscale.as_ref().is_some_and(|a| a.memory.is_some()) && s.memory_mb.is_none() {
+                bail!("service {name}: autoscale by memory needs memory_mb, the memory it is a percent of");
             }
             for d in &s.depends_on {
                 if !cfg.services.contains_key(d) {
@@ -288,7 +296,8 @@ mod tests {
         assert_eq!(cfg.services["web"].replicas, 1);
         let auto = |s: &str| Config::parse(&format!("[services.a]\nimage = \"x\"\n{s}")).map(|c| c.services["a"].autoscale.clone().unwrap().cpu);
         assert_eq!(auto("autoscale = { max = 3 }").unwrap(), 70);
-        for bad in ["replicas = 4\nautoscale = { max = 3 }", "replicas = 0\nautoscale = { max = 3 }", "autoscale = { max = 3, cpu = 0 }", "autoscale = { cpu = 50 }"] {
+        assert!(auto("memory_mb = 64\nautoscale = { max = 3, memory = 80, pressure = 20 }").is_ok());
+        for bad in ["replicas = 4\nautoscale = { max = 3 }", "replicas = 0\nautoscale = { max = 3 }", "autoscale = { max = 3, cpu = 0 }", "autoscale = { cpu = 50 }", "autoscale = { max = 3, memory = 80 }", "memory_mb = 64\nautoscale = { max = 3, memory = 101 }", "autoscale = { max = 3, pressure = 0 }"] {
             assert!(auto(bad).is_err(), "{bad}");
         }
         assert_eq!(cfg.services["db"].health.as_ref().unwrap().interval_secs, 5);

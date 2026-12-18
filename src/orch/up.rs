@@ -401,7 +401,8 @@ impl Ctl {
         }
     }
 
-    /// Set the count of services with `autoscale` from the CPU their replicas used since the last look.
+    /// Set the count of services with `autoscale` from the CPU their replicas used since the last look, the memory
+    /// they use and the pressure they are under.
     fn autoscale(&mut self) {
         let now = Instant::now();
         let took = now - self.cpu.0;
@@ -409,16 +410,12 @@ impl Ctl {
             return;
         }
         let stats = super::inspect::stats();
-        let used: HashMap<&str, u64> = stats
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|r| r["project"] == self.project.as_str())
-            .filter_map(|r| Some((r["name"].as_str()?, r["cpu_usec"].as_u64()?)))
-            .collect();
+        let mine = stats.as_array().into_iter().flatten().filter(|r| r["project"] == self.project.as_str());
+        let used: HashMap<&str, (u64, u64)> = mine.filter_map(|r| Some((r["name"].as_str()?, (r["cpu_usec"].as_u64()?, r["memory"].as_u64()?)))).collect();
         // Only healthy ones: what a replica uses to start says nothing about the load.
         let healthy = self.replicas.iter().filter(|r| r.health == Health::Healthy && r.stopping.is_none());
-        let usec: HashMap<u64, u64> = healthy.filter_map(|r| Some((r.id, *used.get(r.name.as_str())?))).collect();
+        let healthy: Vec<&Replica> = healthy.collect();
+        let usec: HashMap<u64, u64> = healthy.iter().filter_map(|r| Some((r.id, used.get(r.name.as_str())?.0))).collect();
         for (name, scaler) in &mut self.scalers {
             let svc = &self.svcs[name];
             let Some(a) = svc.autoscale.as_ref().filter(|_| self.scale.get(name).is_none_or(|s| s.0 > 0)) else { continue };
@@ -428,10 +425,15 @@ impl Ctl {
                 .filter_map(|r| Some(usec.get(&r.id)?.saturating_sub(*self.cpu.1.get(&r.id)?)))
                 .map(|u| u as f64 / took.as_micros() as f64 / cpus * 100.0)
                 .collect();
-            let (before, all) = (scaler.count, each.iter().sum::<f64>());
-            scaler.look(all, each.len() < before as usize, svc.replicas, a, now);
+            let theirs = || healthy.iter().filter(|r| r.service == *name);
+            let mb = svc.spec.memory_mb.unwrap_or(0).max(1) as f64;
+            let memory: f64 = theirs().filter_map(|r| used.get(r.name.as_str())).map(|u| u.1 as f64 / (mb * 1048576.0) * 100.0).sum();
+            let pressure: f64 = theirs().filter_map(|r| autoscale::pressure(r.cgroup.as_ref()?)).sum();
+            let before = scaler.count;
+            let (need, all, unit) = autoscale::need(a, each.iter().sum(), memory, pressure);
+            scaler.look(need, each.len() < before as usize, svc.replicas, a, now);
             if scaler.count != before {
-                println!("forge: {name} uses {:.0}% CPU on average; scaling {before} to {}", all / f64::from(before), scaler.count);
+                println!("forge: {name} uses {:.0}{unit} on average; scaling {before} to {}", all / f64::from(before), scaler.count);
             }
         }
         self.cpu = (now, usec);
