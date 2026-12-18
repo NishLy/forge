@@ -92,7 +92,8 @@ The image is pulled on first use. In the foreground, a container can take connec
 outbound internet.
 
 `-d` runs it in the background, as a project of its own named after `--name`. It then has internet access and is
-restarted if it crashes. It prints how to read its log. `forge rm NAME` stops and deletes it.
+restarted if it crashes. It prints how to read its log. `forge rm NAME` stops and deletes it. It doesn't take
+`--cap-add` or `--pids`; a `forge.toml` has `cap_add` and `pids` for that.
 
 `-v data:/path`, with no `/` before the colon, is a named volume. It belongs to that `--name` and is kept after
 `forge rm`; `forge volume-rm NAME/data` deletes it. For a folder here, write `-v ./data:/path`.
@@ -133,9 +134,15 @@ ports = ["127.0.0.1:8080:8080"]
 env = { REDIS = "cache:6379" }        # services reach each other by name
 depends_on = ["cache"]                # waits until cache is healthy
 replicas = 2
-autoscale = { max = 6, cpu = 70 }     # more, up to 6, while they use over 70% of their CPU (or memory = / pressure =)
+memory_mb = 512
+autoscale = { max = 6, cpu = 70, memory = 80 }  # more replicas, up to 6, under load
 egress = ["api.github.com:443"]       # the only outside address it may reach
 ```
+
+With `autoscale`, `forge up` adds replicas, up to `max`, while the healthy ones average more than `cpu` percent of
+their CPU, `memory` percent of `memory_mb`, or `pressure` percent of their time waiting for CPU, memory or I/O.
+`memory` and `pressure` are optional, and the one that asks for most replicas wins. It removes replicas once fewer
+would have done for a minute. `pressure` needs cgroup v2 delegation, as the limits do (see [Limits](#limits)).
 
 | Command | What it does |
 |---|---|
