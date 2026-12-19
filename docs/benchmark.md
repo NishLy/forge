@@ -8,9 +8,6 @@ user, and podman is rootless without a daemon.
 forge's native Windows mode runs Windows programs, not Linux images, so it has its own section.
 hyperbutler and Docker Desktop were not measured.
 
-> These numbers were measured before containers got a seccomp filter and their own `/dev` (2026-12-16), which
-> add work to every start. They have not been measured again yet.
-
 ## How to run it
 
 ```sh
@@ -55,9 +52,9 @@ objects are all named or labelled `forge-bench`, and cleanup removes only those.
 | Disk | ext4 in a virtual disk on an SSD |
 | Docker | 29.1.3 (runc), Compose 2.40.3, buildx 0.30.1. Rootless: the same version with rootlesskit and slirp4netns |
 | podman | 4.9.3, rootless, netavark |
-| forge | commit `0e6aad8`, `cargo build --release` |
+| forge | commit `101507b`, `cargo build --release` |
 | Go | 1.26.8; `golang:1.26-alpine` in the Dockerfile |
-| Date | 2026-12-15 |
+| Date | 2026-12-19 |
 
 Nothing else was running in the distro, and the 1-minute load was below 1 before every benchmark. WSL's
 clock was sampled all the way through and never jumped.
@@ -72,25 +69,25 @@ run for each HTTP case. Bold is the best in the row where the gap is clear.
 
 | Benchmark | forge | Docker | Docker rootless | podman |
 |---|---|---|---|---|
-| Start to first output, `echo hi` | **4.7 ms** | 204 ms | 213 ms | 132 ms |
-| Start to exit, `/bin/true` | **7.6 ms** | 435 ms | 415 ms | 291 ms |
-| `examples/demo` up, all healthy | **409 ms** | 2,659 ms | 2,650 ms | 868 ms |
-| `examples/demo` down | **210 ms** | 1,072 ms | 1,056 ms | 1,240 ms |
+| Start to first output, `echo hi` | **5.1 ms** | 242 ms | 245 ms | 329 ms |
+| Start to exit, `/bin/true` | **8.0 ms** | 458 ms | 454 ms | 689 ms |
+| `examples/demo` up, all healthy | **523 ms** | 2,738 ms | 2,742 ms | 2,067 ms |
+| `examples/demo` down | **108 ms** | 1,208 ms | 1,140 ms | 1,871 ms |
 | Build `demo/api`, cold | **5.2 s** | 6.5 s | 6.5 s | 6.8 s |
 | Build, no change | **3 ms** | 349 ms | 332 ms | 364 ms |
 | Build after a one-line edit (see below) | **253 ms** | 6.5 s | 6.4 s | 6.8 s |
-| HTTP, keep-alive, 1 client | **6,223 req/s** | 5,027 | 3,588 | 5,319 |
-| HTTP, keep-alive, 8 clients | **39,624 req/s** | 27,503 | 19,302 | 28,522 |
-| HTTP, new connection per request, 8 clients | **16,439 req/s** | 12,908 | 7,629 | 10,026 |
-| Memory per idle container, RSS | **10.2 MiB** | 13.8 MiB | 13.9 MiB | 17.4 MiB |
-| Memory always in use, RSS | **0** | 164 MiB | 179 MiB | 0.6 MiB |
+| HTTP, keep-alive, 1 client | **6,236 req/s** | 5,097 | 3,634 | 5,124 |
+| HTTP, keep-alive, 8 clients | **40,409 req/s** | 27,804 | 19,616 | 27,606 |
+| HTTP, new connection per request, 8 clients | **16,693 req/s** | 12,407 | 7,298 | 9,403 |
+| Memory per idle container, RSS | **11.9 MiB** | 13.9 MiB | 13.9 MiB | 17.1 MiB |
+| Memory always in use, RSS | **0** | 198 MiB | 230 MiB | 0.6 MiB |
 | Container-to-container round trip, p50 | 41 µs | 44 µs | 47 µs | 45 µs |
 | Pull `alpine:3.20` (1 layer) | 4.3 s | 5.5 s | 4.6 s | 5.1 s |
 | Pull `redis:7.2-alpine3.20` (8 layers) | 8.1 s | 5.4 s | 6.4 s | **5.0 s** |
 | Disk write, 512 MB + fsync | 2,495 MB/s | 2,501 MB/s | 2,500 MB/s | 2,163 MB/s |
 | Disk read, cached | 13.5 GB/s | 13.5 GB/s | 13.7 GB/s | 13.3 GB/s |
 
-On the host itself, with no container: 7,985, 54,388 and 21,401 req/s for the three HTTP cases, and a
+On the host itself, with no container: 8,260, 54,590 and 22,143 req/s for the three HTTP cases, and a
 41 µs round trip.
 
 ### Do they behave the same?
@@ -113,7 +110,9 @@ Docker's miss is by design: files a container creates in your folder belong to r
 - **Most of Docker's 2.7 s "up" is its health-check schedule.** With `interval: 1s`, the first check runs
   a second after start. Compose's `start_interval` would shorten it.
 - **podman's up and down use podman's own commands,** not a compose file: Docker Compose on podman 4.9's
-  socket always reported redis as unhealthy. One of its 5 "up" runs took 2.0 s.
+  socket always reported redis as unhealthy. Its "up" falls into two groups: all 5 runs here took 2.0 to
+  2.2 s, while on 2026-12-15, with the same podman, 4 of 5 took 0.75 to 0.91 s and one took 2.0 s. Why
+  wasn't looked into.
 - **Pulls measure Docker Hub and a home connection as much as the engine.** Alpine is too close to call.
 - **Round trip and disk are ties.**
 

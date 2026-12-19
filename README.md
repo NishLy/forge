@@ -18,16 +18,15 @@ forge is at version 0.1.0, and its commands and file formats may still change.
 
 | | forge | Docker | podman |
 |---|---|---|---|
-| Start to first output, `echo hi` | 4.7 ms | 204 ms | 132 ms |
-| Three-container demo up, all healthy | 409 ms | 2,659 ms | 868 ms |
+| Start to first output, `echo hi` | 5.1 ms | 242 ms | 329 ms |
+| Three-container demo up, all healthy | 523 ms | 2,738 ms | 2,067 ms |
 | Cold build of a small Go service | 5.2 s | 6.5 s | 6.8 s |
-| HTTP through a published port on localhost, 8 clients | 39,624 req/s | 27,503 req/s | 28,522 req/s |
-| Memory always in use | 0 | 164 MiB | 0.6 MiB |
+| HTTP through a published port on localhost, 8 clients | 40,409 req/s | 27,804 req/s | 27,606 req/s |
+| Memory always in use | 0 | 198 MiB | 0.6 MiB |
 
 These are medians from one machine under WSL2 (one 10 s run for HTTP). Image pulls, disk speed and
 container-to-container latency are about level. Part of Docker's "up" time is its health-check schedule,
-and forge's build ran the host's Go instead of a Dockerfile. They predate the
-seccomp filter and the private `/dev`, which add work to every start. [docs/benchmark.md](docs/benchmark.md)
+and forge's build ran the host's Go instead of a Dockerfile. [docs/benchmark.md](docs/benchmark.md)
 has the method, rootless Docker, Windows and the caveats.
 
 ## Install
@@ -147,7 +146,7 @@ would have done for a minute. `pressure` needs cgroup v2 delegation, as the limi
 | Command | What it does |
 |---|---|
 | `forge dev` | Runs every service in the foreground with merged logs. Saving a file rebuilds and restarts what depends on it. |
-| `forge up -d` | Runs the project in the background. Restarts crashed replicas, and rolls out changes when you save `forge.toml`. |
+| `forge up -d` | Runs the project in the background. Restarts crashed replicas, and rolls out changes when you save `forge.toml`. An old replica stops only once its replacement has passed its health checks for `interval_secs` × `retries` (at least 5 s); a change whose replicas crash or never get healthy is dropped, and the old one keeps running. |
 | `forge enable` | Starts the project when the machine starts (Linux with systemd). `forge disable` undoes it. |
 | `forge ps`, `forge logs` | Show the replicas and the log of a project started with `up -d`. |
 | `forge exec -f forge.toml api-1 -- sh` | Opens a shell in a replica. For a `forge dev` service: `forge exec api -- sh`. |
@@ -212,7 +211,9 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 - **Published ports** are TCP, or UDP with `/udp` at the end (`-p 5353:53/udp`). In cluster mode, TCP only.
 
 Images, volumes and caches live in `~/.local/share/forge`, or `$XDG_DATA_HOME/forge` if that is set. Some
-files there belong to other user ids; delete them with `forge unshare -- rm -rf PATH`.
+files there belong to other user ids; delete them with `forge unshare -- rm -rf PATH`. A container whose `forge run`
+was killed with SIGKILL leaves its overlay in `containers/`: the next `forge run` or `forge down` removes it, and
+on a cluster node its agent does.
 
 ## Develop
 
