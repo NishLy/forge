@@ -67,6 +67,7 @@ victim=$(pgrep -f "forge run --name api-1 " | head -1)
 kill -9 "$victim"
 check "no failed requests while a replica dies" [ "$(failed_requests 40)" = 0 ]
 check "crashed replica is restarted" bash -c "sleep 4; grep -q 'crashed' up.log && '$FORGE' ps | grep -c healthy | grep -q 3"
+check "killed replica's overlay is removed" test ! -e "${XDG_DATA_HOME:-$HOME/.local/share}/forge/containers/api-1-$victim"
 
 sed -i 's/GREETING = "hello"/GREETING = "hi"/' forge.toml
 bad=$(failed_requests 150)

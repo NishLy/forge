@@ -295,11 +295,7 @@ impl<'a> Dev<'a> {
             eprintln!("forge dev: {name} ignored SIGTERM, killing it");
             let _ = child.kill();
             let _ = child.wait();
-            // A SIGKILLed `forge run` can't remove its overlay; its files belong to subuids, hence `unshare`.
-            let scratch = crate::image::data_dir().join("containers").join(format!("{name}-{pid}"));
-            if scratch.exists() {
-                let _ = Command::new(crate::exe()).arg("unshare").arg("--").arg("rm").arg("-rf").arg(&scratch).status();
-            }
+            crate::image::list::sweep_containers(); // a SIGKILLed `forge run` can't remove its overlay
         }
         let _ = std::fs::remove_file(exec::pidfile(name));
         self.sync_net();
