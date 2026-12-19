@@ -44,6 +44,9 @@ in_() { local r=$1; shift; timeout 20 "$FORGE" exec -f forge.toml "$r" -- "$@"; 
 # ask REPLICA: who answers 30 connections to `api`, as "count name" lines.
 ask() { in_ "$1" sh -c 'for i in $(seq 30); do nc -w 2 api 7000 </dev/null; done' | sort | uniq -c; }
 spread() { local got; got=$(ask "$1"); echo "$got"; [ "$(awk '$1 == 10' <<< "$got" | wc -l)" = 3 ]; }
+# Any replica of any service turning healthy or going rewrites the rules, which restarts the round robin at
+# the first replica: a run of 30 that one lands in comes out 11/10/9. Measure until a run sees none.
+equal() { until_ 20 spread "$1"; }
 vip() { in_ web-1 awk "\$2 == \"$1\" { print \$1 }" /etc/hosts; }
 addr() { in_ "$1" ip -4 -o addr show eth0 | awk '{ print $4 }' | cut -d/ -f1; }
 controller() { grep -m1 '"controller"' "$state" | tr -dc 0-9; }
@@ -54,7 +57,7 @@ trap '"$FORGE" down >/dev/null 2>&1; rm -rf "$work"' EXIT
 
 "$FORGE" up -d || exit 1
 check "up" until_ 120 eval 'is api 3 && is web 1'
-check "30 connections reach 3 replicas equally" spread web-1
+check "30 connections reach 3 replicas equally" equal web-1
 check "a service that can't reach another still can't" bash -c "! timeout 20 '$FORGE' exec -f forge.toml other-1 -- nc -w 3 api 7000 </dev/null 2>/dev/null | grep -q api"
 # half-1 is "healthy" but doesn't listen: the published port must go on to half-2.
 published() { for _ in $(seq 10); do [ "$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18290; cat <&3')" = half-2 ] || return 1; done; }
@@ -76,7 +79,7 @@ sleep 2
 sed -i 's/^\[services.down\]/[services.another]/' forge.toml
 "$FORGE" scale api 3; check "scale up" until_ 20 is api 3
 check "the name keeps its address ($name)" [ "$(vip api)" = "$name" ]
-check "connections still reach all" spread web-1
+check "connections still reach all" equal web-1
 wait $open; check "a connection open through all this gets its answer" grep -q api-1 open
 
 echo
