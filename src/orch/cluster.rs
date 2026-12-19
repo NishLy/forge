@@ -41,7 +41,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 /// A node that hasn't answered for this long is lost.
@@ -207,7 +207,6 @@ struct Ctl {
     last_poll: Instant,
     /// Most nodes are silent.
     cut_off: bool,
-    mtime: Option<SystemTime>,
     order: Vec<String>,
     svcs: BTreeMap<String, Svc>,
     /// Start request (`name` empty) of every spec loaded; an aborted rollout starts the old one again.
@@ -267,6 +266,15 @@ fn read_state(project: &str) -> Option<State> {
     serde_json::from_slice(&fs::read(state_dir(project).join("state.json")).ok()?).ok()
 }
 
+/// Left by `forge apply`: the controller loads the services file again when it finds it.
+pub fn apply_marker(project: &str) -> PathBuf {
+    state_dir(project).join("apply")
+}
+
+pub fn running(project: &str) -> bool {
+    read_state(project).is_some_and(|st| alive(st.controller, "cluster"))
+}
+
 pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
     let (_, project) = project(file)?;
     if let Some(st) = read_state(&project)
@@ -296,7 +304,6 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
         nodes: addrs.into_iter().map(|to| Node { addr: to.addr, to, state: NodeState::New, silent: Duration::ZERO, info: None, trouble: String::new(), names: vec![] }).collect(),
         last_poll: now,
         cut_off: false,
-        mtime: None,
         order: vec![],
         svcs: BTreeMap::new(),
         specs: HashMap::new(),
@@ -304,12 +311,12 @@ pub fn up(file: &Path, nodes_file: &Path) -> Result<()> {
         next_id: 1,
         proxies: HashMap::new(),
     };
-    c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
+    let _ = fs::remove_file(apply_marker(&c.project)); // starting reads the file anyway
     c.load()?;
     println!("forge: project {} up on {} nodes; `forge cluster down` stops it, Ctrl-C only this controller", c.project, c.nodes.len());
     while !STOP.load(Ordering::Relaxed) {
         c.poll();
-        c.reload_if_changed();
+        c.reload_if_asked();
         c.reconcile();
         c.write_state();
         thread::sleep(Duration::from_secs(1));
@@ -397,12 +404,10 @@ impl Ctl {
         Ok(())
     }
 
-    fn reload_if_changed(&mut self) {
-        let m = fs::metadata(&self.file).and_then(|m| m.modified()).ok();
-        if m == self.mtime {
+    fn reload_if_asked(&mut self) {
+        if fs::remove_file(apply_marker(&self.project)).is_err() {
             return;
         }
-        self.mtime = m;
         match self.load() {
             Ok(()) => println!("forge: reloaded {}", self.file.display()),
             Err(e) => eprintln!("forge: {e:#}; keeping the previous config"),
@@ -814,7 +819,6 @@ mod tests {
             nodes: nodes.iter().map(node).collect(),
             last_poll: now,
             cut_off: false,
-            mtime: None,
             order: vec!["db".into()],
             svcs: [("db".to_string(), db)].into(),
             specs: HashMap::new(),

@@ -76,7 +76,7 @@ check "it doesn't get an address just freed ($got, not $freed)" [ -n "$got" -a "
 c=$(controller); kill -9 "$c"
 check "a new controller" until_ 20 replaced "$c"
 sleep 2
-sed -i 's/^\[services.down\]/[services.another]/' forge.toml
+sed -i 's/^\[services.down\]/[services.another]/' forge.toml; "$FORGE" apply > /dev/null
 "$FORGE" scale api 3; check "scale up" until_ 20 is api 3
 check "the name keeps its address ($name)" [ "$(vip api)" = "$name" ]
 check "connections still reach all" equal web-1

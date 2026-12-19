@@ -6,7 +6,7 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `image` | string | — | An OCI image reference, or a local rootfs directory. Set exactly one of `image` and `build`. If the image changes under its name, as with `forge pull`, `up` rolls it out the next time it reads the file. |
+| `image` | string | — | An OCI image reference, or a local rootfs directory. Set exactly one of `image` and `build`. If the image changes under its name, as with `forge pull`, `up` rolls it out the next time it loads the file: at `forge apply` or a fresh start. |
 | `build` | string | — | A directory built with `forge build`. A `Dockerfile` there gives the image to run; its `CMD`, `ENV`, `USER` etc. apply, with `cmd` and `env` here on top. Steps must produce `DIR/rootfs`; each container gets a copy of it as its root, so writes are gone when it ends (keep data in a volume). |
 | `cmd` | [string] | image CMD | Replaces the image's CMD. The ENTRYPOINT is kept. |
 | `ports` | [string] | [] | `[IP:]HOST_PORT:CONTAINER_PORT`, TCP, or UDP with `/udp` at the end (not in cluster mode). A bare host port listens on all interfaces. In `up`, the controller owns the host port and balances it over the healthy replicas. |
@@ -150,8 +150,8 @@ network's sockets. If the controller dies, the keeper starts another at once, th
 The new controller reads `state.json` and takes over the replicas, `forge scale` counts and DNS answers included. Connections
 through a published port or the egress relay that were open are cut; new ones wait for the new controller, which serves
 them with the healthy replicas it takes over before it builds or pulls anything. It
-also reads the services file: if that no longer loads, the replicas run on, but their ports answer again only once
-the file is fixed.
+also loads the services file as last applied, so an edit not yet applied stays out (but a build dir's changes are
+built). If that no longer loads, the replicas run on, but their ports answer again only once it is fixed and applied.
 
 If the keeper dies, the project runs on without one. If both die, the replicas run on without their ports until
 `forge up`, which stops them and starts new ones, or `forge down`. If the network's holder dies, all of it is started again.

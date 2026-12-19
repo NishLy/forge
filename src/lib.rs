@@ -223,6 +223,12 @@ enum Cmd {
         #[arg(value_name = "PROJECT/NAME")]
         volume: String,
     },
+    /// Have a running `forge up` or `forge cluster up` load forge.toml again and roll out what changed. Saving the file
+    /// changes nothing until then. Linux only.
+    Apply {
+        #[arg(short, long, default_value = "forge.toml")]
+        file: PathBuf,
+    },
     /// Set how many replicas of a service run until the project stops; 0 stops the service. Linux only.
     Scale {
         #[arg(short, long, default_value = "forge.toml")]
@@ -594,6 +600,8 @@ pub fn main() -> Result<()> {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
+        Cmd::Apply { file } => return orch::manage::apply(&file),
+        #[cfg(target_os = "linux")]
         Cmd::Scale { file, service, replicas } => return orch::manage::scale(&file, &service, replicas),
         #[cfg(target_os = "linux")]
         Cmd::Restart { file, replica } => return orch::manage::restart(&file, &replica),
@@ -627,7 +635,7 @@ pub fn main() -> Result<()> {
         }
         #[cfg(not(target_os = "linux"))]
         Cmd::Images | Cmd::Rmi { .. } | Cmd::Search { .. } | Cmd::Volumes | Cmd::VolumeRm { .. } | Cmd::Stats | Cmd::Files { .. }
-        | Cmd::Scale { .. } | Cmd::Restart { .. } | Cmd::Create { .. } | Cmd::Rm { .. }
+        | Cmd::Apply { .. } | Cmd::Scale { .. } | Cmd::Restart { .. } | Cmd::Create { .. } | Cmd::Rm { .. }
         | Cmd::Enable { .. } | Cmd::Disable { .. } | Cmd::Up { .. } | Cmd::Ps { .. } | Cmd::Logs { .. } | Cmd::Down { .. } => {
             // One text for all: the app polls two of these and shows an error again when it changes.
             bail!("this command is Linux only for now")

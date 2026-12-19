@@ -80,10 +80,12 @@ check "... and healthy" until_ 20 is web 2
 check "scale" until_ 20 is web 3
 c=$(field controller); kill -9 "$c"
 check "the scaled count stays" eval 'until_ 40 new_controller "$c"; sleep 2; is web 3'
-"$FORGE" scale web 2
+"$FORGE" scale web 2; until_ 20 eval '[ "$(pids | wc -w)" = 2 ]'
 
 before=$(pids); c=$(field controller); kill -9 "$c"; sed -i 's/interval_secs = 1 }/interval_secs = 1 }\nenv = { A = "b" }/' forge.toml
-check "an edit while the controller is dead rolls out" until_ 60 replaced "$before"
+check "a new controller keeps to the applied config" eval 'until_ 40 new_controller "$c"; sleep 3; [ "$(pids)" = "$before" ]'
+"$FORGE" apply > /dev/null
+check "... until forge apply" until_ 60 replaced "$before"
 
 c=$(field controller); kill -9 "$(holder)"
 check "the project recovers from a dead network" until_ 60 new_controller "$c"
@@ -152,8 +154,8 @@ check "a name without a project or volumes is free" eval 'b down > /dev/null'
 # A service without a health check, so a version that crashes after a second counts as healthy at first.
 roll="$work/${work##*.}-roll"; mkdir "$roll"; cd "$roll"
 state=$(dirname "$state")/$(basename "$roll")
-# Renamed into place: a controller that reads a half-written file may not look again.
-roll() { printf '[services.roll]\nimage = "alpine"\ncmd = [%s]\nreplicas = 2\n' "$1" > new; mv new forge.toml; }
+# Before `up` starts, apply finds nothing to ask.
+roll() { printf '[services.roll]\nimage = "alpine"\ncmd = [%s]\nreplicas = 2\n' "$1" > forge.toml; "$FORGE" apply > /dev/null 2>&1; }
 roll_pids() { "$FORGE" ps | awk '/^roll .* healthy/ { print $4 }'; }
 # How many healthy replicas run the command given.
 runs() { local p; for p in $(roll_pids); do tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -- "-- $1"; done | wc -l; }
@@ -215,18 +217,18 @@ check "... which it then runs" until_ 30 eval '"$FORGE" logs | grep -q "new cont
 # A reload that builds holds up nothing else.
 worker() { local p; for p in $("$FORGE" ps | awk '$1 == "worker" && / healthy/ { print $4 }'); do tr '\0' ' ' < /proc/$p/cmdline; echo; done | grep -c -- "-- sleep $1"; }
 printf 'FROM alpine\nRUN sleep 15 && echo %s-2\n' "$served" > img/Dockerfile
-sed -i 's/"infinity"/"9999"/' forge.toml
+sed -i 's/"infinity"/"9999"/' forge.toml; "$FORGE" apply > /dev/null
 sleep 2; p=$(pid_of api-1); kill -9 "$p"
 check "a replica that dies during a build is replaced" until_ 8 eval '[ -n "$(pid_of api-1)" ] && [ "$(pid_of api-1)" != '"$p"' ]'
-sed -i 's/"9999"/"9998"/' forge.toml
+sed -i 's/"9999"/"9998"/' forge.toml; "$FORGE" apply > /dev/null
 check "an edit during the build is loaded after it" until_ 60 eval '[ "$(worker 9998)" = 1 ]'
 printf 'FROM alpine\nRUN sleep 60 && echo %s-3\n' "$served" > img/Dockerfile
-touch forge.toml; sleep 2; start=$SECONDS
+"$FORGE" apply > /dev/null; sleep 2; start=$SECONDS
 "$FORGE" down > /dev/null
 check "down during a build is quick ($((SECONDS - start)) s)" [ $((SECONDS - start)) -le 15 ]
 check "... and ends the build" eval '! pgrep -f "build-service $served" > /dev/null'
 
-# An image that changes under its name rolls out when the file is next read, and only then.
+# An image that changes under its name rolls out when the file is next applied, and only then.
 pinned="$work/${work##*.}-pinned"; mkdir -p "$pinned/img"; cd "$pinned"
 state=$(dirname "$state")/$(basename "$pinned"); tag=forge-crash-pinned-$$; images=${state%/orch/*}/images
 image() { printf 'FROM alpine\nRUN echo %s > /v\n' "$1" > img/Dockerfile; "$FORGE" build -t "$tag-$1" img > /dev/null 2>&1; }
@@ -234,10 +236,10 @@ image 1; image 2; mv "$images/$tag-1" "$images/$tag"
 printf '[services.pin]\nimage = "%s"\ncmd = ["sleep", "infinity"]\n' "$tag" > forge.toml
 "$FORGE" up -d > /dev/null
 check "a service of a local image" until_ 20 eval '[ -n "$(pid_of pin-1)" ]'
-before=$(pid_of pin-1); sleep 1; touch forge.toml; sleep 3
+before=$(pid_of pin-1); sleep 1; "$FORGE" apply > /dev/null; sleep 3
 check "... that the same image keeps" [ "$(pid_of pin-1)" = "$before" ]
 # As a pull does, another image takes its name.
-mv "$images/$tag" "$images/$tag-1"; mv "$images/$tag-2" "$images/$tag"; touch forge.toml
+mv "$images/$tag" "$images/$tag-1"; mv "$images/$tag-2" "$images/$tag"; "$FORGE" apply > /dev/null
 check "... and a new one under its name replaces" until_ 30 eval '[ -z "$(pid_of pin-1)" ] && [ "$("$FORGE" exec -f forge.toml pin-2 -- cat /v 2>/dev/null)" = 2 ]'
 "$FORGE" down > /dev/null; "$FORGE" rmi "$tag" > /dev/null 2>&1; "$FORGE" rmi "$tag-1" > /dev/null 2>&1
 

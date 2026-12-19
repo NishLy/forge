@@ -4,7 +4,7 @@
 use super::autoscale::{self, Scaler};
 use super::health::{self, Probe};
 use super::detach::{self, follow, replica_log, tail};
-use super::manage::{read_scale, restart_marker, scale_file};
+use super::manage::{apply_marker, applied_file, read_scale, restart_marker, scale_file, write_whole};
 use super::plan::{self, Action, Health, Seen, Want};
 use super::check::Runs;
 use super::keep::Kept;
@@ -30,7 +30,7 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 /// Removed from the load balancer this long before SIGTERM, so in-flight requests finish.
@@ -187,7 +187,6 @@ struct Ctl {
     file: PathBuf,
     dir: PathBuf,
     project: String,
-    mtime: Option<SystemTime>,
     order: Vec<String>,
     svcs: BTreeMap<String, Svc>,
     replicas: Vec<Replica>,
@@ -211,8 +210,8 @@ struct Ctl {
     /// Network rules per service; applied live, so changing them doesn't restart replicas.
     policies: BTreeMap<String, Policy>,
     tx: Sender<Event>,
-    /// A `load` is under way.
-    loading: bool,
+    /// The text a `load` under way read, saved as the applied file once loaded.
+    loading: Option<String>,
 }
 
 pub fn up(file: &Path) -> Result<()> {
@@ -254,7 +253,6 @@ pub fn up(file: &Path) -> Result<()> {
         file: std::path::absolute(file)?,
         dir,
         project: project.clone(),
-        mtime: None,
         order: vec![],
         svcs: BTreeMap::new(),
         replicas: vec![],
@@ -274,9 +272,8 @@ pub fn up(file: &Path) -> Result<()> {
         kept,
         policies: BTreeMap::new(),
         tx,
-        loading: false,
+        loading: None,
     };
-    c.mtime = fs::metadata(&c.file).and_then(|m| m.modified()).ok();
     // The healthy replicas of a controller that died take connections while the services load, which may build.
     for r in old.iter().flat_map(|st| &st.replicas).filter(|r| r.health == "healthy" && alive(r.pid, &r.name)) {
         let Some(own) = &r.own else { continue };
@@ -284,7 +281,11 @@ pub fn up(file: &Path) -> Result<()> {
             c.publish(addr, udp).with_context(|| format!("publish {addr}"))?.lock().unwrap().push(SocketAddr::from(([127, 0, 0, 1], *port)));
         }
     }
-    c.load()?;
+    // One that takes over running replicas goes on with what was applied, unless `forge apply` asked for the file.
+    let asked = fs::remove_file(apply_marker(&project)).is_ok();
+    let applied = applied_file(&project);
+    let from = if old.is_some() && !asked && applied.exists() { applied } else { c.file.clone() };
+    c.load(&from)?;
     let (cfg, built) = loop {
         if let Ok(Event::Loaded(r)) = rx.recv() {
             break r?;
@@ -301,7 +302,7 @@ pub fn up(file: &Path) -> Result<()> {
         if c.kept.on() {
             let _ = detach::rotate(&log);
         }
-        c.reload_if_changed();
+        c.reload_if_asked();
         c.autoscale();
         c.reconcile();
         c.probe();
@@ -454,16 +455,17 @@ impl Ctl {
     }
 
     /// Read the file and build or pull its services, which may take long, beside the loop: `Event::Loaded` brings the result.
-    fn load(&mut self) -> Result<()> {
-        let cfg = Config::load(&self.file)?;
+    fn load(&mut self, from: &Path) -> Result<()> {
+        let text = fs::read_to_string(from).with_context(|| format!("read {}", from.display()))?;
+        let cfg = Config::parse(&text).with_context(|| format!("in {}", from.display()))?;
         let (dir, tx) = (self.dir.clone(), self.tx.clone());
-        self.loading = true;
+        self.loading = Some(text);
         thread::spawn(move || drop(tx.send(Event::Loaded(prepare(&dir, &cfg).map(|built| (cfg, built))))));
         Ok(())
     }
 
     fn loaded(&mut self, cfg: Config, mut built: Built) -> Result<()> {
-        self.loading = false;
+        let text = self.loading.take();
         let order: Vec<String> = cfg.start_order()?.into_iter().map(String::from).collect();
         let now = Instant::now();
         let mut svcs = BTreeMap::new();
@@ -516,6 +518,11 @@ impl Ctl {
             .collect();
         self.svcs = svcs;
         self.order = order;
+        if let Some(t) = text
+            && let Err(e) = write_whole(&applied_file(&self.project), t.as_bytes())
+        {
+            eprintln!("forge: {e:#}; a new controller would start from the config applied before");
+        }
         Ok(())
     }
 
@@ -564,14 +571,12 @@ impl Ctl {
         })
     }
 
-    fn reload_if_changed(&mut self) {
-        let m = fs::metadata(&self.file).and_then(|m| m.modified()).ok();
-        // A change during a load is loaded after it.
-        if m == self.mtime || self.loading {
+    fn reload_if_asked(&mut self) {
+        // One asked for during a load is done after it.
+        if self.loading.is_some() || fs::remove_file(apply_marker(&self.project)).is_err() {
             return;
         }
-        self.mtime = m;
-        if let Err(e) = self.load() {
+        if let Err(e) = self.load(&self.file.clone()) {
             eprintln!("forge: {e:#}; keeping the previous config");
         }
     }
@@ -602,7 +607,7 @@ impl Ctl {
             Event::Loaded(r) => match r.and_then(|(cfg, built)| self.loaded(cfg, built)) {
                 Ok(()) => println!("forge: reloaded {}", self.file.display()),
                 Err(e) => {
-                    self.loading = false;
+                    self.loading = None;
                     eprintln!("forge: {e:#}; keeping the previous config");
                 }
             },

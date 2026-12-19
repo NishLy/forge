@@ -37,6 +37,7 @@ If `forge_*` tools are available (`forge mcp`), use them instead of the shell:
 | `forge exec SVC -- cmd...` | Run a command inside a service started by `forge dev`. |
 | `forge exec -f FILE REPLICA -- cmd...` | The same in a replica started by `forge up`, e.g. `api-1`. |
 | `forge up [-f FILE] [-d]` | Run the services with replicas, health checks and rolling updates. Foreground until Ctrl-C or `forge down`; `-d` runs it in the background and returns once it has started (images pulled, services built), or fails with the end of the log. |
+| `forge apply [-f FILE]` | Have a running `up` or `cluster up` load the file again and roll out what changed. Saving the file alone changes nothing. |
 | `forge ps [-f FILE]` | Show the replicas of an `up` project, from any shell. |
 | `forge ps --json` | Every project's replicas as a JSON array (no `-f`). |
 | `forge enable [-f FILE]` | Start the project when the machine starts, with a systemd user service `forge-<project>`. `forge disable` undoes it. Neither starts or stops it now. |
@@ -97,18 +98,18 @@ from another shell, then `forge down`.
   check `retries` times in a row is replaced.
 - **Crash loops:** `forge ps` says why a service's replicas keep ending (exit status, last line of output) and calls it
   `crash loop` from the fifth failure in a row; `forge_up` returns then instead of waiting. forge keeps
-  retrying. Editing the service, or `forge scale` to 0 and back, starts it at once. A minute of healthy
+  retrying. Applying an edit to the service, or `forge scale` to 0 and back, starts it at once. A minute of healthy
   running clears the count.
 - **If the controller dies** under `up -d`, forge starts a new one, which takes over the running replicas. Open connections
   are cut; new ones wait for it. A foreground `forge up` has no such help: the next `up` stops what it left and starts anew.
 - **Checked before starting:** `up` refuses a command that isn't in the image and a volume that can't be
-  mounted. On a running project such an edit is logged and the old config stays.
-- **Rolling update:** edit and save forge.toml while `up` runs. It reloads the file, and each service
+  mounted. On a running project such an edit is logged when applied, and the old config stays.
+- **Rolling update:** edit forge.toml while `up` runs, then run `forge apply`. It reloads the file, and each service
   whose spec changed (image, cmd, env, ports, volumes, limits, build output) is replaced one replica at
   a time. An old replica stops only after its replacement has passed every check for `interval_secs` ×
   `retries` (15 seconds by default, at least 5), as long as its checks need to call it unhealthy. If a new
   replica crashes or never gets healthy before the last old one is gone, the update is aborted and forge goes on
-  with the old spec until the service changes in the file. `cluster up` does the same, but counts only the
+  with the old spec until an applied edit changes the service. `cluster up` does the same, but counts only the
   time, as its agents don't report a single failed check.
 - `up` builds `build` services when it starts and whenever forge.toml changes, but not when a source
   file changes. Use `dev` for that, or touch forge.toml.

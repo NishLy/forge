@@ -70,6 +70,9 @@ check "crashed replica is restarted" bash -c "sleep 4; grep -q 'crashed' up.log 
 check "killed replica's overlay is removed" test ! -e "${XDG_DATA_HOME:-$HOME/.local/share}/forge/containers/api-1-$victim"
 
 sed -i 's/GREETING = "hello"/GREETING = "hi"/' forge.toml
+sleep 2
+check "a saved edit waits for forge apply" bash -c "curl -fs '$URL' | grep -q 'hello v2'"
+"$FORGE" apply > /dev/null
 bad=$(failed_requests 150)
 check "rolling update: 0 failed requests (got $bad)" [ "$bad" = 0 ]
 check "update is live" wait_for "hi v2" 60

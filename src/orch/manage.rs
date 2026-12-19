@@ -1,4 +1,4 @@
-//! Changing a running project (scale, restart) and single-image projects made by `forge create`.
+//! Changing a running project (apply, scale, restart) and single-image projects made by `forge create`.
 
 use super::check::Runs;
 use super::{alive, named_volume, own_project, read_state, state_dir, wait_gone};
@@ -33,10 +33,47 @@ pub fn scale(file: &Path, service: &str, n: u32) -> Result<()> {
     let mut all = read_scale(&project);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     all.insert(service.into(), (n, now));
-    let path = scale_file(&project);
+    write_whole(&scale_file(&project), &serde_json::to_vec(&all)?)
+}
+
+/// Write by renaming into place, so a reader never sees half of it.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec(&all)?)?;
+    fs::write(&tmp, bytes)?;
     Ok(fs::rename(tmp, path)?)
+}
+
+/// Left by `forge apply`: the controller loads the services file again when it finds it.
+pub fn apply_marker(project: &str) -> PathBuf {
+    state_dir(project).join("apply")
+}
+
+/// The services file as the controller last loaded it. A controller that takes over running replicas loads this one,
+/// so an edit not yet applied stays out.
+pub fn applied_file(project: &str) -> PathBuf {
+    state_dir(project).join("applied.toml")
+}
+
+/// Have a running `forge up` or `forge cluster up` load the services file again and roll out what changed. They read it
+/// only then and when they start.
+pub fn apply(file: &Path) -> Result<()> {
+    Config::load(file)?.start_order()?; // what the controller would refuse, said here
+    let (_, project) = own_project(file)?;
+    let mut asked = false;
+    // A dead controller's keeper is about to start another, which looks for the marker.
+    if read_state(&project).is_some_and(|s| alive(s.controller, "up") || s.keeper.is_some_and(|k| alive(k, "up"))) {
+        fs::write(apply_marker(&project), "")?;
+        asked = true;
+    }
+    if super::cluster::running(&project) {
+        fs::write(super::cluster::apply_marker(&project), "")?;
+        asked = true;
+    }
+    if !asked {
+        bail!("project {project} is not running; `forge up` reads {} as it starts", file.display());
+    }
+    println!("forge: project {project} reads {} within a second and rolls out what changed", file.display());
+    Ok(())
 }
 
 /// Exists while a replica is being restarted on request, so the controller doesn't take its exit for a crash.

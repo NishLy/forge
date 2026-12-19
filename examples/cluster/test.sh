@@ -149,6 +149,7 @@ echo "== rolling update on a config edit"
 old=$(rows greet | awk '{print $7}' | head -1)
 load_start bad2 400
 sed -i 's/GREETING = "hello"/GREETING = "hi"/' forge.toml
+XDG_DATA_HOME=$work/ctl "$FORGE" apply > /dev/null
 check "update rolls out to all 3 replicas" wait_until 120 rolled "$old"
 wait "$load"; bad=$(cat bad2)
 check "rolling update: 0 failed requests (got $bad)" [ "$bad" = 0 ]
@@ -160,6 +161,7 @@ kept() { echo "$work/node${1: -1}/forge/volumes/$(basename "$work" | tr . _)/sto
 "$FORGE" unshare -- touch "$(kept "$node")" # the volume is its container user's
 old=$(rows store | awk '{print $7}')
 sed -i 's/^volumes = \["store:.*/&\nenv = { EDITED = "1" }/' forge.toml
+XDG_DATA_HOME=$work/ctl "$FORGE" apply > /dev/null
 edited() { healthy store 1 && [ "$(rows store | awk '{print $7}')" != "$old" ]; }
 check "store replaced" wait_until 60 edited
 check "on the same node, with its data" "$FORGE" unshare -- test -e "$(kept "$(rows store | awk '{print $1}')")"

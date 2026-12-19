@@ -149,7 +149,8 @@ would have done for a minute. `pressure` needs cgroup v2 delegation, as the limi
 | Command | What it does |
 |---|---|
 | `forge dev` | Runs every service in the foreground with merged logs. Saving a file rebuilds and restarts what depends on it. |
-| `forge up -d` | Runs the project in the background. Restarts crashed replicas, and rolls out changes when you save `forge.toml`. An old replica stops only once its replacement has passed its health checks for `interval_secs` × `retries` (at least 5 s); a change whose replicas crash or never get healthy is dropped, and the old one keeps running. |
+| `forge up -d` | Runs the project in the background and restarts crashed replicas. |
+| `forge apply` | Rolls out your edits to `forge.toml` in a running project; saving the file alone changes nothing. An old replica stops only once its replacement has passed its health checks for `interval_secs` × `retries` (at least 5 s); a change whose replicas crash or never get healthy is dropped, and the old one keeps running. A service you remove from the file stops; its named volumes stay. |
 | `forge enable` | Starts the project when the machine starts (Linux with systemd). `forge disable` undoes it. |
 | `forge ps`, `forge logs` | Show the replicas and the log of a project started with `up -d`. |
 | `forge exec -f forge.toml api-1 -- sh` | Opens a shell in a replica. For a `forge dev` service: `forge exec api -- sh`. |
@@ -194,7 +195,8 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 - **Several machines:** `forge agent` runs on each node and `forge cluster up` spreads the services over them,
   over TLS. Each agent prints its line for the nodes file, with the key that the controller knows it by.
   Replicas' ports are open on their node's loopback only: the controller reaches them through the agents.
-  A service with named volumes stays on the node that has them. See [examples/cluster](examples/cluster).
+  A service with named volumes stays on the node that has them. `forge apply` rolls out an edit, as with `up`.
+  See [examples/cluster](examples/cluster).
 - **Kubelet:** `forge cri` serves the Kubernetes CRI. Build with `--features cri`.
 - **Windows:** `forge.exe` is the command and the desktop app in one file. It runs Linux images and projects in
   WSL 2, or in a small VM of its own if you choose that, and Windows programs from a folder in an AppContainer. See
@@ -315,7 +317,7 @@ flowchart LR
   the same code (`linux::run`). The desktop app and the MCP server run forge commands too. So one code path starts
   every container, and each front end can do only what the command line can.
 - **Desired state.** `forge up` doesn't run steps one after another. Each pass compares `forge.toml` with what runs
-  and does the difference, so a crash, a saved file and a scale change all go through the same loop. The comparison
+  and does the difference, so a crash, `forge apply` and a scale change all go through the same loop. The comparison
   (`orch/plan.rs`) has no side effects, which keeps it unit-tested, and `forge cluster up` uses it unchanged.
 - **Cache by content.** A build step's key is a hash of everything it depends on, so the same step never runs twice, on
   this machine or on any machine that shares the cache.
@@ -343,8 +345,8 @@ flowchart LR
    them with a veth pair of its own, so every packet, replica to replica too, passes the holder's nftables rules
    (`internet`, `egress`). The controller answers the replicas' DNS and keeps their `/etc/hosts` up to date, so
    services reach each other by name (`orch/net.rs`).
-2. **Reconcile.** At least once a second, and whenever a file is saved, a replica exits or a probe is due,
-   `orch/plan.rs` compares the services file, the scale and autoscale with the live replicas. `orch/up.rs` starts,
+2. **Reconcile.** At least once a second, and whenever a replica exits or a probe is due, `orch/plan.rs`
+   compares the services file as last applied, the scale and autoscale with the live replicas. `orch/up.rs` starts,
    stops or replaces replicas to match.
 3. **Replicas.** Each replica is a `forge run` child that joins the network. Health probes run inside it, joining its
    namespaces (`orch/health.rs`).
@@ -353,8 +355,8 @@ flowchart LR
 5. **Other shells.** The controller keeps a state file in `orch/<project>/` in the data folder, which `ps` and
    `down` read.
 6. **Background.** With `up -d`, a keeper holds the listening sockets and starts a new controller if the old one dies
-   (`orch/keep.rs`). The new one takes over the running replicas, and new connections wait in the sockets' queues
-   meanwhile.
+   (`orch/keep.rs`). The new one takes over the running replicas with the config last applied, and new connections
+   wait in the sockets' queues meanwhile.
 
 `forge cluster up` runs the same loop, but places replicas on nodes and starts them through each node's
 `forge agent`, over TLS (`orch/cluster.rs`, `orch/link.rs`).
