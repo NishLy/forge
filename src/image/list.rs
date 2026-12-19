@@ -75,6 +75,28 @@ pub fn remove_trees(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Delete the overlays a SIGKILLed `forge run` left behind. Its container died with it (pdeathsig).
+pub fn sweep_containers() {
+    let dead = dead_containers(&data_dir().join("containers"));
+    if !dead.is_empty() {
+        if let Err(e) = remove_trees(&dead) {
+            eprintln!("forge: {e}");
+        }
+    }
+}
+
+/// `<dir>/<name>-<pid>` entries whose pid is gone. A pid some other process reuses keeps its entry: a leak beats
+/// deleting a live container's files. Anything else, such as `cri-<id>`, is never touched.
+fn dead_containers(dir: &Path) -> Vec<PathBuf> {
+    // Only a pid as `{}` prints it: a 32-digit CRI id with leading zeros can still parse as a u32.
+    let pid = |e: &fs::DirEntry| {
+        let s = e.file_name().to_str()?.rsplit_once('-')?.1.to_owned();
+        s.parse::<u32>().ok().filter(|p| p.to_string() == s)
+    };
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter(|e| pid(e).is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists())).map(|e| e.path()).collect()
+}
+
 /// Is this image the lowest layer of a live container's (or build step's) overlay?
 pub fn in_use(dir: &Path) -> bool {
     // mountinfo writes spaces as \040.
@@ -131,6 +153,18 @@ mod tests {
     fn tells_half_pulled_images_apart() {
         assert!(half_pulled("alpine.tmp522960"));
         assert!(!half_pulled("alpine") && !half_pulled("me_app_v1.tmp") && !half_pulled("app.tmpfs"));
+    }
+
+    #[test]
+    fn finds_only_dead_containers() {
+        let dir = std::env::temp_dir().join(format!("forge-sweep-test-{}", std::process::id()));
+        let me = std::process::id();
+        for n in [format!("api-1-{me}"), format!("forge-{}", u32::MAX), format!("cri-0000000000000000000000{}", u32::MAX), "loose".into()] {
+            fs::create_dir_all(dir.join(n)).unwrap();
+        }
+        assert_eq!(dead_containers(&dir), vec![dir.join(format!("forge-{}", u32::MAX))]);
+        assert!(dead_containers(&dir.join("missing")).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

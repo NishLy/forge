@@ -28,11 +28,14 @@ extern "C" fn forward(sig: libc::c_int) {
 
 pub fn run(spec: &RunSpec) -> Result<i32> {
     // Bind published ports while still in the host network namespace; the sockets stay there.
-    let listeners = spec
-        .ports
-        .iter()
-        .map(|(addr, ctr)| Ok((TcpListener::bind(addr).with_context(|| format!("publish {addr}"))?, *ctr)))
-        .collect::<Result<Vec<_>>>()?;
+    let (mut listeners, mut udp) = (vec![], vec![]);
+    for (addr, ctr, is_udp) in &spec.ports {
+        let what = || format!("publish {addr}{}", if *is_udp { "/udp" } else { "" });
+        match is_udp {
+            false => listeners.push((TcpListener::bind(addr).with_context(what)?, *ctr)),
+            true => udp.push((std::net::UdpSocket::bind(addr).with_context(what)?, *ctr)),
+        }
+    }
     if let Some(s) = &spec.scratch {
         for d in ["upper", "work", "merged"] {
             fs::create_dir_all(s.join(d))?;
@@ -57,7 +60,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
     // The first child of a process that unshared CLONE_NEWPID becomes PID 1 of the new namespace.
     let code = match unsafe { fork() }.context("fork")? {
         ForkResult::Child => {
-            drop(listeners); // the container can take over this process, and these are the host's
+            drop((listeners, udp)); // the container can take over this process, and these are the host's
             // Errors here can't propagate to the parent; print and exit like a failed exec.
             let err = child(spec).unwrap_err();
             eprintln!("forge: {err:#}");
@@ -72,27 +75,34 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
             // by a second child: it lands in the container's pid namespace and dies with it. Its root is the
             // host's, so it must not be dumpable: otherwise the container has our files in /proc/2/root.
             nix::sys::prctl::set_dumpable(false).context("hide the port forwarder")?;
-            if !listeners.is_empty()
+            if !spec.ports.is_empty()
                 && let ForkResult::Child = unsafe { fork() }.context("fork port forwarder")? {
                     for sig in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT] {
                         unsafe { signal(sig, SigHandler::SigDfl) }?; // CHILD's pid means nothing in here
                     }
                     crate::fwd::raise_nofile(); // the container's command was forked before
                     // We live in the container's netns now: dial its loopback.
-                    let ports = listeners
-                        .into_iter()
-                        .map(|(l, port)| (l, std::sync::Arc::new(move || vec![std::net::SocketAddr::from(([127u8, 0, 0, 1], port))]) as crate::fwd::Dial))
-                        .collect();
-                    if let Err(e) = crate::fwd::forward(ports) {
+                    let local = |port: u16| std::sync::Arc::new(move || vec![std::net::SocketAddr::from(([127u8, 0, 0, 1], port))]) as crate::fwd::Dial;
+                    let udp: Vec<_> = udp.into_iter().map(|(s, port)| (s, local(port))).collect();
+                    let tcp: Vec<_> = listeners.into_iter().map(|(l, port)| (l, local(port))).collect();
+                    let result = match (tcp.is_empty(), udp.is_empty()) {
+                        (true, _) => crate::fwd::forward_udp(udp),
+                        (false, true) => crate::fwd::forward(tcp),
+                        (false, false) => {
+                            std::thread::spawn(move || crate::fwd::forward_udp(udp).inspect_err(|e| eprintln!("forge: port forwarder: {e}")));
+                            crate::fwd::forward(tcp)
+                        }
+                    };
+                    if let Err(e) = result {
                         eprintln!("forge: port forwarder: {e}");
                     }
                     std::process::exit(0);
                 }
-            drop(listeners);
+            drop((listeners, udp));
             wait_for(child)
         }
     };
-    // shortcut: a SIGKILLed forge leaves its scratch dir behind; add a `forge prune` when that bites.
+    // A SIGKILLed forge can't get here; the next `forge run` or `forge down` sweeps its scratch dir.
     if let Some(s) = spec.scratch.as_ref().filter(|_| !spec.keep_scratch) {
         rm_rf(s);
     }

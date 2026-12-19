@@ -329,7 +329,14 @@ impl Ctl {
                     bail!("service {name}: volume {v:?}: cluster mode supports named volumes only (kept per node)");
                 }
             }
-            let publish: Vec<(SocketAddr, u16)> = s.ports.iter().map(|p| crate::parse_port(p)).collect::<Result<_>>().with_context(|| format!("service {name}"))?;
+            let mut publish: Vec<(SocketAddr, u16)> = vec![];
+            for p in &s.ports {
+                match crate::parse_port(p).with_context(|| format!("service {name}"))? {
+                    // shortcut: agents carry TCP connections only; give them datagrams too if a cluster needs UDP.
+                    (_, _, true) => bail!("service {name}: port {p:?}: cluster mode publishes TCP ports only"),
+                    (addr, ctr, false) => publish.push((addr, ctr)),
+                }
+            }
             for w in exposed(name, s) {
                 eprintln!("forge: {w}");
             }

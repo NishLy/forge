@@ -9,7 +9,7 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 | `image` | string | — | An OCI image reference, or a local rootfs directory. Set exactly one of `image` and `build`. If the image changes under its name, as with `forge pull`, `up` rolls it out the next time it reads the file. |
 | `build` | string | — | A directory built with `forge build`. A `Dockerfile` there gives the image to run; its `CMD`, `ENV`, `USER` etc. apply, with `cmd` and `env` here on top. Steps must produce `DIR/rootfs`; each container gets a copy of it as its root, so writes are gone when it ends (keep data in a volume). |
 | `cmd` | [string] | image CMD | Replaces the image's CMD. The ENTRYPOINT is kept. |
-| `ports` | [string] | [] | `[IP:]HOST_PORT:CONTAINER_PORT` (TCP). A bare host port listens on all interfaces. In `up`, the controller owns the host port and balances it over the healthy replicas. |
+| `ports` | [string] | [] | `[IP:]HOST_PORT:CONTAINER_PORT`, TCP, or UDP with `/udp` at the end (not in cluster mode). A bare host port listens on all interfaces. In `up`, the controller owns the host port and balances it over the healthy replicas. |
 | `volumes` | [string] | [] | `SRC:/ctr/path[:ro]`. If SRC has no `/` and isn't `.` or `..`, it is a named volume (letters, digits, `._-`). Otherwise it is a host path, relative to the forge.toml directory. |
 | `env` | {string = string} | {} | Environment variables, added to the image's. |
 | `depends_on` | [string] | [] | Services that must be healthy before this one starts. Cycles and unknown names are errors. |
@@ -123,7 +123,7 @@ URL or archive.
 | Path | Contents |
 |---|---|
 | `images/<name>/` | Pulled and built images: a rootfs, config.json, and the reference in `ref`. `<name>` is the reference, such as `alpine`; one with `/`, `:`, `@` or `_` also gets a hash. |
-| `containers/<name>-<pid>/` | The overlay of a running image container, removed when it exits. |
+| `containers/<name>-<pid>/` | The overlay of a running image container, removed when it exits. One whose `forge run` was SIGKILLed stays until the next `forge run` or `forge down`. |
 | `volumes/<project>/<name>/` | Named volumes. |
 | `orch/<project>/state.json` | The state of an `up` project, read by `ps`/`down`. `up.log` holds the log of a project started with `up -d` or `forge_up`, read by `logs`, and `logs/<replica>.log` each replica's own output (when `up` doesn't run in a terminal). A log that grows past 10 MB becomes `NAME.log.1`, in place of the one before. `scale.json` holds `forge scale` counts. `down` removes them all. |
 | `apps/<name>/forge.toml` | A project made by `forge create`; `forge rm` deletes it. |
@@ -161,8 +161,9 @@ If the keeper dies, the project runs on without one. If both die, the replicas r
 Every container command, `RUN` step, `forge exec` and health check runs under a seccomp filter. These fail with
 "Operation not permitted", for container root too: mounting, new or other namespaces (`unshare`, `setns`),
 kernel modules, BPF, `perf`, io_uring, userfaultfd, kernel keyrings, setting the clock, swap, reboot, AF_ALG
-and AF_VSOCK sockets, and typing into the terminal (`TIOCSTI`). `clone3`, every call of a 32-bit program
-and calls newer than Linux 7.0 fail with "Function not implemented". There is no switch to turn it off.
+and AF_VSOCK sockets, and typing into the terminal (`TIOCSTI`). `clone3`, every call of a 32-bit ARM program
+and calls newer than Linux 7.0 fail with "Function not implemented". 32-bit x86 programs are filtered like 64-bit
+ones, except that their sockets made through `socketcall` aren't checked for AF_ALG and AF_VSOCK. There is no switch to turn it off.
 
 So containers in a container don't work, and Chromium needs `--no-sandbox`, as it does in Docker.
 

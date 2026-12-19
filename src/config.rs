@@ -198,7 +198,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Config> {
         let cfg: Config = toml::from_str(text)?;
-        let mut published: Vec<(&str, std::net::SocketAddr)> = vec![];
+        let mut published: Vec<(&str, std::net::SocketAddr, bool)> = vec![];
         for (name, s) in &cfg.services {
             if s.image.is_some() == s.build.is_some() {
                 bail!("service {name}: set exactly one of `image` or `build`");
@@ -235,11 +235,11 @@ impl Config {
                 Egress::parse(e).with_context(|| format!("service {name}"))?;
             }
             for p in &s.ports {
-                let (addr, _) = crate::parse_port(p).with_context(|| format!("service {name}"))?;
-                if let Some((other, taken)) = published.iter().find(|(_, a)| same_port(a, &addr)) {
+                let (addr, _, udp) = crate::parse_port(p).with_context(|| format!("service {name}"))?;
+                if let Some((other, taken, _)) = published.iter().find(|(_, a, u)| same_port(a, &addr) && *u == udp) {
                     bail!("service {name}: port {addr} is already published by service {other} ({taken})");
                 }
-                published.push((name, addr));
+                published.push((name, addr, udp));
             }
         }
         cfg.start_order()?;
@@ -315,11 +315,11 @@ mod tests {
         assert!(err("[services.a]\nimage='x'\npids=0").contains("pids"));
         assert!(err("[services.a]\nimage='x'\ningress=['zz']").contains("unknown service"));
         let ports = |a: &str, b: &str| Config::parse(&format!("[services.a]\nimage='x'\nports=['{a}']\n[services.b]\nimage='x'\nports=['{b}']"));
-        for (a, b) in [("127.0.0.1:80:1", "127.0.0.1:80:2"), ("80:1", "127.0.0.1:80:1"), ("[::1]:80:1", "[::]:80:1"), ("127.0.0.1:80:1", "[::]:80:1")] {
+        for (a, b) in [("127.0.0.1:80:1", "127.0.0.1:80:2"), ("80:1", "127.0.0.1:80:1"), ("[::1]:80:1", "[::]:80:1"), ("127.0.0.1:80:1", "[::]:80:1"), ("53:53/udp", "53:5353/udp")] {
             let e = ports(a, b).unwrap_err().to_string();
             assert!(e.contains("already published by service a"), "{a} {b}: {e}");
         }
-        for (a, b) in [("127.0.0.1:80:1", "127.0.0.2:80:1"), ("80:1", "81:1"), ("80:1", "[::1]:80:1"), ("127.0.0.1:0:1", "127.0.0.1:0:1")] {
+        for (a, b) in [("127.0.0.1:80:1", "127.0.0.2:80:1"), ("80:1", "81:1"), ("80:1", "[::1]:80:1"), ("127.0.0.1:0:1", "127.0.0.1:0:1"), ("53:53", "53:53/udp")] {
             ports(a, b).unwrap();
         }
         assert!(Config::parse("[services.a]\nimage='x'\nports=['80:1', '80:2']").is_err());

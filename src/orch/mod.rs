@@ -390,6 +390,7 @@ pub fn down(file: &Path, volumes: bool) -> Result<()> {
     if volumes && vols.exists() {
         crate::image::list::remove_tree(&vols)?;
     }
+    crate::image::list::sweep_containers(); // replicas SIGKILLed before or by us
     println!("project {project}: down{}", if volumes { ", volumes deleted" } else { "" });
     Ok(())
 }

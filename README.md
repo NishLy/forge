@@ -203,12 +203,13 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 - **Isolation** comes from Linux namespaces, with container root mapped to your own user, and a seccomp filter
   that refuses [dangerous system calls](skills/forge/reference.md#system-call-filter). Root in a container has
   Docker's default capabilities, inside its namespace; `--cap-add` and `cap_add` add more. Don't rely on it to contain hostile code.
-- **32-bit programs** don't run in containers: the seccomp filter refuses their system calls.
+- **32-bit programs**: 32-bit x86 ones run on x86_64, and an image with no amd64 build is pulled as 386. 32-bit
+  ARM programs on arm64 don't run: the seccomp filter refuses their system calls.
 - **CPU and memory limits** apply in `forge up` only and need cgroup v2 delegation. Without it, forge warns and
   runs without limits. To get it: `systemd-run --user --scope -p Delegate=yes forge up`.
 - **Process limits**: 4096 per container by default (`--pids`, `pids`). `forge run` sets it without `--net`, `forge up`
   with cgroup v2 delegation of `pids`. Containers of `forge dev`, and of `up` without delegation, have none.
-- **Published ports** are TCP only.
+- **Published ports** are TCP, or UDP with `/udp` at the end (`-p 5353:53/udp`). In cluster mode, TCP only.
 
 Images, volumes and caches live in `~/.local/share/forge`, or `$XDG_DATA_HOME/forge` if that is set. Some
 files there belong to other user ids; delete them with `forge unshare -- rm -rf PATH`.

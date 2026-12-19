@@ -233,7 +233,7 @@ impl<'a> Dev<'a> {
     }
 
     /// Healthy = `health.cmd` passes inside the container; without one, the container is up and its first
-    /// published port answers.
+    /// published TCP port answers.
     fn wait_healthy(&mut self, name: &str) -> Result<()> {
         let svc = &self.cfg.services[name];
         let run_pid = self.running[name].id();
@@ -256,8 +256,7 @@ impl<'a> Dev<'a> {
             }
             bail!("{name}: health check {:?} failed {} times", h.cmd, h.retries);
         }
-        if let Some(p) = svc.ports.first() {
-            let (mut addr, _) = crate::parse_port(p)?;
+        if let Some((mut addr, ..)) = svc.ports.iter().map(|p| crate::parse_port(p)).collect::<Result<Vec<_>>>()?.into_iter().find(|p| !p.2) {
             if addr.ip().is_unspecified() {
                 addr.set_ip([127, 0, 0, 1].into());
             }
