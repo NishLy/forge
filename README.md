@@ -1,5 +1,3 @@
-<p align="center"><img src="ui/dist/logo.svg" width="112" alt=""></p>
-
 # forge
 
 > [!WARNING]

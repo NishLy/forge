@@ -36,7 +36,7 @@ const MAX_TEXT: u64 = 256 * 1024;
 #[cfg(windows)]
 static NOTICES: &str = include_str!("../windows/engine/notices.txt");
 
-/// The title bar in the logo's orange; it is GTK's, so the page's styles don't reach it.
+/// The title bar in forge's orange; it is GTK's, so the page's styles don't reach it.
 #[cfg(target_os = "linux")]
 const TITLE_BAR: &str = "
     .titlebar { background: #ff9a3c; border-color: #e07b1f; box-shadow: none; }

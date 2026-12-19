@@ -4,7 +4,7 @@
   --side: light-dark(#f1f2f4, #202225);
   --line: light-dark(#d5d8dd, #3a3d42);
   --muted: light-dark(#5b616b, #a2a8b3);
-  /* The logo's orange: --fill behind dark text, --accent where it is the text. */
+  /* Forge's orange: --fill behind dark text, --accent where it is the text. */
   --fill: #ff9a3c;
   --accent: light-dark(#b0440a, #ffab5c);
   --tint: light-dark(#fff3e8, #2e241b);
@@ -27,7 +27,6 @@
 [hidden] { display: none !important; }
 body { display: grid; grid-template: minmax(0, 1fr) / 184px minmax(0, 1fr); height: 100vh; }
 h1 { display: flex; align-items: center; gap: 9px; font-size: 16px; padding: 0 6px 12px; }
-h1 img { width: 28px; height: 28px; }
 h2 { font-size: 18px; overflow-wrap: anywhere; }
 h3 { font-size: 13px; font-weight: 600; color: var(--muted); }
 button, input, textarea { font: inherit; }
