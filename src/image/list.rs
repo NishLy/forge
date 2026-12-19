@@ -78,10 +78,10 @@ pub fn remove_trees(paths: &[PathBuf]) -> Result<()> {
 /// Delete the overlays a SIGKILLed `forge run` left behind. Its container died with it (pdeathsig).
 pub fn sweep_containers() {
     let dead = dead_containers(&data_dir().join("containers"));
-    if !dead.is_empty() {
-        if let Err(e) = remove_trees(&dead) {
-            eprintln!("forge: {e}");
-        }
+    if !dead.is_empty()
+        && let Err(e) = remove_trees(&dead)
+    {
+        eprintln!("forge: {e}");
     }
 }
 

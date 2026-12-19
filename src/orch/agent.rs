@@ -182,6 +182,7 @@ pub fn agent(listen: SocketAddr, token_file: &Path, insecure_http: bool, name: O
         thread::spawn(move || a.monitor(&p, &n));
     }
     drop(reps);
+    crate::image::list::sweep_containers(); // replicas SIGKILLed while no agent watched
     println!("forge agent {}: listening on {listen} ({} cpus, {} MiB)", a.name, a.cpus, a.memory_mb);
     println!("forge agent {}: for the nodes file: {{ addr = \"{}\", {} }}", a.name, listener.local_addr()?, if insecure_http { "insecure_http = true".into() } else { format!("key = \"{key_name}\"") });
     loop {
@@ -420,6 +421,7 @@ impl Agent {
                     }
                     thread::sleep(Duration::from_millis(250));
                 }
+                crate::image::list::sweep_containers(); // a SIGKILLed replica leaves its overlay
                 return;
             }
             if r.health == "stopping" || r.health == "unhealthy" || Instant::now() < next {

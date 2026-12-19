@@ -102,7 +102,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
             wait_for(child)
         }
     };
-    // A SIGKILLed forge can't get here; the next `forge run` or `forge down` sweeps its scratch dir.
+    // A SIGKILLed forge can't get here; the next `forge run`, `forge down` or `forge agent` sweeps its scratch dir.
     if let Some(s) = spec.scratch.as_ref().filter(|_| !spec.keep_scratch) {
         rm_rf(s);
     }
