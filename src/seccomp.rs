@@ -157,8 +157,12 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn int80(nr: u32, a: u32, b: u32) -> i32 {
         let ret: i32;
-        // ebx can't be named in Rust's asm: swap the first argument in and out of it.
-        unsafe { std::arch::asm!("xchg {a:e}, ebx", "int 0x80", "xchg {a:e}, ebx", a = inout(reg) a => _, inlateout("eax") nr as i32 => ret, in("ecx") b, in("edx") 0) };
+        // rbx can't be named in Rust's asm: swap the first argument in and out of it, all 64 bits, since writing ebx
+        // zeroes the top half the compiler keeps there. Kernels before 4.17 clobber r8-r11 on int 0x80.
+        unsafe {
+            std::arch::asm!("xchg {a}, rbx", "int 0x80", "xchg {a}, rbx", a = inout(reg) a as u64 => _, inlateout("eax") nr as i32 => ret,
+                in("ecx") b, in("edx") 0, out("r8") _, out("r9") _, out("r10") _, out("r11") _)
+        };
         ret
     }
 
