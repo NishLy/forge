@@ -31,7 +31,7 @@ pub struct Seen {
     pub service: String,
     pub hash: u64,
     pub health: Health,
-    /// Healthy for [`SETTLE`]: during a rollout, only then may it take over from an old replica.
+    /// Healthy for [`settle`]: during a rollout, only then may it take over from an old replica.
     pub settled: bool,
 }
 
@@ -103,6 +103,12 @@ pub const STABLE: Duration = Duration::from_secs(60);
 /// A new replica must stay healthy this long before a rollout retires an old one for it: without a health
 /// check, a command that crashes a second later is healthy at first too.
 pub const SETTLE: Duration = Duration::from_secs(5);
+
+/// How long a new replica must stay healthy to settle: as long as its checks take to call it unhealthy, so one that
+/// fails them right after its first good one never replaces an old replica, and at least [`SETTLE`].
+pub fn settle(interval: Duration, retries: u32) -> Duration {
+    SETTLE.max(interval * retries)
+}
 
 #[cfg(test)]
 mod tests {

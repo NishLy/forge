@@ -173,7 +173,10 @@ struct Svc {
     publish: Vec<(SocketAddr, u16)>,
     fails: u32,
     next_start: Instant,
-    aborted: Option<u64>,
+    /// The spec whose rollout was aborted, and the one that runs instead.
+    aborted: Option<(u64, u64)>,
+    /// A replica of this spec ended by itself since the last plan.
+    crashed: bool,
     /// What a replica with volumes waits for, as last printed.
     waiting: String,
 }
@@ -185,6 +188,8 @@ struct Replica {
     service: String,
     hash: u64,
     health: Health,
+    /// When this controller saw it become healthy.
+    healthy_at: Option<Instant>,
     /// (container port, host port on the node).
     published: Vec<(u16, u16)>,
     /// When this controller first saw it.
@@ -381,7 +386,8 @@ impl Ctl {
                 publish,
                 fails: same.map_or(0, |o| o.fails),
                 next_start: same.map_or(now, |o| o.next_start),
-                aborted: old.and_then(|o| o.aborted),
+                aborted: same.and_then(|o| o.aborted),
+                crashed: same.is_some_and(|o| o.crashed),
                 waiting: String::new(),
             };
             svcs.insert(name.clone(), svc);
@@ -441,6 +447,7 @@ impl Ctl {
                 match (r.stopping, svcs.get_mut(&r.service)) {
                     (Some(_), _) => println!("forge: {} stopped", r.name),
                     (None, Some(s)) => {
+                        s.crashed |= r.hash == s.hash;
                         s.fails += 1;
                         s.next_start = now + plan::backoff(s.fails);
                         println!("forge: {} on {addr} exited; restarting in {:?}", r.name, plan::backoff(s.fails));
@@ -459,13 +466,17 @@ impl Ctl {
                     if r.stopping.is_none() && r.health != health {
                         println!("forge: {} {}", r.name, a.health);
                         r.health = health;
+                        if health == Health::Healthy {
+                            r.healthy_at = Some(now);
+                        }
                     }
                     r.published = a.published;
                 } else if let Ok(hash) = u64::from_str_radix(&a.req.spec, 16) {
                     let stopping = (a.health == "stopping").then_some(now);
                     let old = if self.svcs.get(&a.req.service).is_some_and(|s| s.hash == hash) { "" } else { " (old spec)" };
                     println!("forge: adopted {} on {addr} (pid {}){old}", a.req.name, a.pid);
-                    self.replicas.push(Replica { id: self.next_id, node: i, name: a.req.name, service: a.req.service, hash, health, published: a.published, since: now, stopping, deleted: stopping.is_some() });
+                    let healthy_at = (health == Health::Healthy).then_some(now);
+                    self.replicas.push(Replica { id: self.next_id, node: i, name: a.req.name, service: a.req.service, hash, health, healthy_at, published: a.published, since: now, stopping, deleted: stopping.is_some() });
                     self.next_id += 1;
                 }
             }
@@ -493,7 +504,8 @@ impl Ctl {
     fn reconcile(&mut self) {
         let now = Instant::now();
         for (n, s) in &mut self.svcs {
-            let well = |r: &&Replica| r.service == *n && r.hash == s.hash && r.stopping.is_none() && r.health == Health::Healthy && now - r.since >= plan::STABLE;
+            let running = s.aborted.map_or(s.hash, |a| a.1);
+            let well = |r: &&Replica| r.service == *n && r.hash == running && r.stopping.is_none() && r.health == Health::Healthy && now - r.since >= plan::STABLE;
             if self.replicas.iter().filter(well).count() >= s.replicas as usize {
                 (s.fails, s.next_start) = (0, s.next_start.min(now));
             }
@@ -503,13 +515,26 @@ impl Ctl {
             .iter()
             .map(|n| {
                 let s = &self.svcs[n];
-                (n.clone(), Want { replicas: s.replicas, hash: s.hash, depends_on: s.depends_on.clone(), can_start: now >= s.next_start, aborted: s.aborted, good: None, crashed: false })
+                let (aborted, good) = s.aborted.unzip();
+                (n.clone(), Want { replicas: s.replicas, hash: s.hash, depends_on: s.depends_on.clone(), can_start: now >= s.next_start, aborted, good, crashed: s.crashed })
             })
             .collect();
-        let seen: Vec<Seen> =
-            self.replicas.iter().filter(|r| r.stopping.is_none()).map(|r| Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health, settled: true }).collect();
+        let seen: Vec<Seen> = self
+            .replicas
+            .iter()
+            .filter(|r| r.stopping.is_none())
+            .map(|r| {
+                // The agent doesn't say how many checks failed since, so only the time counts here.
+                let window = self.specs.get(&r.hash).map_or(plan::SETTLE, |q| plan::settle(Duration::from_secs(q.check.interval_secs), q.check.retries));
+                Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health, settled: r.healthy_at.is_some_and(|t| now - t >= window) }
+            })
+            .collect();
         // A node not heard from yet may run some of what would be started.
         let hold = self.cut_off || self.nodes.iter().any(|n| n.state == NodeState::New);
+        if !hold {
+            // This plan sees them; one that ends while the controller holds waits for the next.
+            self.svcs.values_mut().for_each(|s| s.crashed = false);
+        }
         for a in if hold { vec![] } else { plan::plan(&desired, &seen) } {
             if STOP.load(Ordering::Relaxed) {
                 return;
@@ -533,8 +558,11 @@ impl Ctl {
                     }
                 }
                 Action::Abort { service, hash } => {
-                    println!("forge: rollout of {service} aborted: the new spec never became healthy; keeping the old replicas");
-                    self.svcs.get_mut(&service).unwrap().aborted = Some(hash);
+                    println!("forge: rollout of {service} aborted: the new spec crashed or never became healthy; keeping the old one until the file changes");
+                    // The replica whose spec the planner goes on with.
+                    let old = self.replicas.iter().find(|r| r.service == service && r.hash != hash && r.stopping.is_none() && r.health != Health::Unhealthy).unwrap();
+                    let good = old.hash;
+                    self.svcs.get_mut(&service).unwrap().aborted = Some((hash, good));
                 }
             }
         }
@@ -640,7 +668,7 @@ impl Ctl {
             v.extend(vols.into_iter().map(|v| (v, a.started)));
         }
         self.nodes[i].names.push(req.name.clone());
-        self.replicas.push(Replica { id: self.next_id, node: i, name: req.name, service: service.into(), hash, health: Health::Starting, published: a.published, since: Instant::now(), stopping: None, deleted: false });
+        self.replicas.push(Replica { id: self.next_id, node: i, name: req.name, service: service.into(), hash, health: Health::Starting, healthy_at: None, published: a.published, since: Instant::now(), stopping: None, deleted: false });
         self.next_id += 1;
         Ok(())
     }
@@ -778,7 +806,7 @@ mod tests {
         let now = Instant::now();
         let at = |a: &&str| NodeAddr { addr: a.parse().unwrap(), key: None, insecure_http: true };
         let node = |a: &&str| Node { addr: at(a).addr, to: at(a), state: NodeState::Up, silent: Duration::ZERO, info: None, trouble: String::new(), names: vec![] };
-        let db = Svc { hash: 7, replicas: 1, depends_on: vec![], publish: vec![], fails: 6, next_start: now + Duration::from_secs(30), aborted: None, waiting: String::new() };
+        let db = Svc { hash: 7, replicas: 1, depends_on: vec![], publish: vec![], fails: 6, next_start: now + Duration::from_secs(30), aborted: None, crashed: false, waiting: String::new() };
         Ctl {
             file: PathBuf::new(),
             project: "p".into(),
@@ -790,10 +818,39 @@ mod tests {
             order: vec!["db".into()],
             svcs: [("db".to_string(), db)].into(),
             specs: HashMap::new(),
-            replicas: vec![Replica { id: 1, node: 0, name: "db-1".into(), service: "db".into(), hash: 7, health: Health::Healthy, published: vec![], since: now, stopping: None, deleted: false }],
+            replicas: vec![replica(1, 7, now)],
             next_id: 2,
             proxies: HashMap::new(),
         }
+    }
+
+    /// Replica `db-<id>` of spec `hash`, healthy since `at`.
+    fn replica(id: u64, hash: u64, at: Instant) -> Replica {
+        Replica { id, node: 0, name: format!("db-{id}"), service: "db".into(), hash, health: Health::Healthy, healthy_at: Some(at), published: vec![], since: at, stopping: None, deleted: false }
+    }
+
+    // The service's next start is 30s away in `ctl`, so these plans start nothing and need no agent.
+    #[test]
+    fn a_new_replica_settles_before_an_old_one_goes() {
+        let mut c = ctl(&["127.0.0.1:1"]);
+        c.svcs.get_mut("db").unwrap().hash = 9;
+        c.replicas.push(replica(2, 9, Instant::now()));
+        c.reconcile();
+        assert!(c.replicas[0].stopping.is_none(), "healthy, but not for long");
+        c.replicas[1].healthy_at = Instant::now().checked_sub(plan::SETTLE);
+        c.reconcile();
+        assert!(c.replicas[0].stopping.is_some() && c.replicas[1].stopping.is_none());
+    }
+
+    #[test]
+    fn a_crash_during_a_rollout_keeps_the_old_spec() {
+        let mut c = ctl(&["127.0.0.1:1"]);
+        let db = c.svcs.get_mut("db").unwrap();
+        // The file wants spec 9, and its replica has just ended.
+        (db.hash, db.crashed) = (9, true);
+        c.reconcile();
+        assert_eq!(c.svcs["db"].aborted, Some((9, 7)));
+        assert!(!c.svcs["db"].crashed && c.replicas[0].stopping.is_none());
     }
 
     #[test]
