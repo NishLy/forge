@@ -133,9 +133,10 @@ pub fn render(cfg: &Config, project: &str, ns: &str, images: &[String], service_
                 .ports
                 .iter()
                 .map(|p| {
-                    let (host, ctr) = crate::parse_port(p).with_context(|| format!("service {name}"))?;
-                    ctr_ports.push(json!({"port": ctr, "protocol": "TCP"}));
-                    Ok(json!({"name": format!("p{}", host.port()), "port": host.port(), "targetPort": ctr, "protocol": "TCP"}))
+                    let (host, ctr, udp) = crate::parse_port(p).with_context(|| format!("service {name}"))?;
+                    let protocol = if udp { "UDP" } else { "TCP" };
+                    ctr_ports.push(json!({"port": ctr, "protocol": protocol}));
+                    Ok(json!({"name": format!("p{}{}", host.port(), if udp { "u" } else { "" }), "port": host.port(), "targetPort": ctr, "protocol": protocol}))
                 })
                 .collect::<Result<_>>()?;
             let published = format!("{name}-published");

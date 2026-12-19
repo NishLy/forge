@@ -1,15 +1,15 @@
-//! TCP forwarding for published ports (`forge run -p` and `up`'s load balancer): a few threads,
+//! Forwarding for published ports (`forge run -p` and `up`'s load balancer). TCP: a few threads,
 //! each an epoll loop over its share of the connections, instead of two threads per connection. The
 //! listeners are in every loop's epoll with EPOLLEXCLUSIVE, so a new connection wakes one loop. Sockets are nonblocking; bytes
 //! one side can't take yet wait in a buffer of that connection (allocated only while something
-//! waits), and reading from the other side pauses until it drains.
+//! waits), and reading from the other side pauses until it drains. UDP: see `forward_udp`.
 
 use nix::errno::Errno;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrStorage, bind, connect, setsockopt, socket, sockopt};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,6 +252,105 @@ fn event_loop(listeners: Vec<(TcpListener, Dial)>, awaits: bool) -> io::Result<(
     }
 }
 
+/// How long a UDP client may be quiet before its socket towards the app goes; its next datagram gets a new one.
+const UDP_IDLE: Duration = Duration::from_secs(60);
+/// UDP clients at once per `forward_udp`; a datagram from one more is dropped.
+const UDP_CLIENTS: usize = 4096;
+
+/// (published socket, client), the client's own socket towards the app, and when it was last used.
+type UdpClient = ((usize, SocketAddr), UdpSocket, Instant);
+
+/// UDP for published ports, in one thread: each client gets a socket of its own towards the first address its `Dial`
+/// gives, so that the app's answers find their way back to it. A client whose app refused (the port is closed, or its
+/// replica gone) gets a new one with its next datagram, from the `Dial` again. Runs until an epoll error.
+pub fn forward_udp(socks: Vec<(UdpSocket, Dial)>) -> io::Result<()> {
+    let ep = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
+    for (i, (s, _)) in socks.iter().enumerate() {
+        s.set_nonblocking(true)?;
+        ep.add(s, EpollEvent::new(EpollFlags::EPOLLIN, LISTENER | i as u64))?;
+    }
+    // (published socket, client) -> slot in `out`.
+    let mut clients: HashMap<(usize, SocketAddr), usize> = HashMap::new();
+    let mut out: Vec<Option<UdpClient>> = vec![];
+    let mut free: Vec<usize> = vec![];
+    let mut buf = vec![0u8; 64 << 10];
+    let mut events = vec![EpollEvent::empty(); 256];
+    let mut swept = Instant::now();
+    loop {
+        let n = match ep.wait(&mut events, EpollTimeout::from(1000u16)) {
+            Ok(n) => n,
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for ev in &events[..n] {
+            let tok = ev.data();
+            if tok & LISTENER != 0 {
+                let i = (tok & !LISTENER) as usize;
+                while let Ok((len, from)) = socks[i].0.recv_from(&mut buf) {
+                    let id = match clients.get(&(i, from)) {
+                        Some(id) => *id,
+                        None if clients.len() >= UDP_CLIENTS => continue,
+                        None => {
+                            let Some(to) = socks[i].1().into_iter().next() else { continue };
+                            let any: SocketAddr = if to.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
+                            let Ok(s) = UdpSocket::bind(any).and_then(|s| s.connect(to).and(s.set_nonblocking(true)).map(|_| s)) else { continue };
+                            let id = free.pop().unwrap_or_else(|| {
+                                out.push(None);
+                                out.len() - 1
+                            });
+                            if ep.add(&s, EpollEvent::new(EpollFlags::EPOLLIN, id as u64)).is_err() {
+                                free.push(id);
+                                continue;
+                            }
+                            clients.insert((i, from), id);
+                            out[id] = Some(((i, from), s, Instant::now()));
+                            id
+                        }
+                    };
+                    let (_, s, used) = out[id].as_mut().unwrap();
+                    *used = Instant::now();
+                    // Refused: an earlier datagram found the port closed. This one is lost, as UDP may lose it.
+                    if s.send(&buf[..len]).is_err() {
+                        clients.remove(&(i, from));
+                        out[id] = None;
+                        free.push(id);
+                    }
+                }
+                continue;
+            }
+            let id = tok as usize;
+            // Closed by an earlier event of this batch.
+            let Some(((i, client), s, used)) = out.get_mut(id).and_then(Option::as_mut) else { continue };
+            let gone = loop {
+                match s.recv(&mut buf) {
+                    Ok(len) => {
+                        *used = Instant::now();
+                        let _ = socks[*i].0.send_to(&buf[..len], *client);
+                    }
+                    Err(e) => break e.kind() != ErrorKind::WouldBlock,
+                }
+            };
+            if gone {
+                clients.remove(&(*i, *client));
+                out[id] = None; // dropping the socket closes it and takes it out of epoll
+                free.push(id);
+            }
+        }
+        if swept.elapsed() >= Duration::from_secs(1) {
+            swept = Instant::now();
+            for (id, slot) in out.iter_mut().enumerate() {
+                if let Some((key, _, used)) = slot
+                    && used.elapsed() >= UDP_IDLE
+                {
+                    clients.remove(key);
+                    *slot = None;
+                    free.push(id);
+                }
+            }
+        }
+    }
+}
+
 /// Start a nonblocking connect to the first address that doesn't fail at once; the rest stay in `addrs`.
 fn dial(addrs: &mut Vec<SocketAddr>, as_balancer: bool) -> io::Result<TcpStream> {
     let mut last = io::Error::other("no replica takes connections now");
@@ -422,6 +521,45 @@ mod tests {
         let a = l.local_addr().unwrap();
         thread::spawn(move || forward(vec![(l, Arc::new(move || to.clone()))]));
         a
+    }
+
+    /// Each UDP client gets its own answers, through a socket of its own; one whose app went away is sent to the next.
+    #[test]
+    fn forwards_udp() {
+        let echo = || {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let a = s.local_addr().unwrap();
+            thread::spawn(move || {
+                let mut buf = [0u8; 100];
+                while let Ok((n, from)) = s.recv_from(&mut buf) {
+                    s.send_to(&[&buf[..n], from.port().to_string().as_bytes()].concat(), from).unwrap();
+                }
+            });
+            a
+        };
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again at once
+        let backends = Arc::new(Mutex::new(vec![dead, echo()]));
+        let pub_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let via = pub_sock.local_addr().unwrap();
+        let to = backends.clone();
+        thread::spawn(move || forward_udp(vec![(pub_sock, Arc::new(move || to.lock().unwrap().clone()))]));
+        let ask = |c: &UdpSocket, what: &[u8]| {
+            c.send_to(what, via).unwrap();
+            let mut buf = [0u8; 100];
+            c.recv(&mut buf).map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+        };
+        let client = || {
+            let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+            c.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            c
+        };
+        let (a, b) = (client(), client());
+        assert!(ask(&a, b"a").is_err()); // to the dead one: refused
+        backends.lock().unwrap().remove(0);
+        let (ra, rb) = (ask(&a, b"a").unwrap(), ask(&b, b"b").unwrap());
+        assert!(ra.starts_with('a') && rb.starts_with('b'));
+        assert_ne!(ra[1..], rb[1..], "both clients came from one port");
+        assert_eq!(ask(&a, b"a").unwrap(), ra, "a client keeps its port");
     }
 
     fn round_trip(via: SocketAddr, data: &[u8]) -> Vec<u8> {

@@ -50,7 +50,7 @@ static TOOLS: &[Tool] = &[
             "cmd": {"type": "array", "items": {"type": "string"}, "description": "Command and arguments; replaces the image's CMD (ENTRYPOINT is kept). Empty = image default."},
             "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment variables."},
             "volumes": {"type": "array", "items": {"type": "string"}, "description": "Bind mounts, /abs/host/path:/container/path[:ro]. The container can change the host files unless :ro. The host path must be below the server's working directory, unless the user started forge mcp with --allow-host-paths."},
-            "ports": {"type": "array", "items": {"type": "string"}, "description": "Published TCP ports, [ip:]host_port:container_port."},
+            "ports": {"type": "array", "items": {"type": "string"}, "description": "Published ports, [ip:]host_port:container_port, with /udp at the end for UDP."},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds before the container is killed (default 60)."}}}"#,
         call: run_tool,
     },

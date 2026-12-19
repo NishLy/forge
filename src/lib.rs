@@ -58,7 +58,7 @@ enum Cmd {
         /// On Linux, a HOST without a `/` is a named volume: created on first use, and kept for the next run with the same --name.
         #[arg(short, long = "volume")]
         volumes: Vec<String>,
-        /// Forward a host TCP port into the container: [IP:]HOST_PORT:CONTAINER_PORT. Linux only.
+        /// Forward a host port into the container: [IP:]HOST_PORT:CONTAINER_PORT, with `/udp` at the end for UDP. Linux only.
         #[arg(short, long = "publish")]
         publish: Vec<String>,
         /// Set an environment variable: KEY=VALUE, or KEY to take the value from forge's own environment.
@@ -240,7 +240,7 @@ enum Cmd {
     Create {
         name: String,
         image: String,
-        /// [IP:]HOST_PORT:CONTAINER_PORT
+        /// [IP:]HOST_PORT:CONTAINER_PORT[/udp]
         #[arg(short, long = "publish")]
         publish: Vec<String>,
         /// NAME:/path or /host/path:/path, optionally `:ro`.
@@ -402,7 +402,8 @@ pub struct RunSpec {
     /// Most processes of each user in the container; applies only to a container with a user namespace of its own (`net` None).
     pub pids: u64,
     pub volumes: Vec<Volume>,
-    pub ports: Vec<(SocketAddr, u16)>,
+    /// Published ports: host address, container port, UDP rather than TCP.
+    pub ports: Vec<(SocketAddr, u16, bool)>,
     /// Project network to join: the holder's pid and our address on it (None: share the holder's netns).
     pub net: Option<(u32, Option<std::net::Ipv4Addr>)>,
     /// Images run on a throwaway overlay here (upper/work/merged), so the cached image stays clean.
@@ -442,8 +443,15 @@ fn run_volume(name: &str, v: &str) -> Result<Volume> {
     parse_volume(v)
 }
 
-fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
-    let bad = || format!("port {s:?}: want [IP:]HOST_PORT:CONTAINER_PORT");
+/// A published port: host address, container port, and UDP (`/udp` at the end) rather than TCP.
+fn parse_port(s: &str) -> Result<(SocketAddr, u16, bool)> {
+    let bad = || format!("port {s:?}: want [IP:]HOST_PORT:CONTAINER_PORT[/udp]");
+    let (s, udp) = match s.rsplit_once('/') {
+        None => (s, false),
+        Some((p, "tcp")) => (p, false),
+        Some((p, "udp")) => (p, true),
+        Some(_) => bail!(bad()),
+    };
     let (host, ctr) = s.rsplit_once(':').with_context(bad)?;
     let ctr: u16 = ctr.parse().with_context(bad)?;
     // Like docker: a bare host port listens on all interfaces.
@@ -451,7 +459,7 @@ fn parse_port(s: &str) -> Result<(SocketAddr, u16)> {
         Ok(p) => ([0, 0, 0, 0], p).into(),
         Err(_) => host.parse().with_context(bad)?,
     };
-    Ok((host, ctr))
+    Ok((host, ctr, udp))
 }
 
 /// Where a parent `forge` puts the value of `-e KEY`. Not under KEY itself: a service's PATH or LD_PRELOAD is not for forge.
@@ -787,8 +795,10 @@ mod tests {
 
     #[test]
     fn parses_ports() {
-        assert_eq!(parse_port("8080:80").unwrap(), (([0, 0, 0, 0], 8080).into(), 80));
-        assert_eq!(parse_port("127.0.0.1:8080:80").unwrap(), (([127, 0, 0, 1], 8080).into(), 80));
+        assert_eq!(parse_port("8080:80").unwrap(), (([0, 0, 0, 0], 8080).into(), 80, false));
+        assert_eq!(parse_port("127.0.0.1:8080:80/tcp").unwrap(), (([127, 0, 0, 1], 8080).into(), 80, false));
+        assert_eq!(parse_port("5353:53/udp").unwrap(), (([0, 0, 0, 0], 5353).into(), 53, true));
+        assert!(parse_port("5353:53/sctp").is_err());
         assert!(parse_port("8080").is_err());
         assert!(parse_port("x:80").is_err());
     }
