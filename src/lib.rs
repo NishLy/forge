@@ -764,6 +764,8 @@ pub fn main() -> Result<()> {
             spec.user = img.user;
             let args = if spec.cmd.is_empty() { img.cmd } else { std::mem::take(&mut spec.cmd) };
             spec.cmd = img.entrypoint.into_iter().chain(args).collect();
+            // Replicas restart through here too, so a killed one's overlay goes at its restart.
+            image::list::sweep_containers();
             spec.scratch = Some(image::data_dir().join("containers").join(format!("{}-{}", spec.name, std::process::id())));
         }
         #[cfg(not(target_os = "linux"))]

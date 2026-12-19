@@ -102,7 +102,7 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
             wait_for(child)
         }
     };
-    // shortcut: a SIGKILLed forge leaves its scratch dir behind; add a `forge prune` when that bites.
+    // A SIGKILLed forge can't get here; the next `forge run` or `forge down` sweeps its scratch dir.
     if let Some(s) = spec.scratch.as_ref().filter(|_| !spec.keep_scratch) {
         rm_rf(s);
     }
