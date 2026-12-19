@@ -645,7 +645,12 @@ impl Ctl {
             .replicas
             .iter()
             .filter(|r| r.stopping.is_none())
-            .map(|r| Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health, settled: r.healthy_at.is_some_and(|t| now - t >= plan::SETTLE) })
+            .map(|r| {
+                let window = self.svcs.get(&r.service).map_or(plan::SETTLE, |s| plan::settle(s.health.1, s.health.2));
+                // A failed check since it turned healthy may be the first of those that make it unhealthy.
+                let settled = r.fails == 0 && r.healthy_at.is_some_and(|t| now - t >= window);
+                Seen { id: r.id, service: r.service.clone(), hash: r.hash, health: r.health, settled }
+            })
             .collect();
         self.svcs.values_mut().for_each(|s| s.crashed = false);
         for a in plan::plan(&desired, &seen) {
