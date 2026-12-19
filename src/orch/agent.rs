@@ -370,7 +370,7 @@ impl Agent {
             ports: r.ports.iter().map(|p| ((self.ip, 0).into(), *p)).collect(),
             cpu_quota: (r.cpus > 0.0).then_some((r.cpus * 100_000.0) as u64),
             memory_mb: (r.memory_mb > 0).then_some(r.memory_mb),
-            more: More { cap_add: r.cap_add.clone(), pids: r.pids },
+            more: More { cap_add: r.cap_add.clone(), pids: r.pids, udp: vec![] },
         };
         let cg = cgroup(self.cgroup.as_ref(), &mut self.cg_warned.lock().unwrap(), format!("forge-agent-{}-{}", r.project, r.name), &spec);
         let log = fs::File::create(self.dir.join("logs").join(format!("{}-{}.log", r.project, r.name))).map_err(|e| fail(e.into()))?;

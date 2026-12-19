@@ -80,13 +80,26 @@ pub(super) struct Spec {
 pub(super) struct More {
     pub(super) cap_add: Vec<String>,
     pub(super) pids: Option<u64>,
+    /// Published UDP ports, as `Spec::ports` has the TCP ones.
+    #[serde(default)]
+    pub(super) udp: Vec<(SocketAddr, u16)>,
 }
 
 impl Hash for More {
     fn hash<H: Hasher>(&self, h: &mut H) {
         if *self != More::default() {
             (&self.cap_add, self.pids).hash(h);
+            if !self.udp.is_empty() {
+                self.udp.hash(h);
+            }
         }
+    }
+}
+
+impl Spec {
+    /// Every published port: host address, container port, UDP. A replica's internal ports are in this order.
+    pub(super) fn published(&self) -> impl Iterator<Item = (SocketAddr, u16, bool)> + '_ {
+        self.ports.iter().map(|(a, c)| (*a, *c, false)).chain(self.more.udp.iter().map(|(a, c)| (*a, *c, true)))
     }
 }
 
@@ -187,7 +200,8 @@ struct Ctl {
     scalers: BTreeMap<String, Scaler>,
     /// When the autoscaled replicas were last looked at, and the CPU time (µs) that each had used, by id.
     cpu: (Instant, HashMap<u64, u64>),
-    proxies: HashMap<SocketAddr, Backends>,
+    /// By published address and whether it is UDP.
+    proxies: HashMap<(SocketAddr, bool), Backends>,
     /// cgroup v2 directory replica groups are created in, and the controllers it delegates.
     cgroup: Option<(PathBuf, String)>,
     cg_warned: HashSet<&'static str>,
@@ -266,8 +280,8 @@ pub fn up(file: &Path) -> Result<()> {
     // The healthy replicas of a controller that died take connections while the services load, which may build.
     for r in old.iter().flat_map(|st| &st.replicas).filter(|r| r.health == "healthy" && alive(r.pid, &r.name)) {
         let Some(own) = &r.own else { continue };
-        for ((addr, _), port) in own.spec.ports.iter().zip(&own.ports) {
-            c.publish(*addr).with_context(|| format!("publish {addr}"))?.lock().unwrap().push(SocketAddr::from(([127, 0, 0, 1], *port)));
+        for ((addr, _, udp), port) in own.spec.published().zip(&own.ports) {
+            c.publish(addr, udp).with_context(|| format!("publish {addr}"))?.lock().unwrap().push(SocketAddr::from(([127, 0, 0, 1], *port)));
         }
     }
     c.load()?;
@@ -458,8 +472,8 @@ impl Ctl {
                 bail!("stopped");
             }
             let spec = self.spec(name, s, built.remove(name).context("not loaded")?)?;
-            for (addr, _) in &spec.ports {
-                self.publish(*addr).with_context(|| format!("service {name}: publish {addr}"))?;
+            for (addr, _, udp) in spec.published() {
+                self.publish(addr, udp).with_context(|| format!("service {name}: publish {addr}"))?;
             }
             let runs = Runs::new(&self.dir, &spec.target, &spec.cmd, spec.env.clone()).with_context(|| format!("service {name}"))?;
             runs.check(&self.dir, &s.volumes).with_context(|| format!("service {name}"))?;
@@ -506,25 +520,36 @@ impl Ctl {
     }
 
     /// The load balancer's list for a published address, which it listens on from now on.
-    fn publish(&mut self, addr: SocketAddr) -> Result<Backends> {
-        if let Some(b) = self.proxies.get(&addr) {
+    fn publish(&mut self, addr: SocketAddr, udp: bool) -> Result<Backends> {
+        if let Some(b) = self.proxies.get(&(addr, udp)) {
             return Ok(b.clone());
         }
         // shortcut: a listener stays bound until `up` exits even if its port leaves the file; rebind on reload if that matters.
-        let l = match self.kept.get(&addr.to_string()) {
-            Some(l) => l.into(),
-            None => TcpListener::bind(addr)?,
-        };
-        self.kept.send(&addr.to_string(), Some(&l));
+        let key = if udp { format!("{addr}/udp") } else { addr.to_string() };
         let b = Backends::default();
-        self.proxies.insert(addr, b.clone());
         let to = b.clone();
-        thread::spawn(move || proxy(l, to, crate::fwd::balance));
+        if udp {
+            let s = match self.kept.get(&key) {
+                Some(s) => s.into(),
+                None => std::net::UdpSocket::bind(addr)?,
+            };
+            self.kept.send(&key, Some(&s));
+            thread::spawn(move || crate::fwd::forward_udp(vec![(s, round_robin(to))]).inspect_err(|e| eprintln!("forge: load balancer {e}")));
+        } else {
+            let l = match self.kept.get(&key) {
+                Some(l) => l.into(),
+                None => TcpListener::bind(addr)?,
+            };
+            self.kept.send(&key, Some(&l));
+            thread::spawn(move || proxy(l, to, crate::fwd::balance));
+        }
+        self.proxies.insert((addr, udp), b.clone());
         Ok(b)
     }
 
     fn spec(&self, name: &str, s: &Service, (target, build, image): (String, Option<String>, Option<String>)) -> Result<Spec> {
         let volumes = s.volumes.iter().map(|v| volume_arg(&self.project, v)).collect::<Result<Vec<_>>>()?;
+        let ports = s.ports.iter().map(|p| crate::parse_port(p)).collect::<Result<Vec<_>>>().with_context(|| format!("service {name}"))?;
         Ok(Spec {
             target,
             build,
@@ -532,10 +557,10 @@ impl Ctl {
             cmd: s.cmd.clone(),
             env: s.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             volumes,
-            ports: s.ports.iter().map(|p| crate::parse_port(p)).collect::<Result<_>>().with_context(|| format!("service {name}"))?,
+            ports: ports.iter().filter(|p| !p.2).map(|(a, c, _)| (*a, *c)).collect(),
             cpu_quota: s.cpus.map(|c| (c * 100_000.0) as u64),
             memory_mb: s.memory_mb,
-            more: More { cap_add: s.cap_add.clone(), pids: s.pids },
+            more: More { cap_add: s.cap_add.clone(), pids: s.pids, udp: ports.iter().filter(|p| p.2).map(|(a, c, _)| (*a, *c)).collect() },
         })
     }
 
@@ -682,9 +707,9 @@ impl Ctl {
         }
         self.dead_cgroups.retain(|p| fs::remove_dir(p).is_err());
         // Only healthy replicas that aren't stopping take connections.
-        for (addr, b) in &self.proxies {
+        for (&(addr, udp), b) in &self.proxies {
             let live = self.replicas.iter().filter(|r| r.health == Health::Healthy && r.stopping.is_none());
-            let ports = live.flat_map(|r| r.spec.ports.iter().zip(&r.ports).filter(|((h, _), _)| h == addr).map(|(_, p)| SocketAddr::from(([127, 0, 0, 1], *p))));
+            let ports = live.flat_map(|r| r.spec.published().zip(&r.ports).filter(|((h, _, u), _)| (*h, *u) == (addr, udp)).map(|(_, p)| SocketAddr::from(([127, 0, 0, 1], *p))));
             *b.lock().unwrap() = ports.collect();
         }
         // A service's name on the network points only at replicas taking traffic.
@@ -704,7 +729,8 @@ impl Ctl {
         let spec = if hash == svc.hash { svc.spec.clone() } else { Rc::new(svc.aborted.as_ref().context("old spec gone")?.good.1.clone()) };
         let name = (1..).map(|i| format!("{service}-{i}")).find(|n| !self.replicas.iter().any(|r| r.name == *n)).unwrap();
         // shortcut: the port is free when we look but another process could take it before the replica binds; a failed bind just crashes and retries.
-        let ports = spec.ports.iter().map(|_| Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())).collect::<Result<Vec<u16>>>()?;
+        let free = |udp: bool| Ok(if udp { std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()? } else { TcpListener::bind("127.0.0.1:0")?.local_addr()? }.port());
+        let ports = spec.published().map(|(_, _, udp)| free(udp)).collect::<Result<Vec<u16>>>()?;
 
         // Replicas keep their address until they exit, so one that none of them has never collides.
         let free = |n: &u32| !self.replicas.iter().any(|r| u32::from(r.addr) & 0xffff == n + 2);
@@ -797,7 +823,7 @@ impl Ctl {
                     pid: r.pid,
                     spec: format!("{:016x}", r.hash),
                     health: if r.stopping.is_some() { "stopping".into() } else { format!("{:?}", r.health).to_lowercase() },
-                    ports: r.spec.ports.iter().zip(&r.ports).map(|((h, c), p)| format!("{h}->127.0.0.1:{p}->{c}")).collect(),
+                    ports: r.spec.published().zip(&r.ports).map(|((h, c, udp), p)| format!("{h}->127.0.0.1:{p}->{c}{}", if udp { "/udp" } else { "" })).collect(),
                     cgroup: r.cgroup.clone(),
                     own: Some(Own { spec: (*r.spec).clone(), ports: r.ports.clone(), addr: r.addr, resolved: self.net.resolved(r.addr) }),
                 })
@@ -954,8 +980,8 @@ pub(super) fn run_command(exe: &Path, spec: &Spec, name: &str, net: Vec<String>,
     }
     cmd.args(spec.more.cap_add.iter().map(|c| format!("--cap-add={c}")));
     crate::pass_env(&mut cmd, spec.env.iter().filter_map(|e| e.split_once('=')));
-    for ((_, ctr), p) in spec.ports.iter().zip(publish.1) {
-        cmd.args(["-p", &format!("{}:{p}:{ctr}", publish.0)]);
+    for ((_, ctr, udp), p) in spec.published().zip(publish.1) {
+        cmd.args(["-p", &format!("{}:{p}:{ctr}{}", publish.0, if udp { "/udp" } else { "" })]);
     }
     cmd.arg(&spec.target).arg("--").args(&spec.cmd);
     cmd.stdin(Stdio::null()).process_group(0);
@@ -1034,15 +1060,19 @@ pub(super) fn cgroup_parent() -> Option<(PathBuf, String)> {
 /// Round-robin each connection to a healthy replica, skipping any that refuse (one that just died).
 /// `run` is `fwd::forward`, or `balance` for replicas on this machine.
 pub(super) fn proxy(listener: TcpListener, backends: Backends, run: fn(Vec<(TcpListener, crate::fwd::Dial)>) -> io::Result<()>) {
+    if let Err(e) = run(vec![(listener, round_robin(backends))]) {
+        eprintln!("forge: load balancer {e}");
+    }
+}
+
+/// Every backend, starting from the next one each time.
+fn round_robin(backends: Backends) -> crate::fwd::Dial {
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let dial = Arc::new(move || {
+    Arc::new(move || {
         let list = backends.lock().unwrap();
         let n = next.fetch_add(1, Ordering::Relaxed);
         (0..list.len()).map(|i| list[(n + i) % list.len()]).collect()
-    });
-    if let Err(e) = run(vec![(listener, dial)]) {
-        eprintln!("forge: load balancer {e}");
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1060,10 +1090,15 @@ mod tests {
         };
         let old = hash(&|h| (&spec.target, &spec.build, &spec.image, &spec.cmd, &spec.env, &spec.volumes, &spec.ports, &spec.cpu_quota, &spec.memory_mb).hash(h));
         assert_eq!(hash(&|h| spec.hash(h)), old);
-        let more = Spec { more: More { cap_add: vec!["NET_ADMIN".into()], pids: None }, ..spec.clone() };
+        let more = Spec { more: More { cap_add: vec!["NET_ADMIN".into()], ..More::default() }, ..spec.clone() };
         assert_ne!(hash(&|h| more.hash(h)), old);
-        let more = Spec { more: More { cap_add: vec![], pids: Some(10) }, ..spec.clone() };
+        let more = Spec { more: More { pids: Some(10), ..More::default() }, ..spec.clone() };
         assert_ne!(hash(&|h| more.hash(h)), old);
+        let more = Spec { more: More { udp: vec![(([0, 0, 0, 0], 53).into(), 53)], ..More::default() }, ..spec.clone() };
+        assert_ne!(hash(&|h| more.hash(h)), old);
+        // A service with `cap_add` keeps the hash it had before `udp` came.
+        let cap = More { cap_add: vec!["NET_ADMIN".into()], ..More::default() };
+        assert_eq!(hash(&|h| cap.hash(h)), hash(&|h| (&cap.cap_add, cap.pids).hash(h)));
     }
 
     #[test]

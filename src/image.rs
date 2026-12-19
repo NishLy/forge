@@ -322,9 +322,10 @@ fn pull(reference: &str, tmp: &Path, owners: bool) -> Result<()> {
     let mut manifest = reg.json(&format!("manifests/{tag}"), MANIFEST_TYPES, pinned)?;
     if let Some(list) = manifest["manifests"].as_array() {
         let arch = oci_arch();
-        let entry = list
+        // A 32-bit x86 image runs here too, when there is no other.
+        let entry = [arch, if arch == "amd64" { "386" } else { arch }]
             .iter()
-            .find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch)
+            .find_map(|a| list.iter().find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == *a))
             .with_context(|| format!("no linux/{arch} image in {reference}"))?;
         let digest = entry["digest"].as_str().context("index entry without digest")?;
         manifest = reg.json(&format!("manifests/{digest}"), MANIFEST_TYPES, Some(digest))?;

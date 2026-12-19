@@ -35,6 +35,17 @@ const ARCH: u32 = 0xc000_00b7;
 #[cfg(target_arch = "riscv64")]
 const ARCH: u32 = 0xc000_00f3;
 
+/// 32-bit x86 programs (AUDIT_ARCH_I386) number their calls otherwise; these are its numbers for those in `DENIED` before
+/// 424, from acct to iopl in that order (it has no kexec_file_load), then for its own old ways to unmount and set the
+/// clock (umount, stime, clock_settime64, clock_adjtime64).
+// shortcut: 32-bit ARM programs on arm64 still get ENOSYS for every call; give them a list like this one, and let their
+// private calls (0xf0000 on, such as set_tls) through, if someone needs them.
+#[cfg(target_arch = "x86_64")]
+const I386: (u32, &[u32]) = (
+    0x4000_0003,
+    &[51, 286, 357, 343, 264, 129, 350, 128, 283, 288, 21, 342, 336, 217, 131, 88, 287, 346, 79, 115, 87, 52, 310, 374, 101, 110, 22, 25, 404, 405],
+);
+
 /// Every CLONE_NEW* flag that clone() takes.
 const NAMESPACES: u32 = (libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET) as u32;
 const TIOCLINUX: u32 = 0x541c;
@@ -46,28 +57,64 @@ const ARG0: u32 = 16;
 const ARG1: u32 = 24;
 
 static FILTER: LazyLock<Vec<sock_filter>> = LazyLock::new(|| {
-    let op = |code: u32, k: u32, jt: u8, jf: u8| sock_filter { code: code as u16, jt, jf, k };
-    let load = |at| op(BPF_LD | BPF_W | BPF_ABS, at, 0, 0);
-    let ret = |action| op(BPF_RET | BPF_K, action, 0, 0);
-    let is = |test, k, jt, jf| op(BPF_JMP | test | BPF_K, k, jt, jf);
-    let allow = || ret(libc::SECCOMP_RET_ALLOW);
-    let deny = || ret(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32);
-    let missing = || ret(libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32);
+    // Another architecture numbers its calls differently, which would dodge the list: each gets a list of its own.
+    let native = rules(DENIED.iter().map(|nr| *nr as u32), [libc::SYS_clone, libc::SYS_ioctl, libc::SYS_socket].map(|nr| nr as u32));
+    let mut f = vec![load(ARCH_AT), is(BPF_JEQ, ARCH, 0, len(&native))];
+    f.extend(native);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Calls since 424 are numbered alike: those of `DENIED` are refused by number for both.
+        let i386 = rules(I386.1.iter().copied().chain(DENIED.iter().map(|nr| *nr as u32).filter(|nr| *nr >= 424)), [120, 54, 359]); // clone, ioctl, socket
+        f.push(is(BPF_JEQ, I386.0, 0, len(&i386)));
+        f.extend(i386);
+    }
+    f.push(missing());
+    f
+});
 
-    // Another architecture (32-bit programs) numbers its calls differently, which would dodge the list.
-    let mut f = vec![load(ARCH_AT), is(BPF_JEQ, ARCH, 1, 0), missing(), load(NR)];
+fn op(code: u32, k: u32, jt: u8, jf: u8) -> sock_filter {
+    sock_filter { code: code as u16, jt, jf, k }
+}
+fn load(at: u32) -> sock_filter {
+    op(BPF_LD | BPF_W | BPF_ABS, at, 0, 0)
+}
+fn ret(action: u32) -> sock_filter {
+    op(BPF_RET | BPF_K, action, 0, 0)
+}
+fn is(test: u32, k: u32, jt: u8, jf: u8) -> sock_filter {
+    op(BPF_JMP | test | BPF_K, k, jt, jf)
+}
+fn allow() -> sock_filter {
+    ret(libc::SECCOMP_RET_ALLOW)
+}
+fn deny() -> sock_filter {
+    ret(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32)
+}
+fn missing() -> sock_filter {
+    ret(libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32)
+}
+/// How far a jump over these goes.
+fn len(f: &[sock_filter]) -> u8 {
+    f.len().try_into().expect("a filter block too long to jump over")
+}
+
+/// One architecture's rules: refuse `denied`, look into the arguments of its `[clone, ioctl, socket]`, allow the rest.
+fn rules(denied: impl Iterator<Item = u32>, [clone, ioctl, socket]: [u32; 3]) -> Vec<sock_filter> {
+    let mut f = vec![load(NR)];
     f.extend([is(BPF_JGE, NEWEST + 1, 0, 1), missing()]); // x86_64's x32 calls too: they start at 0x4000_0000
-    for nr in DENIED {
-        f.extend([is(BPF_JEQ, *nr as u32, 0, 1), deny()]);
+    for nr in denied {
+        f.extend([is(BPF_JEQ, nr, 0, 1), deny()]);
     }
     // clone3's flags are behind a pointer; without it, libc falls back to clone.
     f.extend([is(BPF_JEQ, libc::SYS_clone3 as u32, 0, 1), missing()]);
-    f.extend([is(BPF_JEQ, libc::SYS_clone as u32, 0, 4), load(ARG0), is(BPF_JSET, NAMESPACES, 0, 1), deny(), allow()]);
-    f.extend([is(BPF_JEQ, libc::SYS_ioctl as u32, 0, 5), load(ARG1), is(BPF_JEQ, libc::TIOCSTI as u32, 1, 0), is(BPF_JEQ, TIOCLINUX, 0, 1), deny(), allow()]);
-    f.extend([is(BPF_JEQ, libc::SYS_socket as u32, 0, 5), load(ARG0), is(BPF_JEQ, libc::AF_ALG as u32, 1, 0), is(BPF_JEQ, libc::AF_VSOCK as u32, 0, 1), deny(), allow()]);
+    f.extend([is(BPF_JEQ, clone, 0, 4), load(ARG0), is(BPF_JSET, NAMESPACES, 0, 1), deny(), allow()]);
+    f.extend([is(BPF_JEQ, ioctl, 0, 5), load(ARG1), is(BPF_JEQ, libc::TIOCSTI as u32, 1, 0), is(BPF_JEQ, TIOCLINUX, 0, 1), deny(), allow()]);
+    // shortcut: 32-bit x86 programs make sockets through socketcall too, whose arguments are behind a pointer, so AF_ALG and
+    // AF_VSOCK pass that way (as in Docker); refusing it would leave glibc's without sockets.
+    f.extend([is(BPF_JEQ, socket, 0, 5), load(ARG0), is(BPF_JEQ, libc::AF_ALG as u32, 1, 0), is(BPF_JEQ, libc::AF_VSOCK as u32, 0, 1), deny(), allow()]);
     f.push(allow());
     f
-});
+}
 
 /// Build the filter now, so `install` only makes system calls (after a fork in a multithreaded process).
 pub fn prepare() {
@@ -100,6 +147,42 @@ mod tests {
                     && libc::getppid() > 0;
                 libc::_exit(!ok as i32);
             }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0);
+    }
+
+    /// A 32-bit x86 call, as a 32-bit program makes it: the kernel checks it against the i386 rules. Returns -errno on failure.
+    #[cfg(target_arch = "x86_64")]
+    fn int80(nr: u32, a: u32, b: u32) -> i32 {
+        let ret: i32;
+        // ebx can't be named in Rust's asm: swap the first argument in and out of it.
+        unsafe { std::arch::asm!("xchg {a:e}, ebx", "int 0x80", "xchg {a:e}, ebx", a = inout(reg) a => _, inlateout("eax") nr as i32 => ret, in("ecx") b, in("edx") 0) };
+        ret
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn filters_32_bit_calls_too() {
+        const GETPID: u32 = 20;
+        if int80(GETPID, 0, 0) != std::process::id() as i32 {
+            return eprintln!("skipped: this kernel runs no 32-bit programs");
+        }
+        super::prepare();
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            let ok = super::install().is_ok()
+                && int80(GETPID, 0, 0) == unsafe { libc::getpid() }
+                && int80(21, 0, 0) == -libc::EPERM // mount
+                && int80(310, libc::CLONE_NEWUSER as u32, 0) == -libc::EPERM // unshare
+                && int80(120, libc::CLONE_NEWNS as u32, 0) == -libc::EPERM // clone into a new namespace
+                && int80(359, libc::AF_ALG as u32, libc::SOCK_SEQPACKET as u32) == -libc::EPERM // socket
+                && int80(54, 0, libc::TIOCSTI as u32) == -libc::EPERM // ioctl
+                && int80(super::OPEN_TREE_ATTR as u32, 0, 0) == -libc::EPERM
+                && int80(super::NEWEST + 1, 0, 0) == -libc::ENOSYS;
+            unsafe { libc::_exit(!ok as i32) };
         }
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
