@@ -18,6 +18,11 @@
 //! internet = true              # default; false = project network only
 //! egress = ["api.github.com:443", "10.0.0.0/8"]  # if set, the only internet destinations allowed
 //! ingress = ["proxy"]          # if set, the only services that may connect to this one
+//! export = true                # other projects may link it
+//!
+//! [links]
+//! billing = "billing/api"      # `billing` here reaches service `api` of the running project `billing` (TCP)
+//! metrics = "billing/statsd:8125/udp"  # TCP, and UDP to port 8125
 //! ```
 #![allow(dead_code)] // consumers land in Phases 3 and 4
 
@@ -32,6 +37,9 @@ use std::path::Path;
 pub struct Config {
     #[serde(default)]
     pub services: BTreeMap<String, Service>,
+    /// Name in this project -> `project/service` of another running project that exports it, `:PORT/udp` added for UDP.
+    #[serde(default)]
+    pub links: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +88,9 @@ pub struct Service {
     /// If set, the only services whose containers may connect to this one.
     #[serde(default)]
     pub ingress: Vec<String>,
+    /// Other projects may connect to it through their `[links]`, whatever `ingress` says.
+    #[serde(default)]
+    pub export: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -168,6 +179,24 @@ pub struct Health {
     pub retries: u32,
 }
 
+fn word(s: &str, more: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+}
+
+/// A `[links]` value: project, service, and the port that UDP goes to, if any. TCP goes to whatever port it was for.
+pub fn parse_link(to: &str) -> Option<(&str, &str, Option<u16>)> {
+    let (to, udp) = match to.strip_suffix("/udp") {
+        Some(rest) => {
+            let (rest, port) = rest.rsplit_once(':')?;
+            (rest, Some(port.parse::<u16>().ok().filter(|p| *p > 0)?))
+        }
+        None => (to, None),
+    };
+    // Project names are directory names with every other character made `_`, as `orch::project` does.
+    let (project, service) = to.split_once('/')?;
+    (word(project, "-_") && word(service, "-_.")).then_some((project, service, udp))
+}
+
 /// Would both listen on the same port? `[::]` takes IPv4 connections too.
 fn same_port(a: &std::net::SocketAddr, b: &std::net::SocketAddr) -> bool {
     let covers = |x: std::net::IpAddr, y: std::net::IpAddr| x == y || x.is_unspecified() && (x.is_ipv6() || y.is_ipv4());
@@ -240,6 +269,14 @@ impl Config {
                     bail!("service {name}: port {addr} is already published by service {other} ({taken})");
                 }
                 published.push((name, addr, udp));
+            }
+        }
+        for (name, to) in &cfg.links {
+            if !word(name, "-_.") || cfg.services.contains_key(name) {
+                bail!("link {name}: want a name of letters, digits and -_. that no service has");
+            }
+            if parse_link(to).is_none() {
+                bail!("link {name}: want \"project/service\" (TCP), or \"project/service:PORT/udp\" (UDP to that port too), not {to:?}");
             }
         }
         cfg.start_order()?;
@@ -325,6 +362,18 @@ mod tests {
         assert!(Config::parse("[services.a]\nimage='x'\nports=['80:1', '80:2']").is_err());
         assert!(err("[services.a]\nimage='x'\ninternet=false\negress=['a.com']").contains("internet"));
         assert!(Config::parse("[services.a]\nimage='x'\negress=['a.com:0']").is_err());
+    }
+
+    #[test]
+    fn parses_links() {
+        let cfg = Config::parse("[links]\ndb = 'billing/db'\npay = 'my-shop_2/api.v2'\n[services.a]\nimage='x'\nexport=true\n[services.b]\nimage='x'").unwrap();
+        assert_eq!(cfg.links["db"], "billing/db");
+        assert_eq!(super::parse_link("billing/db"), Some(("billing", "db", None)));
+        assert_eq!(super::parse_link("billing/statsd:8125/udp"), Some(("billing", "statsd", Some(8125))));
+        assert!(cfg.services["a"].export && !cfg.services["b"].export);
+        for bad in ["db = 'db'", "db = '/db'", "db = 'billing/'", "db = 'a b/db'", "db = 'a/b/c'", "a = 'billing/db'", "'d b' = 'billing/db'", "db = 'billing/db:5432'", "db = 'billing/db:0/udp'", "db = 'billing/db:x/udp'", "db = 'billing/:53/udp'", "db = 'billing/db/udp'"] {
+            assert!(Config::parse(&format!("[links]\n{bad}\n[services.a]\nimage='x'")).is_err(), "{bad}");
+        }
     }
 
     #[test]

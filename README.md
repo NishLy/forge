@@ -139,6 +139,9 @@ autoscale = { max = 6, cpu = 70, memory = 80 }  # more replicas, up to 6, under 
 egress = ["api.github.com:443"]       # the only outside address it may reach
 ```
 
+A service of another project is reachable too: `export = true` on it there, and `[links] db = "billing/db"` here
+([more](skills/forge/reference.md#links-between-projects)).
+
 With `autoscale`, `forge up` adds replicas, up to `max`, while the healthy ones average more than `cpu` percent of
 their CPU, `memory` percent of `memory_mb`, or `pressure` percent of their time waiting for CPU, memory or I/O.
 `memory` and `pressure` are optional, and the one that asks for most replicas wins. It removes replicas once fewer

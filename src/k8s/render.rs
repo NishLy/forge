@@ -29,6 +29,9 @@ pub fn render(cfg: &Config, project: &str, ns: &str, images: &[String], service_
     if let Some(svc) = images.keys().find(|s| !cfg.services.contains_key(**s)) {
         bail!("--image names unknown service {svc}");
     }
+    if let Some(name) = cfg.links.keys().next() {
+        bail!("link {name}: forge k8s doesn't do [links]; point the service at the other project's Service instead");
+    }
     let labels = |name: &str| json!({"app.kubernetes.io/name": name, PART_OF: project, MANAGED_BY: "forge"});
     let meta = |name: &str| json!({"name": name, "namespace": ns, "labels": labels(name)});
     let pods = |name: &str| json!({"app.kubernetes.io/name": name, PART_OF: project});

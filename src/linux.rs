@@ -224,6 +224,29 @@ pub fn net_holder(keep: bool) -> Result<()> {
     let dns = std::net::UdpSocket::bind("0.0.0.0:53").context("bind dns")?;
     let fds = [relay.as_raw_fd(), dns.as_raw_fd()];
     sendmsg::<()>(1, &[io::IoSlice::new(b"ready")], &[ControlMessage::ScmRights(&fds)], MsgFlags::empty(), None).context("hand over sockets")?;
+    // Our stdin listens on the project's `.link` file: each caller says `t` or `u` and gets a TCP or UDP socket of this
+    // namespace, with which another project's controller reaches the services this one exports, or ours serves links.
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
+    use std::io::Read;
+    let links = unsafe { std::os::unix::net::UnixListener::from_raw_fd(0) };
+    loop {
+        match links.accept() {
+            Ok((mut c, _)) => {
+                let mut kind = [0u8];
+                // Briefly: we serve one caller at a time.
+                if c.set_read_timeout(Some(std::time::Duration::from_secs(1))).and_then(|_| c.read_exact(&mut kind)).is_err() {
+                    continue;
+                }
+                let ty = if kind[0] == b'u' { SockType::Datagram } else { SockType::Stream };
+                if let Ok(s) = socket(AddressFamily::Inet, ty, SockFlag::SOCK_CLOEXEC, None) {
+                    let _ = sendmsg::<()>(c.as_raw_fd(), &[io::IoSlice::new(b"ready")], &[ControlMessage::ScmRights(&[s.as_raw_fd()])], MsgFlags::MSG_NOSIGNAL, None);
+                }
+            }
+            // Not a listener, as when started by hand: just hold the namespace.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSOCK | libc::EINVAL)) => break,
+            Err(_) => {}
+        }
+    }
     loop {
         nix::unistd::pause();
     }
