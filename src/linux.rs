@@ -384,7 +384,7 @@ fn child(spec: &RunSpec) -> Result<std::convert::Infallible> {
                 unsafe { std::env::set_var("HOME", home(&passwd, getuid().as_raw())) };
             }
             crate::caps::keep(spec.caps).context("drop capabilities")?;
-            let err = execvp(&argv[0], &argv).unwrap_err();
+            let err = exec_cmd(&argv);
             bail!("exec {}: {err}", spec.cmd[0])
         }
         ForkResult::Parent { child } => {
@@ -419,6 +419,39 @@ pub fn wipe_env() {
         // So nothing walks the emptied strings.
         libc::clearenv();
     }
+}
+
+/// Run the container's command, found in PATH like execvp does. glibc's execvp runs a file the kernel refuses (ENOEXEC)
+/// with /bin/sh, so a binary for another CPU failed with ENOENT (no /bin/sh) or a shell syntax error; Docker and musl
+/// refuse it.
+pub fn exec_cmd(argv: &[CString]) -> anyhow::Error {
+    let err = exec_in(argv, &std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into()));
+    if err == nix::errno::Errno::ENOEXEC {
+        return anyhow::anyhow!("{err}: not a program for this machine ({}), or a script without a #! line", std::env::consts::ARCH);
+    }
+    err.into()
+}
+
+fn exec_in(argv: &[CString], path: &std::ffi::OsStr) -> nix::errno::Errno {
+    use nix::errno::Errno;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let name = argv[0].to_bytes();
+    if name.is_empty() {
+        return Errno::ENOENT;
+    }
+    if name.contains(&b'/') {
+        return nix::unistd::execv(&argv[0], argv).unwrap_err();
+    }
+    let mut err = Errno::ENOENT;
+    for dir in std::env::split_paths(path) {
+        let Ok(file) = CString::new(dir.join(std::ffi::OsStr::from_bytes(name)).into_os_string().into_vec()) else { continue };
+        match nix::unistd::execv(&file, argv).unwrap_err() {
+            Errno::EACCES => err = Errno::EACCES, // like execvp: keep looking, and report it if nothing runs
+            Errno::ENOENT | Errno::ENOTDIR => {}
+            e => return e,
+        }
+    }
+    err
 }
 
 /// A /dev of our own, with what programs expect there.
@@ -665,6 +698,36 @@ mod tests {
                 libc::_exit(if ok && *libc::__errno_location() == libc::EACCES { 0 } else { 2 })
             },
             super::ForkResult::Parent { child } => assert_eq!(super::waitpid(child, None).unwrap(), super::WaitStatus::Exited(child, 0)),
+        }
+    }
+
+    /// A file the kernel can't run is an error, not a /bin/sh script, by path or by name; a name is looked up past
+    /// PATH entries that don't have it.
+    #[test]
+    fn exec_refuses_what_the_kernel_cant_run() {
+        use nix::errno::Errno;
+        use std::ffi::CString;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("forge-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notelf");
+        std::fs::write(&file, "exit 3\n").unwrap(); // no #!: glibc's execvp would run it with /bin/sh, and exit 3
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([std::path::Path::new("/nonexistent"), &dir]).unwrap();
+        let by_path = [CString::new(file.to_str().unwrap()).unwrap()];
+        let (by_name, missing) = ([CString::from(c"notelf")], [CString::from(c"forge-missing")]);
+        match unsafe { super::fork() }.unwrap() {
+            super::ForkResult::Child => {
+                let ok = super::exec_in(&by_path, &path) == Errno::ENOEXEC
+                    && super::exec_in(&by_name, &path) == Errno::ENOEXEC
+                    && super::exec_in(&missing, &path) == Errno::ENOENT;
+                unsafe { libc::_exit(if ok { 0 } else { 2 }) }
+            }
+            super::ForkResult::Parent { child } => {
+                let status = super::waitpid(child, None).unwrap();
+                std::fs::remove_dir_all(&dir).unwrap();
+                assert_eq!(status, super::WaitStatus::Exited(child, 0));
+            }
         }
     }
 

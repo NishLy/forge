@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use nix::sched::{CloneFlags, setns};
 use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{ForkResult, chdir, chroot, execvp, fchdir, fork};
+use nix::unistd::{ForkResult, chdir, chroot, fchdir, fork};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -95,7 +95,7 @@ pub fn exec(svc: &str, run_pid: Option<u32>, cmd: &[String]) -> Result<i32> {
                 unsafe { std::env::set_var("TERM", t) };
             }
             let err = match crate::caps::keep(caps).context("drop capabilities") {
-                Ok(()) => execvp(&argv[0], &argv).unwrap_err().into(),
+                Ok(()) => crate::linux::exec_cmd(&argv),
                 Err(e) => e,
             };
             eprintln!("forge: exec {}: {err:#}", cmd[0]);
