@@ -161,8 +161,8 @@ If the keeper dies, the project runs on without one. If both die, the replicas r
 Every container command, `RUN` step, `forge exec` and health check runs under a seccomp filter. These fail with
 "Operation not permitted", for container root too: mounting, new or other namespaces (`unshare`, `setns`),
 kernel modules, BPF, `perf`, io_uring, userfaultfd, kernel keyrings, setting the clock, swap, reboot, AF_ALG
-and AF_VSOCK sockets, and typing into the terminal (`TIOCSTI`). `clone3`, every call of a 32-bit ARM program
-and calls newer than Linux 7.0 fail with "Function not implemented". 32-bit x86 programs are filtered like 64-bit
+and AF_VSOCK sockets, and typing into the terminal (`TIOCSTI`). `clone3`, x32 calls, every call of a 32-bit ARM
+program and calls newer than Linux 7.0 fail with "Function not implemented". 32-bit x86 programs are filtered like 64-bit
 ones, except that their sockets made through `socketcall` aren't checked for AF_ALG and AF_VSOCK. There is no switch to turn it off.
 
 So containers in a container don't work, and Chromium needs `--no-sandbox`, as it does in Docker.

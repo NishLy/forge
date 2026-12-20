@@ -98,6 +98,19 @@ restarted if it crashes. It prints how to read its log. `forge rm NAME` stops an
 `-v data:/path`, with no `/` before the colon, is a named volume. It belongs to that `--name` and is kept after
 `forge rm`; `forge volume-rm NAME/data` deletes it. For a folder here, write `-v ./data:/path`.
 
+A folder can be the root instead of an image, so one Linux binary needs no image at all:
+
+```sh
+mkdir rootfs && cp app rootfs/
+forge run ./rootfs -- /app
+```
+
+forge adds empty `dev`, `proc` and `sys` folders to it. A static binary needs nothing else. A dynamic one needs its
+loader and libraries: copy the files `ldd app` lists into the folder, at the same paths, or mount the binary into an
+image that has them, such as `-v ./app:/app:ro debian`, whose glibc must be at least as new as the one it was built
+against. Alpine has musl, not glibc. A script needs a `#!` line. A file the kernel can't run, such as a binary for
+another CPU, fails with `ENOEXEC` and says so. On Windows, run a Linux binary in an image with `-v`.
+
 ### MariaDB in WSL, DBeaver on Windows
 
 In the WSL terminal:
@@ -205,8 +218,10 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 - **Isolation** comes from Linux namespaces, with container root mapped to your own user, and a seccomp filter
   that refuses [dangerous system calls](skills/forge/reference.md#system-call-filter). Root in a container has
   Docker's default capabilities, inside its namespace; `--cap-add` and `cap_add` add more. Don't rely on it to contain hostile code.
-- **32-bit programs**: 32-bit x86 ones run on x86_64, and an image with no amd64 build is pulled as 386. 32-bit
-  ARM programs on arm64 don't run: the seccomp filter refuses their system calls.
+- **Other CPUs**: an image is pulled for this machine's CPU, or as 386 on x86_64 when it has no amd64 build.
+  32-bit x86 programs run on x86_64. 32-bit ARM programs on arm64 don't: the seccomp filter refuses their system
+  calls. A binary for another CPU, such as arm64 on x86_64, runs only if the host has qemu-user registered with
+  binfmt's `F` flag, as Debian's `qemu-user-binfmt` does, and only from a folder or a `-v` mount.
 - **CPU and memory limits** apply in `forge up` only and need cgroup v2 delegation. Without it, forge warns and
   runs without limits. To get it: `systemd-run --user --scope -p Delegate=yes forge up`.
 - **Process limits**: 4096 per container by default (`--pids`, `pids`). `forge run` sets it without `--net`, `forge up`
