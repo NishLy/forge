@@ -944,12 +944,14 @@ name = "forge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64 0.23.1",
  "clap",
  "flate2",
  "libc",
  "nix 0.32.0",
  "notify",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
