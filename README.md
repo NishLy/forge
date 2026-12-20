@@ -139,23 +139,29 @@ autoscale = { max = 6, cpu = 70, memory = 80 }  # more replicas, up to 6, under 
 egress = ["api.github.com:443"]       # the only outside address it may reach
 ```
 
-Each project has a network of its own. To reach a service of another running project by name, export it there and
-link it here:
+Each project has a network of its own. Files that share a `namespace`, wherever they are, reach each other's services
+by name; another namespace reaches only what is exported, through `[links]`:
 
 ```toml
-# billing/forge.toml
+# ~/work/billing/forge.toml
+namespace = "team-a"
 [services.db]
 image = "postgres:16-alpine"
-export = true                         # other projects may link it
+export = true                         # other namespaces may link it
 
-# forge.toml
+# ~/src/shop/forge.toml
+namespace = "team-a"
+[services.api]
+env = { DB = "db:5432" }              # billing's db, by its name
+
+# ~/other/forge.toml                  (no namespace: its own, "other")
 [links]
-db = "billing/db"                     # every service here reaches db:5432
-metrics = "billing/statsd:8125/udp"   # TCP, and UDP to port 8125
+db = "team-a/db"                      # every service here reaches db:5432
+metrics = "team-a/statsd:8125/udp"    # TCP, and UDP to port 8125
 ```
 
 Each connection goes to a healthy replica, whether `billing` runs with `up` or `dev`, and no port is published on the
-host. See [links between projects](skills/forge/reference.md#links-between-projects).
+host. See [namespaces and links](skills/forge/reference.md#namespaces-and-links).
 
 With `autoscale`, `forge up` adds replicas, up to `max`, while the healthy ones average more than `cpu` percent of
 their CPU, `memory` percent of `memory_mb`, or `pressure` percent of their time waiting for CPU, memory or I/O.
@@ -230,8 +236,8 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 - **Process limits**: 4096 per container by default (`--pids`, `pids`). `forge run` sets it without `--net`, `forge up`
   with cgroup v2 delegation of `pids`. Containers of `forge dev`, and of `up` without delegation, have none.
 - **Published ports** are TCP, or UDP with `/udp` at the end (`-p 5353:53/udp`). In cluster mode, TCP only.
-- **Links between projects** carry TCP to any port, and UDP to the one port a link names. Projects on one machine
-  only: `forge cluster` ignores them and `forge k8s` refuses them.
+- **Namespaces and links** carry TCP to any port, and UDP to the one port a link names. Projects on one machine
+  only: `forge cluster` ignores them. `forge k8s` deploys to the file's `namespace` and refuses `[links]`.
 
 Images, volumes and caches live in `~/.local/share/forge`, or `$XDG_DATA_HOME/forge` if that is set. Some
 files there belong to other user ids; delete them with `forge unshare -- rm -rf PATH`. A container whose `forge run`
@@ -266,7 +272,7 @@ flowchart TB
 
   subgraph runtime["Runtime"]
     run["forge run<br/>linux.rs: user, mount, pid, net namespaces<br/>seccomp.rs, caps.rs"]
-    net["project network<br/>orch/net.rs: DNS, hosts, egress firewall, links"]
+    net["project network<br/>orch/net.rs: DNS, hosts, egress firewall,<br/>namespaces and links"]
     fwd["published ports, load balancer<br/>fwd.rs"]
     image["image pull and push<br/>image.rs, image/"]
   end
@@ -362,8 +368,9 @@ flowchart LR
 1. **Network.** A `forge net` holder process owns the project's user and network namespaces. Each replica joins
    them with a veth pair of its own, so every packet, replica to replica too, passes the holder's nftables rules
    (`internet`, `egress`; never the host's own addresses, which its firewall would take for local traffic). The controller answers the replicas' DNS and keeps their `/etc/hosts` up to date, so
-   services reach each other by name (`orch/net.rs`). A `[links]` name leads to the controller too, which connects to
-   the other project's replica with a socket that the other project's holder hands out.
+   services reach each other by name (`orch/net.rs`). A `[links]` name, or a service of another file with the
+   same `namespace =`, leads to the controller too, which connects to the other project's replica with a socket
+   that the other project's holder hands out.
 2. **Reconcile.** At least once a second, and whenever a replica exits or a probe is due, `orch/plan.rs`
    compares the services file as last applied, the scale and autoscale with the live replicas. `orch/up.rs` starts,
    stops or replaces replicas to match.
@@ -387,6 +394,8 @@ cargo test
 FORGE=$PWD/target/release/forge examples/demo/test.sh   # end to end, after cargo build --release
 FORGE=$PWD/target/release/forge tests/mariadb.sh        # run -d, a named volume and, on WSL, a connection from Windows
 FORGE=$PWD/target/release/forge tests/images.sh         # 20 popular images, pulls several GB
+FORGE=$PWD/target/release/forge tests/namespace.sh      # files of one namespace reach each other by name
+FORGE=$PWD/target/release/forge tests/link.sh           # [links] to another namespace, TCP and UDP
 ```
 
 Tests that need a root filesystem or the network are skipped unless you set the variable named at the top of
