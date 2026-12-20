@@ -39,6 +39,21 @@ yes_ "a refused name is logged, once" check_once
 no_ "offline can't resolve outside names" in_ offline nslookup example.com
 no_ "offline can't reach an IP" in_ offline wget -q -T 5 -O /dev/null http://1.1.1.1
 
+echo "== the host itself"
+# Something on the host that listens on every interface, as a database or dev server might.
+if command -v python3 >/dev/null; then
+    timeout 120 python3 -c $'import socket\ns = socket.create_server(("0.0.0.0", 18765))\nwhile True:\n c, _ = s.accept(); c.sendall(b"hostside\\n"); c.close()' & lis=$!
+    sleep 0.5
+    reaches_host() { in_ web nc -w 3 "$1" 18765 </dev/null | grep -q hostside; }
+    for a in $(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1); do
+        yes_ "the host listens on $a" timeout 3 bash -c "</dev/tcp/$a/18765"
+        no_ "web can't reach the host at $a" reaches_host "$a"
+    done
+    kill $lis 2>/dev/null
+else
+    echo "SKIP  no python3 for a host listener"
+fi
+
 echo "== between services"
 yes_ "services reach each other by name" in_ offline ping -c 1 -W 2 web
 yes_ "web reaches db" bash -c "in_() { timeout 15 '$FORGE' exec \"\$@\"; }; in_ web -- nc -w 3 db 7000 | grep -q pong"

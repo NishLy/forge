@@ -250,7 +250,8 @@ impl Net {
             thread::spawn(move || serve_dns(dns, peers, upstream_resolver("/etc/resolv.conf".into())));
         }
 
-        let rules = ruleset(&with, &self.vips, self.pasta.is_some());
+        let host = self.pasta.map(|_| host_addrs().context("list the host's addresses")).transpose()?;
+        let rules = ruleset(&with, &self.vips, host.as_deref());
         if rules != self.rules_text {
             self.nft(&rules)?;
             self.rules_text = rules;
@@ -340,7 +341,9 @@ fn start_pasta(holder: u32, pidfile: &std::path::Path) -> Option<u32> {
 }
 
 /// The holder's whole nftables ruleset for these containers. Fails closed: a link we don't know drops.
-fn ruleset(members: &[(&Member, &Policy)], vips: &Vips, pasta: bool) -> String {
+/// `host`: with pasta, the host's own addresses.
+fn ruleset(members: &[(&Member, &Policy)], vips: &Vips, host: Option<&[Ipv4Addr]>) -> String {
+    let pasta = host.is_some();
     let set = |addrs: Vec<Ipv4Addr>| format!("{{ {} }}", addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "));
     let addrs = |f: &dyn Fn(&Member, &Policy) -> bool| members.iter().filter(|(m, p)| f(m, p)).map(|(m, _)| m.addr).collect::<Vec<_>>();
     let direct = addrs(&|_, p| pasta && p.internet && p.egress.is_empty());
@@ -409,6 +412,9 @@ fn ruleset(members: &[(&Member, &Policy)], vips: &Vips, pasta: bool) -> String {
         }
     }
     if !direct.is_empty() {
+        if let Some(h) = host.filter(|h| !h.is_empty()) {
+            r += &format!("  ip daddr {} drop\n", set(h.to_vec())); // see `host_addrs`
+        }
         r += &format!("  ip saddr {} ip daddr != {PROJECT_NET} accept\n", set(direct));
     }
     r += " }\n}\n";
@@ -440,10 +446,17 @@ fn serve_relay(listener: TcpListener, peers: Peers) {
     }
 }
 
+/// The host's own IPv4 addresses, now. A container's connection to one would reach the host as if one of its own
+/// programs had made it: past its firewall, to whatever listens on every interface.
+fn host_addrs() -> nix::Result<Vec<Ipv4Addr>> {
+    Ok(nix::ifaddrs::getifaddrs()?.filter_map(|i| Some(i.address?.as_sockaddr_in()?.ip())).collect())
+}
+
 fn allowed(p: &Peer, dst: SocketAddrV4) -> bool {
     let ip = *dst.ip();
-    // Never back into the project network or onto the host's loopback through the relay.
-    if !p.policy.internet || ip.is_loopback() || ip.is_unspecified() || (u32::from(ip) >> 16) == 0x0a58 {
+    // Never back into the project network or onto the host itself through the relay.
+    let host = || host_addrs().map_or(true, |h| h.contains(&ip));
+    if !p.policy.internet || ip.is_loopback() || ip.is_unspecified() || (u32::from(ip) >> 16) == 0x0a58 || host() {
         return false;
     }
     let names = p.resolved.get(&ip).map_or(&[][..], |v| v.as_slice());
@@ -710,23 +723,24 @@ mod tests {
         let db_p = Policy { internet: false, ingress: vec!["api".into()], ..Default::default() };
         let all = [(&web, &open), (&api, &locked), (&db, &db_p)];
 
-        let r = ruleset(&all, &Vips::new(), true);
+        let r = ruleset(&all, &Vips::new(), Some(&[Ipv4Addr::new(192, 168, 1, 5)]));
         assert!(r.contains("iifname \"fc11\" ip saddr 10.88.0.3 accept"));
         assert!(r.contains("iifname \"fc*\" drop"));
         assert!(r.contains("ip daddr { 10.88.0.4 } ip saddr { 10.88.0.3 } accept"), "only api reaches db:\n{r}");
         assert!(r.contains("ip daddr { 10.88.0.2 } ip saddr 10.88.0.0/16 accept"));
         assert!(r.contains("ip saddr { 10.88.0.2 } ip daddr != 10.88.0.0/16 accept"), "web goes direct with pasta");
+        assert!(r.contains("ip daddr { 192.168.1.5 } drop\n  ip saddr { 10.88.0.2 }"), "but not to the host itself:\n{r}");
         assert!(r.contains("ip saddr { 10.88.0.3 } ip daddr != 10.88.0.0/16 meta l4proto tcp redirect"), "api's egress rules need the relay");
         assert!(r.contains("masquerade"));
 
-        let r = ruleset(&all, &Vips::new(), false);
+        let r = ruleset(&all, &Vips::new(), None);
         assert!(r.contains("ip saddr { 10.88.0.2, 10.88.0.3 } ip daddr != 10.88.0.0/16 meta l4proto tcp redirect"));
         assert!(!r.contains("masquerade") && !r.contains("ip daddr != 10.88.0.0/16 accept"));
         // db has internet off: not relayed, not forwarded
         assert!(!r.contains("10.88.0.4 } ip daddr"));
 
         // Nobody allowed in yet: no rule, so the forward policy drops.
-        let r = ruleset(&[(&db, &db_p)], &Vips::new(), false);
+        let r = ruleset(&[(&db, &db_p)], &Vips::new(), None);
         assert!(!r.contains("ip daddr { 10.88.0.4 }"));
 
         // Service names: the serving replicas in turn; `api` has none.
@@ -734,10 +748,19 @@ mod tests {
         let vips = Vips::from([("api".into(), host(FIRST_VIP)), ("web".into(), host(FIRST_VIP + 1))]);
         let mut api = m("api-1", "api", 11, 3);
         api.serving = false;
-        let r = ruleset(&[(&web, &open), (&api, &open), (&web2, &open)], &vips, false);
+        let r = ruleset(&[(&web, &open), (&api, &open), (&web2, &open)], &vips, None);
         assert!(r.contains("ip daddr 10.88.240.1 dnat ip to numgen inc mod 2 map { 0 : 10.88.0.2, 1 : 10.88.0.5 }"), "{r}");
         assert!(!r.contains("ip daddr 10.88.240.0 dnat"));
         web2.serving = false;
-        assert!(ruleset(&[(&web, &open), (&web2, &open)], &vips, false).contains("mod 1 map { 0 : 10.88.0.2 }"));
+        assert!(ruleset(&[(&web, &open), (&web2, &open)], &vips, None).contains("mod 1 map { 0 : 10.88.0.2 }"));
+    }
+
+    #[test]
+    fn keeps_the_relay_off_the_host() {
+        let p = Peer { name: String::new(), link: String::new(), policy: Policy { internet: true, ..Default::default() }, resolved: Resolved::new(), denied: vec![], own: Arc::default() };
+        for a in host_addrs().unwrap() {
+            assert!(!allowed(&p, SocketAddrV4::new(a, 80)), "the host's {a}");
+        }
+        assert!(allowed(&p, "93.184.215.14:80".parse().unwrap()));
     }
 }
