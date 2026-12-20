@@ -109,6 +109,7 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
                 before = during;
             }
             dev.reap();
+            dev.sync_net(); // the host's addresses change too (DHCP, VPN), and the firewall keeps containers off them
         }
     }
     eprintln!("forge dev: stopping");

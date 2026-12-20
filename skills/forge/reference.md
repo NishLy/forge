@@ -214,6 +214,10 @@ only)`. With pasta, services without `egress` rules get full IP access. Services
 always go through the relay, which checks each connection. Without pasta, everything goes through the
 relay: TCP and DNS only, so no UDP (other than DNS) and no ICMP/ping.
 
+**The host itself.** No service reaches the host's own addresses (LAN, VPN, Docker bridges, loopback), whatever its
+`egress`: the host would see such a connection as one of its own programs', past its firewall. A host program
+that services need belongs in the project as a service of its own, or in another project they link.
+
 **Egress denials.** Each blocked connection is logged as `forge: egress denied: SVC -> IP:PORT`, and each refused
 name once as `forge: egress denied: SVC -> DNS for NAME` (at most 50 per container).
 Either add a rule, or check that the container resolved the name itself: a rule for `example.com`
