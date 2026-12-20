@@ -212,6 +212,9 @@ These work in their own tests but get less attention than `run`, `build`, `dev` 
 - **Process limits**: 4096 per container by default (`--pids`, `pids`). `forge run` sets it without `--net`, `forge up`
   with cgroup v2 delegation of `pids`. Containers of `forge dev`, and of `up` without delegation, have none.
 - **Published ports** are TCP, or UDP with `/udp` at the end (`-p 5353:53/udp`). In cluster mode, TCP only.
+- **The host itself** is out of reach of a project's services, whatever their `egress`: its LAN, VPN and Docker
+  bridge addresses as well as its loopback. Their traffic leaves from a program on the host, so the host would take
+  it for its own, past its firewall. A program they need runs as a service of the project instead.
 
 Images, volumes and caches live in `~/.local/share/forge`, or `$XDG_DATA_HOME/forge` if that is set. Some
 files there belong to other user ids; delete them with `forge unshare -- rm -rf PATH`. A container whose `forge run`
@@ -341,7 +344,7 @@ flowchart LR
 
 1. **Network.** A `forge net` holder process owns the project's user and network namespaces. Each replica joins
    them with a veth pair of its own, so every packet, replica to replica too, passes the holder's nftables rules
-   (`internet`, `egress`). The controller answers the replicas' DNS and keeps their `/etc/hosts` up to date, so
+   (`internet`, `egress`; never the host's own addresses, which its firewall would take for local traffic). The controller answers the replicas' DNS and keeps their `/etc/hosts` up to date, so
    services reach each other by name (`orch/net.rs`).
 2. **Reconcile.** At least once a second, and whenever a replica exits or a probe is due, `orch/plan.rs`
    compares the services file as last applied, the scale and autoscale with the live replicas. `orch/up.rs` starts,
