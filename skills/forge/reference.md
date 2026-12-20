@@ -2,7 +2,8 @@
 
 ## forge.toml
 
-The file has one table per service: `[services.NAME]`. Unknown keys are errors.
+The file has one table per service: `[services.NAME]`, and optionally `[links]` (see
+[Links between projects](#links-between-projects)). Unknown keys are errors.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
@@ -26,6 +27,7 @@ The file has one table per service: `[services.NAME]`. Unknown keys are errors.
 | `internet` | bool | true | Outbound internet. `false` keeps the project network and refuses DNS for outside names. |
 | `egress` | [string] | [] (all) | If set, the only outside destinations allowed. Needs `internet = true`. |
 | `ingress` | [string] | [] (all) | If set, the only services whose containers may connect to this one. |
+| `export` | bool | false | Other projects may connect to it through their `[links]`, whatever `ingress` says. |
 
 **Health without `health.cmd`.** In `up`, a service with published ports is healthy once something
 accepts connections on its first container port. A service without ports is healthy once it is
@@ -54,6 +56,30 @@ reverse lookups included, are refused. A service with only IP rules can therefor
 unless a rule allows every address (`0.0.0.0/0`). This doesn't make a leak impossible: the labels under an allowed
 wildcard domain can carry data to whoever runs that domain, an allowed server can pass data on, and so can another
 service of the project without `egress`.
+
+### Links between projects
+
+Each project has a network of its own. To reach a service of another project, export it there and link it here:
+
+```toml
+# billing/forge.toml
+[services.db]
+image = "postgres:16-alpine"
+export = true
+
+# shop/forge.toml
+[links]
+db = "billing/db"          # NAME = "PROJECT/SERVICE"
+metrics = "billing/statsd:8125/udp"  # TCP, and UDP to port 8125
+```
+
+Every service of `shop`, also one with `internet = false`, then reaches `db:5432`. Each connection goes to a healthy
+replica of `db` in project `billing` (the name of its forge.toml's directory), which may run with `up` or `dev`; it
+needn't run yet when `shop` starts. TCP reaches any port. UDP needs its port in the link, `:PORT/udp`, one per
+link; each UDP client gets a replica, and a new one after 60 s of quiet or once its replica is gone. A connection is
+refused, and `shop`'s log says why, while `billing` isn't running, doesn't export the service or has no healthy
+replica of it; a datagram is dropped. The replica sees the connection come from
+its project's gateway, 10.88.0.1. `forge k8s` refuses a file with `[links]`.
 
 ## forge.build.toml
 

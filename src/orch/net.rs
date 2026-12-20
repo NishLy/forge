@@ -4,26 +4,32 @@
 //!
 //! Each container hangs off the holder on its own veth (`fc<pid of its forge run>`), so every packet,
 //! container to container included, passes the holder's nftables ruleset, which we regenerate whole.
+//!
+//! Links: a name in `[links]` stands for an address whose TCP the firewall sends to the relay, which connects to a
+//! replica of the other project's exported service, with a socket from that project's holder. A link's UDP port goes
+//! to a socket of its own, which forwards each client's datagrams the same way.
 
 use super::keep::Kept;
+use super::manage::write_whole;
 use super::{alive, state_dir};
-use crate::config::{Egress, Service};
+use crate::config::{Egress, Service, parse_link};
 use crate::linux::{GATEWAY, RELAY_PORT, splice};
 use anyhow::{Context, Result, bail};
-use nix::sys::socket::{ControlMessageOwned, MsgFlags, getsockopt, recvmsg, sockopt};
+use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrIn, getsockopt, recvmsg, sockopt};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::waitpid;
 use nix::unistd::Pid;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -34,6 +40,9 @@ const VIP_NET: &str = "10.88.240.0/20";
 const FIRST_VIP: u32 = 0xf000;
 /// How many containers `net_addr` has room for.
 pub const NET_ADDRS: u32 = FIRST_VIP - 2;
+/// A link's UDP socket in the holder listens on this port plus the link address's place among the virtual ones: the
+/// same port under the next controller, so that the firewall's record of a client's flow stays right.
+const LINK_UDP: u16 = 16000;
 
 /// A service's network rules, from forge.toml. The default (a service we no longer know) is closed.
 #[derive(Clone, Default)]
@@ -41,11 +50,13 @@ pub struct Policy {
     pub internet: bool,
     pub egress: Vec<Egress>,
     pub ingress: Vec<String>,
+    /// Other projects may link it.
+    pub export: bool,
 }
 
 impl Policy {
     pub fn of(s: &Service) -> Result<Policy> {
-        Ok(Policy { internet: s.internet, egress: s.egress.iter().map(|e| Egress::parse(e)).collect::<Result<_>>()?, ingress: s.ingress.clone() })
+        Ok(Policy { internet: s.internet, egress: s.egress.iter().map(|e| Egress::parse(e)).collect::<Result<_>>()?, ingress: s.ingress.clone(), export: s.export })
     }
 }
 
@@ -81,6 +92,22 @@ const DENIED: usize = 50;
 pub type Vips = BTreeMap<String, Ipv4Addr>;
 pub type Resolved = HashMap<Ipv4Addr, Vec<String>>;
 type Peers = Arc<Mutex<HashMap<Ipv4Addr, Peer>>>;
+/// A link's address -> where it leads.
+type Links = Arc<Mutex<BTreeMap<Ipv4Addr, Link>>>;
+
+#[derive(Clone)]
+struct Link {
+    name: String,
+    project: String,
+    service: String,
+    udp: Option<u16>,
+}
+
+impl Link {
+    fn what(&self, port: u16, udp: bool) -> String {
+        format!("link {}: {}/{}:{port}{}", self.name, self.project, self.service, if udp { "/udp" } else { "" })
+    }
+}
 
 pub struct Net {
     holder: u32,
@@ -91,10 +118,18 @@ pub struct Net {
     hosts: PathBuf,
     resolv: PathBuf,
     hosts_text: String,
+    /// The serving replicas of exported services, `service\taddress` a line, for other projects' links.
+    exports: PathBuf,
+    exports_text: String,
+    /// Where other projects ask the holder for a socket of this network.
+    link_sock: PathBuf,
     rules_text: String,
     /// Empty in `dev`, where a service is one container with an address that stays.
     vips: Vips,
     peers: Peers,
+    links: Links,
+    /// Links whose UDP socket is served: it stays until we end, even if the link goes.
+    udp_links: HashSet<Ipv4Addr>,
     /// The relay's and DNS's sockets until the first `update`, so that nobody is refused for being unknown yet.
     idle: Option<(TcpListener, UdpSocket)>,
 }
@@ -110,15 +145,25 @@ impl Net {
         let dir = state_dir(project);
         fs::create_dir_all(&dir)?;
         let (ours, theirs) = UnixStream::pair()?;
+        let link_sock = dir.join(format!("{kind}.link"));
+        let _ = fs::remove_file(&link_sock);
+        let links = match UnixListener::bind(&link_sock) {
+            Ok(l) => Stdio::from(OwnedFd::from(l)),
+            Err(e) => {
+                eprintln!("forge: other projects can't link this one: {}: {e}", link_sock.display());
+                Stdio::null()
+            }
+        };
         let holder = Command::new(crate::exe())
             .arg("net")
             .args(kept.on().then_some("--keep"))
-            .stdin(Stdio::null())
+            .stdin(links)
             .stdout(Stdio::from(OwnedFd::from(theirs)))
             .process_group(0) // Ctrl-C is ours to handle; the network goes last
             .spawn()
             .context("start network holder")?;
-        let (relay, dns) = receive_sockets(&ours).context("network holder failed (see its error above)")?;
+        let [relay, dns] = receive(&ours).context("network holder failed (see its error above)")?;
+        let (relay, dns) = (TcpListener::from(relay), UdpSocket::from(dns));
         kept.send("relay", Some(&relay));
         kept.send("dns", Some(&dns));
         let pasta = std::env::var_os("FORGE_NO_PASTA").is_none().then(|| start_pasta(holder.id(), &dir.join(format!("{kind}.pasta.pid")))).flatten();
@@ -151,9 +196,14 @@ impl Net {
             hosts: dir.join(format!("{kind}.hosts")),
             resolv: dir.join(format!("{kind}.resolv")),
             hosts_text: "-".into(),
+            exports: dir.join(format!("{kind}.exports")),
+            exports_text: "-".into(),
+            link_sock: dir.join(format!("{kind}.link")),
             rules_text: String::new(),
             vips: Vips::new(),
             peers: Arc::default(),
+            links: Arc::default(),
+            udp_links: HashSet::new(),
             idle: Some((relay, dns)),
         }
     }
@@ -195,6 +245,52 @@ impl Net {
             }
             self.vips.insert(s.clone(), host(n));
         }
+        Ok(())
+    }
+
+    /// Names in this project for other projects' services (`project/service[:PORT/udp]`), from the next `update` on.
+    pub fn link(&mut self, links: &BTreeMap<String, String>) -> Result<()> {
+        self.add_vips(links.keys())?;
+        let mut all = BTreeMap::new();
+        for (name, to) in links {
+            let (project, service, udp) = parse_link(to).with_context(|| format!("link {name}: {to:?}"))?;
+            let vip = self.vips[name];
+            // Without it TCP still goes through; the next load tries again.
+            if udp.is_some() && !self.udp_links.contains(&vip) {
+                match self.serve_udp_link(vip) {
+                    Ok(()) => drop(self.udp_links.insert(vip)),
+                    Err(e) => eprintln!("forge: link {name}: no UDP: {e:#}"),
+                }
+            }
+            all.insert(vip, Link { name: name.clone(), project: project.into(), service: service.into(), udp });
+        }
+        *self.links.lock().unwrap() = all;
+        Ok(())
+    }
+
+    /// Forward the UDP that the firewall sends to the link at `vip` from now on to wherever the link leads then.
+    fn serve_udp_link(&self, vip: Ipv4Addr) -> Result<()> {
+        let holder = UnixStream::connect(&self.link_sock).context("this project's network can't give sockets")?;
+        let [sock] = ask_holder(&holder, b'u')?;
+        nix::sys::socket::bind(sock.as_raw_fd(), &SockaddrIn::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, link_udp_port(vip))))?;
+        let links = self.links.clone();
+        let dial: crate::fwd::UdpDial = Arc::new(move || {
+            let link = links.lock().unwrap().get(&vip).cloned().ok_or_else(|| io::Error::other("no such link"))?;
+            let port = link.udp.ok_or_else(|| io::Error::other("no UDP port"))?;
+            let to = || -> Result<UdpSocket> {
+                let (sock, addr) = link_socket(&link.project, &link.service, b'u')?;
+                let sock = UdpSocket::from(sock);
+                sock.connect(SocketAddrV4::new(addr, port))?;
+                Ok(sock)
+            };
+            to().map_err(|e| {
+                let e = io::Error::other(format!("{e:#}"));
+                crate::fwd::complain(&link.what(port, true), &e);
+                e
+            })
+        });
+        let sock = UdpSocket::from(sock);
+        thread::spawn(move || crate::fwd::forward_udp_with(vec![(sock, dial)]).inspect_err(|e| eprintln!("forge: UDP link: {e}")));
         Ok(())
     }
 
@@ -243,14 +339,21 @@ impl Net {
             }
         }
 
+        let exports: String = with.iter().filter(|(m, p)| p.export && m.serving).map(|(m, _)| format!("{}\t{}\n", m.service, m.addr)).collect();
+        if exports != self.exports_text {
+            write_whole(&self.exports, exports.as_bytes())?;
+            self.exports_text = exports;
+        }
+
         if let Some((relay, dns)) = self.idle.take() {
-            let peers = self.peers.clone();
-            thread::spawn(move || serve_relay(relay, peers));
+            let (peers, links) = (self.peers.clone(), self.links.clone());
+            thread::spawn(move || serve_relay(relay, peers, links));
             let peers = self.peers.clone();
             thread::spawn(move || serve_dns(dns, peers, upstream_resolver("/etc/resolv.conf".into())));
         }
 
-        let rules = ruleset(&with, &self.vips, self.pasta.is_some());
+        let links: Vec<(Ipv4Addr, Option<u16>)> = self.links.lock().unwrap().iter().map(|(vip, l)| (*vip, l.udp)).collect();
+        let rules = ruleset(&with, &self.vips, &links, self.pasta.is_some());
         if rules != self.rules_text {
             self.nft(&rules)?;
             self.rules_text = rules;
@@ -294,13 +397,18 @@ impl Drop for Net {
         }
         let _ = kill(Pid::from_raw(self.holder as i32), Signal::SIGKILL);
         let _ = waitpid(Pid::from_raw(self.holder as i32), None); // fails for one we took over
-        let _ = fs::remove_file(&self.hosts);
-        let _ = fs::remove_file(&self.resolv);
+        for f in [&self.hosts, &self.resolv, &self.exports, &self.link_sock] {
+            let _ = fs::remove_file(f);
+        }
     }
 }
 
 fn host(n: u32) -> Ipv4Addr {
     Ipv4Addr::from(0x0a58_0000 | n)
+}
+
+fn link_udp_port(vip: Ipv4Addr) -> u16 {
+    LINK_UDP + (u32::from(vip) & 0xffff).saturating_sub(FIRST_VIP) as u16
 }
 
 /// Host number `n` (from 2 on) of the project network 10.88.0.0/16; .0.1 is the holder, the end is for virtual addresses.
@@ -311,18 +419,24 @@ pub fn net_addr(n: u32) -> Result<Ipv4Addr> {
     Ok(host(n))
 }
 
-/// The holder's "ready" message carries the relay listener and the DNS socket.
-fn receive_sockets(sock: &UnixStream) -> Result<(TcpListener, UdpSocket)> {
+/// Ask a holder through its `.link` file for a TCP (`t`) or UDP (`u`) socket of its network.
+fn ask_holder(holder: &UnixStream, kind: u8) -> Result<[OwnedFd; 1]> {
+    (&*holder).write_all(&[kind])?;
+    receive(holder).context("the network gave no socket")
+}
+
+/// The holder's "ready" message: it carries the relay listener and the DNS socket, or a socket for a link.
+fn receive<const N: usize>(sock: &UnixStream) -> Result<[OwnedFd; N]> {
     let mut buf = [0u8; 5];
     let mut cmsg = nix::cmsg_space!([RawFd; 2]);
     let mut iov = [io::IoSliceMut::new(&mut buf)];
-    let msg = recvmsg::<()>(sock.as_raw_fd(), &mut iov, Some(&mut cmsg), MsgFlags::empty())?;
+    // Close on exec, or every replica we start holds them, a link's UDP port among them.
+    let msg = recvmsg::<()>(sock.as_raw_fd(), &mut iov, Some(&mut cmsg), MsgFlags::MSG_CMSG_CLOEXEC)?;
     let fds: Vec<RawFd> = msg.cmsgs()?.flat_map(|c| if let ControlMessageOwned::ScmRights(f) = c { f } else { vec![] }).collect();
     let bytes = msg.bytes;
     // Own whatever arrived, so nothing leaks on the error path.
     let owned: Vec<OwnedFd> = fds.into_iter().map(|f| unsafe { OwnedFd::from_raw_fd(f) }).collect();
-    let [relay, dns]: [OwnedFd; 2] = owned.try_into().ok().filter(|_| bytes == 5).context("no sockets from holder")?;
-    Ok((TcpListener::from(relay), UdpSocket::from(dns)))
+    owned.try_into().ok().filter(|_| bytes == 5).context("no sockets from holder")
 }
 
 /// Give the holder's namespace internet through pasta, if installed. pasta daemonizes once set up.
@@ -340,7 +454,8 @@ fn start_pasta(holder: u32, pidfile: &std::path::Path) -> Option<u32> {
 }
 
 /// The holder's whole nftables ruleset for these containers. Fails closed: a link we don't know drops.
-fn ruleset(members: &[(&Member, &Policy)], vips: &Vips, pasta: bool) -> String {
+/// `links`: their addresses, and the port their UDP goes to.
+fn ruleset(members: &[(&Member, &Policy)], vips: &Vips, links: &[(Ipv4Addr, Option<u16>)], pasta: bool) -> String {
     let set = |addrs: Vec<Ipv4Addr>| format!("{{ {} }}", addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "));
     let addrs = |f: &dyn Fn(&Member, &Policy) -> bool| members.iter().filter(|(m, p)| f(m, p)).map(|(m, _)| m.addr).collect::<Vec<_>>();
     let direct = addrs(&|_, p| pasta && p.internet && p.egress.is_empty());
@@ -353,11 +468,19 @@ fn ruleset(members: &[(&Member, &Policy)], vips: &Vips, pasta: bool) -> String {
         r += &format!("  iifname \"fc{}\" ip saddr {} accept\n", m.run_pid, m.addr);
     }
     r += "  iifname \"fc*\" drop\n }\n";
-    if !relayed.is_empty() {
-        r += &format!(
-            " chain nat_in {{\n  type nat hook prerouting priority dstnat;\n  ip saddr {} ip daddr != {PROJECT_NET} meta l4proto tcp redirect to :{RELAY_PORT}\n }}\n",
-            set(relayed.clone())
-        );
+    if !relayed.is_empty() || !links.is_empty() {
+        r += " chain nat_in {\n  type nat hook prerouting priority dstnat;\n";
+        if !relayed.is_empty() {
+            r += &format!("  ip saddr {} ip daddr != {PROJECT_NET} meta l4proto tcp redirect to :{RELAY_PORT}\n", set(relayed.clone()));
+        }
+        // Links, for every container: the relay checks nothing else for them.
+        if !links.is_empty() {
+            r += &format!("  ip daddr {} meta l4proto tcp redirect to :{RELAY_PORT}\n", set(links.iter().map(|l| l.0).collect()));
+        }
+        for (vip, port) in links.iter().filter_map(|(v, p)| Some((v, (*p)?))) {
+            r += &format!("  ip daddr {vip} udp dport {port} redirect to :{}\n", link_udp_port(*vip));
+        }
+        r += " }\n";
     }
     // A replica that its own service's address leads back to.
     let itself = members.iter().map(|(m, _)| format!("{0} . {0}", m.addr)).collect::<Vec<_>>().join(", ");
@@ -381,10 +504,16 @@ fn ruleset(members: &[(&Member, &Policy)], vips: &Vips, pasta: bool) -> String {
     if pasta {
         r += &format!(" chain nat_out {{\n  type nat hook postrouting priority srcnat;\n  ip saddr {PROJECT_NET} ip daddr != {PROJECT_NET} masquerade\n }}\n");
     }
-    // To the holder itself: DNS for everyone (refused without internet), the relay for relayed containers.
+    // To the holder itself: DNS for everyone (refused without internet), the relay for relayed containers, or for all with links.
     r += " chain to_holder {\n  type filter hook input priority filter; policy drop;\n  iif lo accept\n  ct state established,related accept\n";
     r += &format!("  ip saddr {PROJECT_NET} udp dport 53 accept\n");
-    if !relayed.is_empty() {
+    let udp: Vec<String> = links.iter().filter(|l| l.1.is_some()).map(|l| link_udp_port(l.0).to_string()).collect();
+    if !udp.is_empty() {
+        r += &format!("  ip saddr {PROJECT_NET} udp dport {{ {} }} accept\n", udp.join(", "));
+    }
+    if !links.is_empty() {
+        r += &format!("  ip saddr {PROJECT_NET} tcp dport {RELAY_PORT} accept\n");
+    } else if !relayed.is_empty() {
         r += &format!("  ip saddr {} tcp dport {RELAY_PORT} accept\n", set(relayed));
     }
     r += " }\n";
@@ -415,13 +544,26 @@ fn ruleset(members: &[(&Member, &Policy)], vips: &Vips, pasta: bool) -> String {
     r
 }
 
-/// Outbound TCP the firewall redirected to us: check the sender's egress rules, then connect from the host.
-fn serve_relay(listener: TcpListener, peers: Peers) {
+/// Outbound TCP the firewall redirected to us: to a link, or check the sender's egress rules, then connect from the host.
+fn serve_relay(listener: TcpListener, peers: Peers, links: Links) {
     for conn in listener.incoming().flatten() {
-        let peers = peers.clone();
+        let (peers, links) = (peers.clone(), links.clone());
         thread::spawn(move || {
             let (Ok(SocketAddr::V4(src)), Ok(d)) = (conn.peer_addr(), getsockopt(&conn, sockopt::OriginalDst)) else { return };
             let dst = SocketAddrV4::new(Ipv4Addr::from(u32::from_be(d.sin_addr.s_addr)), u16::from_be(d.sin_port));
+            let link = links.lock().unwrap().get(dst.ip()).cloned();
+            if let Some(link) = link {
+                if peers.lock().unwrap().contains_key(src.ip()) {
+                    match dial_link(&link.project, &link.service, dst.port()) {
+                        Ok(out) => splice(conn, out),
+                        Err(e) => {
+                            eprintln!("forge: {}: {e:#}", link.what(dst.port(), false));
+                            reset(&conn);
+                        }
+                    }
+                }
+                return;
+            }
             let verdict = peers.lock().unwrap().get(src.ip()).map(|p| (p.name.clone(), allowed(p, dst)));
             match verdict {
                 Some((_, true)) => {
@@ -431,13 +573,52 @@ fn serve_relay(listener: TcpListener, peers: Peers) {
                 }
                 Some((name, false)) => {
                     eprintln!("forge: egress denied: {name} -> {dst}");
-                    // We accepted before we could check: reset rather than close, so it reads as refused, not an empty reply.
-                    let _ = nix::sys::socket::setsockopt(&conn, sockopt::Linger, &libc::linger { l_onoff: 1, l_linger: 0 });
+                    reset(&conn);
                 }
                 None => {}
             }
         });
     }
+}
+
+/// We accepted before we could check: reset rather than close, so it reads as refused, not an empty reply.
+fn reset(conn: &TcpStream) {
+    let _ = nix::sys::socket::setsockopt(conn, sockopt::Linger, &libc::linger { l_onoff: 1, l_linger: 0 });
+}
+
+/// A connection to `port` of a serving replica of `service`, which the running project `project` exports.
+fn dial_link(project: &str, service: &str, port: u16) -> Result<TcpStream> {
+    let (sock, addr) = link_socket(project, service, b't')?;
+    let sock = TcpStream::from(sock);
+    sock.set_write_timeout(Some(Duration::from_secs(10)))?; // bounds connect() too
+    match nix::sys::socket::connect(sock.as_raw_fd(), &SockaddrIn::from(SocketAddrV4::new(addr, port))) {
+        Err(nix::errno::Errno::EINPROGRESS) => bail!("{addr}:{port} didn't answer"),
+        r => r.with_context(|| format!("connect to {addr}:{port}"))?,
+    }
+    sock.set_write_timeout(None)?;
+    Ok(sock)
+}
+
+/// A TCP (`t`) or UDP (`u`) socket of the running project `project`'s network, and the address of a serving replica
+/// of `service`, which it exports.
+fn link_socket(project: &str, service: &str, kind: u8) -> Result<(OwnedFd, Ipv4Addr)> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = state_dir(project);
+    for net in ["up", "dev"] {
+        let Ok(holder) = UnixStream::connect(dir.join(format!("{net}.link"))) else { continue };
+        let to = exported(&fs::read_to_string(dir.join(format!("{net}.exports"))).unwrap_or_default(), service);
+        if to.is_empty() {
+            bail!("the project doesn't export it (`export = true`), or no replica of it is healthy");
+        }
+        let [sock] = ask_holder(&holder, kind)?;
+        return Ok((sock, to[NEXT.fetch_add(1, Ordering::Relaxed) % to.len()]));
+    }
+    bail!("the project isn't running")
+}
+
+/// The addresses of `service` in a project's exports file.
+fn exported(text: &str, service: &str) -> Vec<Ipv4Addr> {
+    text.lines().filter_map(|l| l.split_once('\t')).filter(|(s, _)| *s == service).filter_map(|(_, a)| a.parse().ok()).collect()
 }
 
 fn allowed(p: &Peer, dst: SocketAddrV4) -> bool {
@@ -710,7 +891,7 @@ mod tests {
         let db_p = Policy { internet: false, ingress: vec!["api".into()], ..Default::default() };
         let all = [(&web, &open), (&api, &locked), (&db, &db_p)];
 
-        let r = ruleset(&all, &Vips::new(), true);
+        let r = ruleset(&all, &Vips::new(), &[], true);
         assert!(r.contains("iifname \"fc11\" ip saddr 10.88.0.3 accept"));
         assert!(r.contains("iifname \"fc*\" drop"));
         assert!(r.contains("ip daddr { 10.88.0.4 } ip saddr { 10.88.0.3 } accept"), "only api reaches db:\n{r}");
@@ -719,14 +900,14 @@ mod tests {
         assert!(r.contains("ip saddr { 10.88.0.3 } ip daddr != 10.88.0.0/16 meta l4proto tcp redirect"), "api's egress rules need the relay");
         assert!(r.contains("masquerade"));
 
-        let r = ruleset(&all, &Vips::new(), false);
+        let r = ruleset(&all, &Vips::new(), &[], false);
         assert!(r.contains("ip saddr { 10.88.0.2, 10.88.0.3 } ip daddr != 10.88.0.0/16 meta l4proto tcp redirect"));
         assert!(!r.contains("masquerade") && !r.contains("ip daddr != 10.88.0.0/16 accept"));
         // db has internet off: not relayed, not forwarded
         assert!(!r.contains("10.88.0.4 } ip daddr"));
 
         // Nobody allowed in yet: no rule, so the forward policy drops.
-        let r = ruleset(&[(&db, &db_p)], &Vips::new(), false);
+        let r = ruleset(&[(&db, &db_p)], &Vips::new(), &[], false);
         assert!(!r.contains("ip daddr { 10.88.0.4 }"));
 
         // Service names: the serving replicas in turn; `api` has none.
@@ -734,10 +915,31 @@ mod tests {
         let vips = Vips::from([("api".into(), host(FIRST_VIP)), ("web".into(), host(FIRST_VIP + 1))]);
         let mut api = m("api-1", "api", 11, 3);
         api.serving = false;
-        let r = ruleset(&[(&web, &open), (&api, &open), (&web2, &open)], &vips, false);
+        let r = ruleset(&[(&web, &open), (&api, &open), (&web2, &open)], &vips, &[], false);
         assert!(r.contains("ip daddr 10.88.240.1 dnat ip to numgen inc mod 2 map { 0 : 10.88.0.2, 1 : 10.88.0.5 }"), "{r}");
         assert!(!r.contains("ip daddr 10.88.240.0 dnat"));
         web2.serving = false;
-        assert!(ruleset(&[(&web, &open), (&web2, &open)], &vips, false).contains("mod 1 map { 0 : 10.88.0.2 }"));
+        assert!(ruleset(&[(&web, &open), (&web2, &open)], &vips, &[], false).contains("mod 1 map { 0 : 10.88.0.2 }"));
+        // A link: every container's connections to its address go to the relay, which they may all reach.
+        let link = host(FIRST_VIP + 2);
+        let r = ruleset(&[(&web, &open), (&db, &db_p)], &vips, &[(link, None)], false);
+        assert!(r.contains("ip daddr { 10.88.240.2 } meta l4proto tcp redirect to :15001"), "{r}");
+        assert!(r.contains("ip saddr 10.88.0.0/16 tcp dport 15001 accept"));
+        assert!(!r.contains("udp dport 16"), "no UDP without a port: {r}");
+        // Its UDP port goes to the link's own socket, on a port that follows from its address.
+        let r = ruleset(&[(&web, &open)], &vips, &[(link, Some(8125)), (host(FIRST_VIP + 3), None)], false);
+        assert!(r.contains("ip daddr { 10.88.240.2, 10.88.240.3 } meta l4proto tcp redirect"), "{r}");
+        assert!(r.contains("ip daddr 10.88.240.2 udp dport 8125 redirect to :16002"), "{r}");
+        assert!(r.contains("ip saddr 10.88.0.0/16 udp dport { 16002 } accept"), "{r}");
+        assert_eq!(link_udp_port(host(0xfffe)), 16000 + 0xffe);
+        let r = ruleset(&[(&db, &db_p)], &vips, &[], false);
+        assert!(!r.contains("nat_in") && !r.contains("dport 15001"), "no link, nobody relayed: {r}");
+    }
+
+    #[test]
+    fn reads_exports() {
+        let text = "db\t10.88.0.4\napi\t10.88.0.3\ndb\t10.88.0.7\ndbx\t10.88.0.9\nbroken\n";
+        assert_eq!(exported(text, "db"), [net_addr(4).unwrap(), net_addr(7).unwrap()]);
+        assert!(exported(text, "web").is_empty() && exported("", "db").is_empty());
     }
 }

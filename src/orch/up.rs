@@ -508,6 +508,7 @@ impl Ctl {
         }
         self.policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), Policy::of(s)?))).collect::<Result<_>>()?;
         self.net.add_vips(svcs.keys())?;
+        self.net.link(&cfg.links)?;
         self.scalers = svcs
             .iter()
             .filter_map(|(n, s)| {

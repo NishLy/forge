@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 /// Where a new connection goes: addresses to try in order; the first that accepts gets it.
 pub type Dial = Arc<dyn Fn() -> Vec<SocketAddr> + Send + Sync>;
+/// A new UDP client's socket towards the app, connected.
+pub type UdpDial = Arc<dyn Fn() -> io::Result<UdpSocket> + Send + Sync>;
 
 /// Event loops per `forward` call: enough to use a few cores, and idle ones only cost a stack.
 const LOOPS: usize = 4;
@@ -64,7 +66,7 @@ pub fn restore_nofile() {
 }
 
 /// Say why a connection was dropped, at most every 10 seconds. Refused is not worth a word: the app isn't listening (yet).
-fn complain(what: &str, e: &io::Error) {
+pub fn complain(what: &str, e: &io::Error) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
     if e.kind() != ErrorKind::ConnectionRefused && last.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
@@ -264,6 +266,20 @@ type UdpClient = ((usize, SocketAddr), UdpSocket, Instant);
 /// gives, so that the app's answers find their way back to it. A client whose app refused (the port is closed, or its
 /// replica gone) gets a new one with its next datagram, from the `Dial` again. Runs until an epoll error.
 pub fn forward_udp(socks: Vec<(UdpSocket, Dial)>) -> io::Result<()> {
+    let open = |dial: Dial| -> UdpDial {
+        Arc::new(move || {
+            let to = dial().into_iter().next().ok_or(ErrorKind::NotFound)?;
+            let any: SocketAddr = if to.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
+            let s = UdpSocket::bind(any)?;
+            s.connect(to)?;
+            Ok(s)
+        })
+    };
+    forward_udp_with(socks.into_iter().map(|(s, d)| (s, open(d))).collect())
+}
+
+/// The same, with each new client's socket from its `UdpDial`.
+pub fn forward_udp_with(socks: Vec<(UdpSocket, UdpDial)>) -> io::Result<()> {
     let ep = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
     for (i, (s, _)) in socks.iter().enumerate() {
         s.set_nonblocking(true)?;
@@ -291,9 +307,7 @@ pub fn forward_udp(socks: Vec<(UdpSocket, Dial)>) -> io::Result<()> {
                         Some(id) => *id,
                         None if clients.len() >= UDP_CLIENTS => continue,
                         None => {
-                            let Some(to) = socks[i].1().into_iter().next() else { continue };
-                            let any: SocketAddr = if to.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
-                            let Ok(s) = UdpSocket::bind(any).and_then(|s| s.connect(to).and(s.set_nonblocking(true)).map(|_| s)) else { continue };
+                            let Ok(s) = socks[i].1().and_then(|s| s.set_nonblocking(true).map(|_| s)) else { continue };
                             let id = free.pop().unwrap_or_else(|| {
                                 out.push(None);
                                 out.len() - 1
