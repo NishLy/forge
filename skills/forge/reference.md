@@ -2,8 +2,8 @@
 
 ## forge.toml
 
-The file has one table per service: `[services.NAME]`, and optionally `[links]` (see
-[Links between projects](#links-between-projects)). Unknown keys are errors.
+The file has one table per service: `[services.NAME]`, and optionally `namespace = "NAME"` and `[links]` (see
+[Namespaces and links](#namespaces-and-links)). Unknown keys are errors.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
@@ -27,7 +27,7 @@ The file has one table per service: `[services.NAME]`, and optionally `[links]` 
 | `internet` | bool | true | Outbound internet. `false` keeps the project network and refuses DNS for outside names. |
 | `egress` | [string] | [] (all) | If set, the only outside destinations allowed. Needs `internet = true`. |
 | `ingress` | [string] | [] (all) | If set, the only services whose containers may connect to this one. |
-| `export` | bool | false | Other projects may connect to it through their `[links]`, whatever `ingress` says. |
+| `export` | bool | false | Other namespaces may connect to it through their `[links]`, whatever `ingress` says. |
 
 **Health without `health.cmd`.** In `up`, a service with published ports is healthy once something
 accepts connections on its first container port. A service without ports is healthy once it is
@@ -57,9 +57,31 @@ unless a rule allows every address (`0.0.0.0/0`). This doesn't make a leak impos
 wildcard domain can carry data to whoever runs that domain, an allowed server can pass data on, and so can another
 service of the project without `egress`.
 
-### Links between projects
+### Namespaces and links
 
-Each project has a network of its own. To reach a service of another project, export it there and link it here:
+A **namespace** is one or more forge.toml files, wherever they are, whose services reach each other by name. A file
+without `namespace` is a namespace of its own, named after its directory (`billing` for `billing/forge.toml`, with
+characters other than letters, digits and `-` made `_`).
+
+```toml
+# ~/work/billing/forge.toml
+namespace = "team-a"
+[services.db]
+image = "postgres:16-alpine"
+
+# ~/src/shop/forge.toml
+namespace = "team-a"
+[services.api]
+env = { DB = "db:5432" }   # billing's db, by its name
+```
+
+Every service of `shop`, also one with `internet = false` or behind `ingress`, reaches `db:5432` while `billing` runs,
+and `billing`'s services reach `api`. Each connection goes to a healthy replica, as a service's own name does. Files
+may start in any order, with `up` or `dev`; a new one's names appear within a second. Within a namespace a service
+name belongs to one file: a file with a service another running file of its namespace has is refused, and so is a
+`forge apply` that adds one. Names from other files are TCP only: for UDP, link the service with its port (below).
+
+To reach a service of **another namespace**, export it there and link it here:
 
 ```toml
 # billing/forge.toml
@@ -69,17 +91,18 @@ export = true
 
 # shop/forge.toml
 [links]
-db = "billing/db"          # NAME = "PROJECT/SERVICE"
-metrics = "billing/statsd:8125/udp"  # TCP, and UDP to port 8125
+db = "team-a/db"          # NAME = "NAMESPACE/SERVICE"
+metrics = "team-a/statsd:8125/udp"  # TCP, and UDP to port 8125
 ```
 
-Every service of `shop`, also one with `internet = false`, then reaches `db:5432`. Each connection goes to a healthy
-replica of `db` in project `billing` (the name of its forge.toml's directory), which may run with `up` or `dev`; it
-needn't run yet when `shop` starts. TCP reaches any port. UDP needs its port in the link, `:PORT/udp`, one per
-link; each UDP client gets a replica, and a new one after 60 s of quiet or once its replica is gone. A connection is
-refused, and `shop`'s log says why, while `billing` isn't running, doesn't export the service or has no healthy
-replica of it; a datagram is dropped. The replica sees the connection come from
-its project's gateway, 10.88.0.1. `forge k8s` refuses a file with `[links]`.
+TCP reaches any port. UDP needs its port in the link, `:PORT/udp`, one per link; each UDP client gets a replica,
+and a new one after 60 s of quiet or once its replica is gone. A link may also name a service of its own namespace,
+which needn't export it: that's how it gets UDP. A connection is refused, and the log says why, while no running
+file of the namespace has the service, it isn't exported to another namespace, or no replica of it is healthy; a
+datagram is dropped. The replica sees the connection come from its project's gateway, 10.88.0.1.
+
+`forge k8s` deploys to the file's `namespace` unless `--namespace` says otherwise, so files of one namespace reach
+each other's Services there too. It refuses a file with `[links]`.
 
 ## forge.build.toml
 

@@ -63,7 +63,7 @@ pub fn run(file: &Path, only: Option<&str>, debug: Option<&str>) -> Result<()> {
     crate::orch::claim(&dir, &project)?;
     let policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), crate::orch::Policy::of(s)?))).collect::<Result<_>>()?;
     let mut net = crate::orch::Net::start(&project, "dev")?;
-    net.link(&cfg.links)?;
+    net.link(&cfg.links, cfg.namespace.as_deref().unwrap_or(&project), &cfg.services.keys().cloned().collect::<Vec<_>>())?;
     let mut dev = Dev {
         order,
         cfg: &cfg,

@@ -2,7 +2,7 @@
 //! resolves as on the project network), a Service for published ports, a NetworkPolicy for its
 //! network rules; and a PVC per named volume.
 
-use crate::config::{Config, Dest, Egress, Service};
+use crate::config::{Config, Dest, Egress, Service, dns_label};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -220,13 +220,6 @@ fn policy(name: &str, s: &Service, project: &str, published: &[Value], warnings:
     Ok((!types.is_empty()).then_some(spec))
 }
 
-/// RFC 1035 label, what Service names need.
-fn dns_label(s: &str) -> bool {
-    s.len() <= 63
-        && s.starts_with(|c: char| c.is_ascii_lowercase())
-        && !s.ends_with('-')
-        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
 
 /// One `v1 List`, for `kubectl apply -f -`. JSON, not YAML: YAML 1.1 readers (kubectl's included)
 /// take an unquoted `yes` or `on`, as YAML 1.2 writers emit them, for booleans.

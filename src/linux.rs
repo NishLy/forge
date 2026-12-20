@@ -225,7 +225,7 @@ pub fn net_holder(keep: bool) -> Result<()> {
     let fds = [relay.as_raw_fd(), dns.as_raw_fd()];
     sendmsg::<()>(1, &[io::IoSlice::new(b"ready")], &[ControlMessage::ScmRights(&fds)], MsgFlags::empty(), None).context("hand over sockets")?;
     // Our stdin listens on the project's `.link` file: each caller says `t` or `u` and gets a TCP or UDP socket of this
-    // namespace, with which another project's controller reaches the services this one exports, or ours serves links.
+    // namespace, with which another project's controller reaches our services (exported ones, from another namespace), or ours serves links.
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
     use std::io::Read;
     let links = unsafe { std::os::unix::net::UnixListener::from_raw_fd(0) };

@@ -20,8 +20,10 @@
 //! ingress = ["proxy"]          # if set, the only services that may connect to this one
 //! export = true                # other projects may link it
 //!
+//! namespace = "team-a"          # files with the same namespace reach each other's services by name; default: the folder's
+//!
 //! [links]
-//! billing = "billing/api"      # `billing` here reaches service `api` of the running project `billing` (TCP)
+//! billing = "billing/api"      # `billing` here reaches service `api` of namespace `billing`, which exports it (TCP)
 //! metrics = "billing/statsd:8125/udp"  # TCP, and UDP to port 8125
 //! ```
 #![allow(dead_code)] // consumers land in Phases 3 and 4
@@ -37,7 +39,9 @@ use std::path::Path;
 pub struct Config {
     #[serde(default)]
     pub services: BTreeMap<String, Service>,
-    /// Name in this project -> `project/service` of another running project that exports it, `:PORT/udp` added for UDP.
+    /// Files of one namespace, wherever they are, reach each other's services by name. None: the folder name's.
+    pub namespace: Option<String>,
+    /// Name in this project -> `namespace/service` that another namespace exports, `:PORT/udp` added for UDP.
     #[serde(default)]
     pub links: BTreeMap<String, String>,
 }
@@ -179,11 +183,19 @@ pub struct Health {
     pub retries: u32,
 }
 
+/// RFC 1035 label, what Service names need.
+pub fn dns_label(s: &str) -> bool {
+    s.len() <= 63
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && !s.ends_with('-')
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 fn word(s: &str, more: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c))
 }
 
-/// A `[links]` value: project, service, and the port that UDP goes to, if any. TCP goes to whatever port it was for.
+/// A `[links]` value: namespace, service, and the port that UDP goes to, if any. TCP goes to whatever port it was for.
 pub fn parse_link(to: &str) -> Option<(&str, &str, Option<u16>)> {
     let (to, udp) = match to.strip_suffix("/udp") {
         Some(rest) => {
@@ -192,9 +204,9 @@ pub fn parse_link(to: &str) -> Option<(&str, &str, Option<u16>)> {
         }
         None => (to, None),
     };
-    // Project names are directory names with every other character made `_`, as `orch::project` does.
-    let (project, service) = to.split_once('/')?;
-    (word(project, "-_") && word(service, "-_.")).then_some((project, service, udp))
+    // A namespace without `namespace =` is a directory name with every other character made `_`, as `orch::project` does.
+    let (ns, service) = to.split_once('/')?;
+    (word(ns, "-_") && word(service, "-_.")).then_some((ns, service, udp))
 }
 
 /// Would both listen on the same port? `[::]` takes IPv4 connections too.
@@ -271,12 +283,17 @@ impl Config {
                 published.push((name, addr, udp));
             }
         }
+        if let Some(ns) = &cfg.namespace
+            && !dns_label(ns)
+        {
+            bail!("namespace {ns:?}: want lowercase letters, digits and -, starting with a letter, as a Kubernetes namespace");
+        }
         for (name, to) in &cfg.links {
             if !word(name, "-_.") || cfg.services.contains_key(name) {
                 bail!("link {name}: want a name of letters, digits and -_. that no service has");
             }
             if parse_link(to).is_none() {
-                bail!("link {name}: want \"project/service\" (TCP), or \"project/service:PORT/udp\" (UDP to that port too), not {to:?}");
+                bail!("link {name}: want \"namespace/service\" (TCP), or \"namespace/service:PORT/udp\" (UDP to that port too), not {to:?}");
             }
         }
         cfg.start_order()?;
@@ -371,6 +388,11 @@ mod tests {
         assert_eq!(super::parse_link("billing/db"), Some(("billing", "db", None)));
         assert_eq!(super::parse_link("billing/statsd:8125/udp"), Some(("billing", "statsd", Some(8125))));
         assert!(cfg.services["a"].export && !cfg.services["b"].export);
+        assert!(cfg.namespace.is_none());
+        assert_eq!(Config::parse("namespace = 'team-a2'").unwrap().namespace.as_deref(), Some("team-a2"));
+        for bad in ["Team", "a_b", "2a", "a-", ""] {
+            assert!(Config::parse(&format!("namespace = '{bad}'")).is_err(), "{bad}");
+        }
         for bad in ["db = 'db'", "db = '/db'", "db = 'billing/'", "db = 'a b/db'", "db = 'a/b/c'", "a = 'billing/db'", "'d b' = 'billing/db'", "db = 'billing/db:5432'", "db = 'billing/db:0/udp'", "db = 'billing/db:x/udp'", "db = 'billing/:53/udp'", "db = 'billing/db/udp'"] {
             assert!(Config::parse(&format!("[links]\n{bad}\n[services.a]\nimage='x'")).is_err(), "{bad}");
         }

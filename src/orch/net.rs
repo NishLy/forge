@@ -5,9 +5,10 @@
 //! Each container hangs off the holder on its own veth (`fc<pid of its forge run>`), so every packet,
 //! container to container included, passes the holder's nftables ruleset, which we regenerate whole.
 //!
-//! Links: a name in `[links]` stands for an address whose TCP the firewall sends to the relay, which connects to a
-//! replica of the other project's exported service, with a socket from that project's holder. A link's UDP port goes
-//! to a socket of its own, which forwards each client's datagrams the same way.
+//! Links: a name in `[links]`, or a service of another file of our namespace, stands for an address whose TCP the
+//! firewall sends to the relay, which connects to a replica of that service, with a socket from the holder of the
+//! project that has it. A link's UDP port goes to a socket of its own, which forwards each client's datagrams the
+//! same way. Each network says in `{kind}.namespace` which namespace it is in and which services it has.
 
 use super::keep::Kept;
 use super::manage::write_whole;
@@ -19,7 +20,7 @@ use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrIn, getsockopt, re
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::waitpid;
 use nix::unistd::Pid;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
@@ -32,7 +33,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PROJECT_NET: &str = "10.88.0.0/16";
 /// The part of it for services' virtual addresses, from host number `FIRST_VIP` on.
@@ -98,14 +99,16 @@ type Links = Arc<Mutex<BTreeMap<Ipv4Addr, Link>>>;
 #[derive(Clone)]
 struct Link {
     name: String,
-    project: String,
+    ns: String,
     service: String,
     udp: Option<u16>,
+    /// To another namespace, which must export the service.
+    cross: bool,
 }
 
 impl Link {
     fn what(&self, port: u16, udp: bool) -> String {
-        format!("link {}: {}/{}:{port}{}", self.name, self.project, self.service, if udp { "/udp" } else { "" })
+        format!("link {}: {}/{}:{port}{}", self.name, self.ns, self.service, if udp { "/udp" } else { "" })
     }
 }
 
@@ -118,9 +121,21 @@ pub struct Net {
     hosts: PathBuf,
     resolv: PathBuf,
     hosts_text: String,
-    /// The serving replicas of exported services, `service\taddress` a line, for other projects' links.
-    exports: PathBuf,
-    exports_text: String,
+    /// The serving replicas, `service\taddress\texport` (or `-`) a line, for other projects' links.
+    serving: PathBuf,
+    serving_text: String,
+    /// Our namespace, our holder's pid and our services, a line each, for the namespace's other files.
+    ns_file: PathBuf,
+    project: String,
+    /// Our namespace and services, and our `[links]`, from `link`.
+    ns: String,
+    services: Vec<String>,
+    explicit: BTreeMap<String, String>,
+    /// Services of the namespace's other files, ever: like an address, a name is never taken back, and one that is
+    /// gone is refused quickly by the relay, not left to time out.
+    implicit: BTreeSet<String>,
+    /// When `update` last looked for the namespace's other files.
+    scanned: Option<Instant>,
     /// Where other projects ask the holder for a socket of this network.
     link_sock: PathBuf,
     rules_text: String,
@@ -196,8 +211,15 @@ impl Net {
             hosts: dir.join(format!("{kind}.hosts")),
             resolv: dir.join(format!("{kind}.resolv")),
             hosts_text: "-".into(),
-            exports: dir.join(format!("{kind}.exports")),
-            exports_text: "-".into(),
+            serving: dir.join(format!("{kind}.serving")),
+            serving_text: "-".into(),
+            ns_file: dir.join(format!("{kind}.namespace")),
+            project: project.into(),
+            ns: String::new(),
+            services: vec![],
+            explicit: BTreeMap::new(),
+            implicit: BTreeSet::new(),
+            scanned: None,
             link_sock: dir.join(format!("{kind}.link")),
             rules_text: String::new(),
             vips: Vips::new(),
@@ -248,13 +270,50 @@ impl Net {
         Ok(())
     }
 
-    /// Names in this project for other projects' services (`project/service[:PORT/udp]`), from the next `update` on.
-    pub fn link(&mut self, links: &BTreeMap<String, String>) -> Result<()> {
-        self.add_vips(links.keys())?;
+    /// Join namespace `ns` with these services, and name other namespaces' services (`[links]`, `ns/service[:PORT/udp]`).
+    /// Fails if another file of the namespace has one of our services' names: which would answer to it?
+    pub fn link(&mut self, links: &BTreeMap<String, String>, ns: &str, services: &[String]) -> Result<()> {
+        self.can_join(ns, services)?;
+        let text = format!("{ns}\n{}\n{}", self.holder, services.iter().map(|s| format!("{s}\n")).collect::<String>());
+        write_whole(&self.ns_file, text.as_bytes())?;
+        (self.ns, self.services, self.explicit) = (ns.into(), services.to_vec(), links.clone());
+        self.relink()
+    }
+
+    /// Fails if another file of namespace `ns` has one of these services' names.
+    // shortcut: two files starting in the same instant can both pass; lock the namespace if that ever bites.
+    pub fn can_join(&self, ns: &str, services: &[String]) -> Result<()> {
+        for (project, _, _, theirs) in self.neighbours(ns) {
+            if let Some(s) = services.iter().find(|s| theirs.contains(s)) {
+                bail!("namespace {ns} already has a service {s}, in project {project}: rename one of the two");
+            }
+        }
+        Ok(())
+    }
+
+    /// The live networks of other projects in namespace `ns`: project, kind, holder, services.
+    fn neighbours(&self, ns: &str) -> Vec<(String, &'static str, u32, Vec<String>)> {
+        members(&orch_dir(), ns).into_iter().filter(|(p, _, pid, _)| *p != self.project && alive(*pid, "net")).collect()
+    }
+
+    /// The links: ours from `[links]`, and the services of the namespace's other files that we don't have.
+    fn relink(&mut self) -> Result<()> {
+        self.scanned = Some(Instant::now());
+        let mut want: BTreeMap<String, (String, String, Option<u16>)> = BTreeMap::new();
+        for (name, to) in &self.explicit {
+            let (ns, service, udp) = parse_link(to).with_context(|| format!("link {name}: {to:?}"))?;
+            want.insert(name.clone(), (ns.into(), service.into(), udp));
+        }
+        for (_, _, _, theirs) in self.neighbours(&self.ns) {
+            self.implicit.extend(theirs);
+        }
+        for s in self.implicit.iter().filter(|s| !self.services.contains(s)) {
+            want.entry(s.clone()).or_insert((self.ns.clone(), s.clone(), None)); // TCP only: UDP needs a port
+        }
+        self.add_vips(want.keys())?;
         let mut all = BTreeMap::new();
-        for (name, to) in links {
-            let (project, service, udp) = parse_link(to).with_context(|| format!("link {name}: {to:?}"))?;
-            let vip = self.vips[name];
+        for (name, (ns, service, udp)) in want {
+            let vip = self.vips[&name];
             // Without it TCP still goes through; the next load tries again.
             if udp.is_some() && !self.udp_links.contains(&vip) {
                 match self.serve_udp_link(vip) {
@@ -262,7 +321,8 @@ impl Net {
                     Err(e) => eprintln!("forge: link {name}: no UDP: {e:#}"),
                 }
             }
-            all.insert(vip, Link { name: name.clone(), project: project.into(), service: service.into(), udp });
+            let cross = ns != self.ns;
+            all.insert(vip, Link { name, ns, service, udp, cross });
         }
         *self.links.lock().unwrap() = all;
         Ok(())
@@ -278,7 +338,7 @@ impl Net {
             let link = links.lock().unwrap().get(&vip).cloned().ok_or_else(|| io::Error::other("no such link"))?;
             let port = link.udp.ok_or_else(|| io::Error::other("no UDP port"))?;
             let to = || -> Result<UdpSocket> {
-                let (sock, addr) = link_socket(&link.project, &link.service, b'u')?;
+                let (sock, addr) = link_socket(&link.ns, &link.service, b'u', link.cross)?;
                 let sock = UdpSocket::from(sock);
                 sock.connect(SocketAddrV4::new(addr, port))?;
                 Ok(sock)
@@ -309,6 +369,10 @@ impl Net {
     pub fn update(&mut self, members: &[Member], policies: &BTreeMap<String, Policy>) -> Result<()> {
         let closed = Policy::default();
         let with: Vec<(&Member, &Policy)> = members.iter().map(|m| (m, policies.get(&m.service).unwrap_or(&closed))).collect();
+        // Files of our namespace come and go.
+        if !self.ns.is_empty() && self.scanned.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            self.relink()?;
+        }
 
         let mut hosts = String::from("127.0.0.1\tlocalhost\n::1\tlocalhost\n");
         for m in members {
@@ -339,10 +403,10 @@ impl Net {
             }
         }
 
-        let exports: String = with.iter().filter(|(m, p)| p.export && m.serving).map(|(m, _)| format!("{}\t{}\n", m.service, m.addr)).collect();
-        if exports != self.exports_text {
-            write_whole(&self.exports, exports.as_bytes())?;
-            self.exports_text = exports;
+        let serving: String = with.iter().filter(|(m, _)| m.serving).map(|(m, p)| format!("{}\t{}\t{}\n", m.service, m.addr, if p.export { "export" } else { "-" })).collect();
+        if serving != self.serving_text {
+            write_whole(&self.serving, serving.as_bytes())?;
+            self.serving_text = serving;
         }
 
         if let Some((relay, dns)) = self.idle.take() {
@@ -397,7 +461,7 @@ impl Drop for Net {
         }
         let _ = kill(Pid::from_raw(self.holder as i32), Signal::SIGKILL);
         let _ = waitpid(Pid::from_raw(self.holder as i32), None); // fails for one we took over
-        for f in [&self.hosts, &self.resolv, &self.exports, &self.link_sock] {
+        for f in [&self.hosts, &self.resolv, &self.serving, &self.ns_file, &self.link_sock] {
             let _ = fs::remove_file(f);
         }
     }
@@ -554,7 +618,7 @@ fn serve_relay(listener: TcpListener, peers: Peers, links: Links) {
             let link = links.lock().unwrap().get(dst.ip()).cloned();
             if let Some(link) = link {
                 if peers.lock().unwrap().contains_key(src.ip()) {
-                    match dial_link(&link.project, &link.service, dst.port()) {
+                    match dial_link(&link.ns, &link.service, dst.port(), link.cross) {
                         Ok(out) => splice(conn, out),
                         Err(e) => {
                             eprintln!("forge: {}: {e:#}", link.what(dst.port(), false));
@@ -586,9 +650,9 @@ fn reset(conn: &TcpStream) {
     let _ = nix::sys::socket::setsockopt(conn, sockopt::Linger, &libc::linger { l_onoff: 1, l_linger: 0 });
 }
 
-/// A connection to `port` of a serving replica of `service`, which the running project `project` exports.
-fn dial_link(project: &str, service: &str, port: u16) -> Result<TcpStream> {
-    let (sock, addr) = link_socket(project, service, b't')?;
+/// A connection to `port` of a serving replica of `service` in namespace `ns`; exported, if `cross`.
+fn dial_link(ns: &str, service: &str, port: u16, cross: bool) -> Result<TcpStream> {
+    let (sock, addr) = link_socket(ns, service, b't', cross)?;
     let sock = TcpStream::from(sock);
     sock.set_write_timeout(Some(Duration::from_secs(10)))?; // bounds connect() too
     match nix::sys::socket::connect(sock.as_raw_fd(), &SockaddrIn::from(SocketAddrV4::new(addr, port))) {
@@ -599,26 +663,60 @@ fn dial_link(project: &str, service: &str, port: u16) -> Result<TcpStream> {
     Ok(sock)
 }
 
-/// A TCP (`t`) or UDP (`u`) socket of the running project `project`'s network, and the address of a serving replica
-/// of `service`, which it exports.
-fn link_socket(project: &str, service: &str, kind: u8) -> Result<(OwnedFd, Ipv4Addr)> {
+/// A TCP (`t`) or UDP (`u`) socket of the network of the running project that has `service` in namespace `ns`, and
+/// the address of a serving replica of it; of an exported one, if `cross`.
+// shortcut: reads every project's `.namespace` for each new connection; index them by namespace if that gets slow.
+fn link_socket(ns: &str, service: &str, kind: u8, cross: bool) -> Result<(OwnedFd, Ipv4Addr)> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = state_dir(project);
-    for net in ["up", "dev"] {
-        let Ok(holder) = UnixStream::connect(dir.join(format!("{net}.link"))) else { continue };
-        let to = exported(&fs::read_to_string(dir.join(format!("{net}.exports"))).unwrap_or_default(), service);
-        if to.is_empty() {
-            bail!("the project doesn't export it (`export = true`), or no replica of it is healthy");
-        }
-        let [sock] = ask_holder(&holder, kind)?;
-        return Ok((sock, to[NEXT.fetch_add(1, Ordering::Relaxed) % to.len()]));
+    let Some((project, net, _, _)) = members(&orch_dir(), ns).into_iter().find(|(_, _, pid, s)| s.iter().any(|s| s == service) && alive(*pid, "net")) else {
+        bail!("no running project in namespace {ns} has it");
+    };
+    let dir = state_dir(&project);
+    let to = serving(&fs::read_to_string(dir.join(format!("{net}.serving"))).unwrap_or_default(), service, cross);
+    if to.is_empty() && cross {
+        bail!("project {project} doesn't export it (`export = true`), or no replica of it is healthy");
     }
-    bail!("the project isn't running")
+    if to.is_empty() {
+        bail!("no replica of it is healthy");
+    }
+    let holder = UnixStream::connect(dir.join(format!("{net}.link"))).with_context(|| format!("project {project}'s network gives no sockets"))?;
+    let [sock] = ask_holder(&holder, kind)?;
+    Ok((sock, to[NEXT.fetch_add(1, Ordering::Relaxed) % to.len()]))
 }
 
-/// The addresses of `service` in a project's exports file.
-fn exported(text: &str, service: &str) -> Vec<Ipv4Addr> {
-    text.lines().filter_map(|l| l.split_once('\t')).filter(|(s, _)| *s == service).filter_map(|(_, a)| a.parse().ok()).collect()
+/// The addresses of `service` in a project's `.serving` file; only exported ones, if `exported`.
+fn serving(text: &str, service: &str, exported: bool) -> Vec<Ipv4Addr> {
+    let line = |l: &str| -> Option<Ipv4Addr> {
+        let mut f = l.split('\t');
+        let (s, a, e) = (f.next()?, f.next()?, f.next()?);
+        (s == service && (!exported || e == "export")).then(|| a.parse().ok())?
+    };
+    text.lines().filter_map(line).collect()
+}
+
+fn orch_dir() -> PathBuf {
+    crate::image::data_dir().join("orch")
+}
+
+/// A network's `.namespace` file: its namespace, its holder's pid, its services.
+fn namespace_file(text: &str) -> Option<(&str, u32, Vec<String>)> {
+    let mut lines = text.lines();
+    let (ns, pid) = (lines.next().filter(|n| !n.is_empty())?, lines.next()?.parse().ok()?);
+    Some((ns, pid, lines.map(String::from).collect()))
+}
+
+/// The networks under `orch` that say they are in namespace `ns`, live or not: project, kind, holder, services.
+fn members(orch: &std::path::Path, ns: &str) -> Vec<(String, &'static str, u32, Vec<String>)> {
+    let mut found = vec![];
+    for e in fs::read_dir(orch).into_iter().flatten().flatten() {
+        for kind in ["up", "dev"] {
+            let Ok(text) = fs::read_to_string(e.path().join(format!("{kind}.namespace"))) else { continue };
+            if let Some((_, pid, services)) = namespace_file(&text).filter(|(n, ..)| *n == ns) {
+                found.push((e.file_name().to_string_lossy().into_owned(), kind, pid, services));
+            }
+        }
+    }
+    found
 }
 
 fn allowed(p: &Peer, dst: SocketAddrV4) -> bool {
@@ -937,9 +1035,29 @@ mod tests {
     }
 
     #[test]
-    fn reads_exports() {
-        let text = "db\t10.88.0.4\napi\t10.88.0.3\ndb\t10.88.0.7\ndbx\t10.88.0.9\nbroken\n";
-        assert_eq!(exported(text, "db"), [net_addr(4).unwrap(), net_addr(7).unwrap()]);
-        assert!(exported(text, "web").is_empty() && exported("", "db").is_empty());
+    fn reads_serving() {
+        let text = "db\t10.88.0.4\texport\napi\t10.88.0.3\t-\ndb\t10.88.0.7\t-\ndbx\t10.88.0.9\texport\nbroken\ndb\t10.88.0.8\n";
+        assert_eq!(serving(text, "db", false), [net_addr(4).unwrap(), net_addr(7).unwrap()]);
+        assert_eq!(serving(text, "db", true), [net_addr(4).unwrap()], "another namespace sees exported ones only");
+        assert!(serving(text, "api", true).is_empty() && serving(text, "web", false).is_empty() && serving("", "db", false).is_empty());
+    }
+
+    #[test]
+    fn finds_a_namespaces_members() {
+        assert_eq!(namespace_file("team-a\n42\ndb\nweb\n"), Some(("team-a", 42, vec!["db".into(), "web".into()])));
+        assert_eq!(namespace_file("team-a\n42\n"), Some(("team-a", 42, vec![])));
+        for junk in ["", "\n42\n", "team-a\n", "team-a\nx\ndb\n"] {
+            assert_eq!(namespace_file(junk), None, "{junk:?}");
+        }
+        let orch = std::env::temp_dir().join(format!("forge-ns-{}", std::process::id()));
+        for (project, kind, text) in [("billing", "up", "team-a\n1\ndb\n"), ("shop", "dev", "team-a\n2\napi\n"), ("other", "up", "other\n3\ndb\n")] {
+            fs::create_dir_all(orch.join(project)).unwrap();
+            fs::write(orch.join(project).join(format!("{kind}.namespace")), text).unwrap();
+        }
+        let mut found = members(&orch, "team-a");
+        found.sort();
+        assert_eq!(found, [("billing".into(), "up", 1, vec!["db".into()]), ("shop".into(), "dev", 2, vec!["api".into()])]);
+        assert!(members(&orch, "nobody").is_empty() && members(&orch.join("missing"), "team-a").is_empty());
+        fs::remove_dir_all(&orch).unwrap();
     }
 }
