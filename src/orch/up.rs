@@ -467,6 +467,9 @@ impl Ctl {
     fn loaded(&mut self, cfg: Config, mut built: Built) -> Result<()> {
         let text = self.loading.take();
         let order: Vec<String> = cfg.start_order()?.into_iter().map(String::from).collect();
+        let ns = cfg.namespace.clone().unwrap_or_else(|| self.project.clone());
+        let names: Vec<String> = cfg.services.keys().cloned().collect();
+        self.net.can_join(&ns, &names)?; // before anything changes, so that a refused `apply` leaves things as they were
         let now = Instant::now();
         let mut svcs = BTreeMap::new();
         for (name, s) in &cfg.services {
@@ -508,7 +511,7 @@ impl Ctl {
         }
         self.policies = cfg.services.iter().map(|(n, s)| Ok((n.clone(), Policy::of(s)?))).collect::<Result<_>>()?;
         self.net.add_vips(svcs.keys())?;
-        self.net.link(&cfg.links)?;
+        self.net.link(&cfg.links, &ns, &names)?;
         self.scalers = svcs
             .iter()
             .filter_map(|(n, s)| {

@@ -43,9 +43,20 @@ pub enum Cmd {
 pub struct ProjectArgs {
     #[arg(short, long, default_value = "forge.toml")]
     file: PathBuf,
-    /// Namespace (default: the kubeconfig context's, else `default`).
+    /// Namespace (default: the file's `namespace`, else the kubeconfig context's, else `default`).
     #[arg(short, long)]
     namespace: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProjectArgs {
+    /// `--namespace`, else the file's `namespace`: files of one namespace reach each other's Services there too.
+    fn namespace(&self) -> Result<Option<String>> {
+        Ok(match &self.namespace {
+            Some(n) => Some(n.clone()),
+            None => crate::config::Config::load(&self.file)?.namespace,
+        })
+    }
 }
 
 #[derive(Args)]
@@ -85,7 +96,7 @@ pub fn run(cmd: Cmd) -> Result<()> {
     };
     match cmd {
         Cmd::Render(r) => {
-            let (_, objects) = manifests(&r, r.project.namespace.as_deref().unwrap_or("default"))?;
+            let (_, objects) = manifests(&r, r.project.namespace()?.as_deref().unwrap_or("default"))?;
             print!("{}", render::to_json(&objects)?);
             Ok(())
         }
@@ -104,14 +115,14 @@ pub fn run(cmd: Cmd) -> Result<()> {
                     render.images.push(format!("{svc}={pushed}"));
                 }
             }
-            let ns = c.namespace_or(render.project.namespace.as_deref());
+            let ns = c.namespace_or(render.project.namespace()?.as_deref());
             let (name, objects) = manifests(&render, &ns)?;
             println!("deploying project {name} to {} (context {}), namespace {ns}", c.server, c.context);
             deploy::deploy(&c, &ns, &name, &objects, Duration::from_secs(timeout), Duration::from_secs(2))
         }
         Cmd::Status { project: p, cluster } => {
             let c = kubeconfig::load(cluster.kubeconfig.as_deref(), cluster.context.as_deref())?;
-            let ns = c.namespace_or(p.namespace.as_deref());
+            let ns = c.namespace_or(p.namespace()?.as_deref());
             deploy::status(&c, &ns, &crate::orch::project(&p.file)?.1)
         }
     }
@@ -120,4 +131,23 @@ pub fn run(cmd: Cmd) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub fn run(_: Cmd) -> Result<()> {
     anyhow::bail!("k8s is Linux only for now")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::ProjectArgs;
+
+    #[test]
+    fn takes_the_files_namespace_unless_told() {
+        let dir = std::env::temp_dir().join(format!("forge-k8s-ns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("forge.toml");
+        let args = |ns: Option<&str>| ProjectArgs { file: file.clone(), namespace: ns.map(String::from) };
+        std::fs::write(&file, "namespace = 'team-a'\n[services.a]\nimage = 'x'\n").unwrap();
+        assert_eq!(args(None).namespace().unwrap().as_deref(), Some("team-a"));
+        assert_eq!(args(Some("prod")).namespace().unwrap().as_deref(), Some("prod"));
+        std::fs::write(&file, "[services.a]\nimage = 'x'\n").unwrap();
+        assert_eq!(args(None).namespace().unwrap(), None, "the kubeconfig's then");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
